@@ -6,30 +6,31 @@ import (
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
+// testSession returns a session with a non-zero session ID so tests can
+// observe Zeroize.
 func testSession(epoch uint16) *Session {
 	key := make([]byte, chacha20poly1305.KeySize)
 	key[0] = byte(epoch)
 	aead, _ := chacha20poly1305.New(key)
-	return newSessionWithCiphers([32]byte{}, aead, aead, false, epoch)
+	return newSessionWithCiphers([32]byte{1}, aead, aead, false, epoch)
 }
 
-func TestEpochRing_NewWithInitialSession(t *testing.T) {
-	s := testSession(0)
-	r := NewEpochRing(4, s)
+func isZeroized(s *Session) bool {
+	return s.SessionId == [32]byte{}
+}
 
-	if r.Current() != 0 {
-		t.Fatalf("expected Current()=0, got %d", r.Current())
-	}
-	if r.Len() != 1 {
-		t.Fatalf("expected Len()=1, got %d", r.Len())
-	}
-	if r.Capacity() != 4 {
-		t.Fatalf("expected Capacity()=4, got %d", r.Capacity())
+func TestEpochRing_ResolvesInitialSession(t *testing.T) {
+	initial := testSession(0)
+	r := NewEpochRing(initial)
+
+	s, ok := r.Resolve(0)
+	if !ok || s != initial {
+		t.Fatalf("Resolve(0) = %p, %v; want initial session", s, ok)
 	}
 }
 
 func TestEpochRing_ResolveFindsInserted(t *testing.T) {
-	r := NewEpochRing(4, testSession(0))
+	r := NewEpochRing(testSession(0))
 	r.Insert(testSession(1))
 	r.Insert(testSession(2))
 
@@ -42,70 +43,60 @@ func TestEpochRing_ResolveFindsInserted(t *testing.T) {
 			t.Fatalf("expected Epoch()=%d, got %d", e, s.Epoch())
 		}
 	}
+}
 
-	if _, ok := r.Resolve(99); ok {
-		t.Fatal("expected Resolve(99) to return false")
+func TestEpochRing_ResolveRejectsEmptySlot(t *testing.T) {
+	r := NewEpochRing(testSession(0))
+
+	if _, ok := r.Resolve(3); ok {
+		t.Fatal("expected Resolve of an empty slot to fail")
 	}
 }
 
-func TestEpochRing_InsertEvictsOldestAtCapacity(t *testing.T) {
-	r := NewEpochRing(3, testSession(0))
-	r.Insert(testSession(1))
-	r.Insert(testSession(2))
+func TestEpochRing_ResolveRejectsEpochSharingSlot(t *testing.T) {
+	// Epoch 4 maps to the slot that holds epoch 0.
+	r := NewEpochRing(testSession(0))
 
-	if r.Len() != 3 {
-		t.Fatalf("expected Len()=3, got %d", r.Len())
+	if _, ok := r.Resolve(ringCapacity); ok {
+		t.Fatalf("expected Resolve(%d) to fail while its slot holds epoch 0", ringCapacity)
+	}
+}
+
+func TestEpochRing_InsertEvictsEpochSharingSlot(t *testing.T) {
+	evicted := testSession(0)
+	r := NewEpochRing(evicted)
+	for e := uint16(1); e <= ringCapacity; e++ {
+		r.Insert(testSession(e))
 	}
 
-	// Insert 4th — should evict epoch 0.
-	r.Insert(testSession(3))
-
-	if r.Len() != 3 {
-		t.Fatalf("expected Len()=3 after eviction, got %d", r.Len())
-	}
 	if _, ok := r.Resolve(0); ok {
-		t.Fatal("expected epoch 0 to be evicted")
+		t.Fatal("expected epoch 0 to be evicted by epoch 4")
 	}
-	oldest, ok := r.Oldest()
-	if !ok || oldest != 1 {
-		t.Fatalf("expected Oldest()=1, got %d", oldest)
+	if !isZeroized(evicted) {
+		t.Fatal("expected evicted session to be zeroized")
 	}
-}
-
-func TestEpochRing_Current_ReturnsLastInserted(t *testing.T) {
-	r := NewEpochRing(4, testSession(0))
-	r.Insert(testSession(5))
-	r.Insert(testSession(10))
-
-	if r.Current() != 10 {
-		t.Fatalf("expected Current()=10, got %d", r.Current())
-	}
-}
-
-func TestEpochRing_Oldest(t *testing.T) {
-	r := NewEpochRing(4, testSession(5))
-	r.Insert(testSession(10))
-
-	oldest, ok := r.Oldest()
-	if !ok || oldest != 5 {
-		t.Fatalf("expected Oldest()=5, got %d ok=%v", oldest, ok)
+	for e := uint16(1); e <= ringCapacity; e++ {
+		if _, ok := r.Resolve(e); !ok {
+			t.Fatalf("expected epoch %d to remain resolvable", e)
+		}
 	}
 }
 
 func TestEpochRing_ZeroizeAll(t *testing.T) {
-	r := NewEpochRing(4, testSession(0))
-	r.Insert(testSession(1))
-	r.Insert(testSession(2))
+	// Leave one slot empty: ZeroizeAll must skip it.
+	sessions := []*Session{testSession(0), testSession(1), testSession(2)}
+	r := NewEpochRing(sessions[0])
+	r.Insert(sessions[1])
+	r.Insert(sessions[2])
 
 	r.ZeroizeAll()
 
-	if r.Len() != 0 {
-		t.Fatalf("expected ring to be empty after ZeroizeAll, got len=%d", r.Len())
-	}
-	if r.Current() != 0 {
-		t.Fatalf("expected Current()=0 after ZeroizeAll, got %d", r.Current())
-	}
-	if _, ok := r.Oldest(); ok {
-		t.Fatal("expected no oldest epoch after ZeroizeAll")
+	for _, s := range sessions {
+		if !isZeroized(s) {
+			t.Fatalf("expected session of epoch %d to be zeroized", s.Epoch())
+		}
+		if _, ok := r.Resolve(s.Epoch()); ok {
+			t.Fatalf("expected epoch %d to be unresolvable after ZeroizeAll", s.Epoch())
+		}
 	}
 }

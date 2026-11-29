@@ -1,100 +1,57 @@
 package udp
 
 import (
-	"sync"
+	"sync/atomic"
 )
+
+const ringCapacity = 4
 
 // EpochRing manages a fixed-capacity ring of UDP sessions indexed by epoch.
 //
 // SECURITY INVARIANT: ZeroizeAll MUST be called when the crypto instance is
 // destroyed. This is enforced by the interface - implementations cannot omit it.
 type EpochRing interface {
-	Current() uint16
 	Resolve(epoch uint16) (*Session, bool)
 	Insert(session *Session)
-	Oldest() (uint16, bool)
-	Len() int
-	Capacity() int
 	// ZeroizeAll zeros all sessions in the ring.
 	// MUST be called during crypto teardown to ensure key material is cleared.
 	// After this call, all sessions in the ring are unusable.
 	ZeroizeAll()
 }
 
-// defaultEpochRing is a fixed-capacity FIFO ring safe for concurrent Resolve calls.
-// Insert may evict the oldest entry when capacity is exceeded.
-type defaultEpochRing struct {
-	mu       sync.RWMutex
-	capacity int
-	sessions []*Session
+// atomicPointerEpochRing stores the session of epoch e in slot e % ringCapacity.
+// Epochs are allocated consecutively, so Insert of epoch e evicts epoch e-ringCapacity.
+// Reads are lock-free; writes are serialized by Crypto.rekeyMu.
+type atomicPointerEpochRing struct {
+	buf [ringCapacity]atomic.Pointer[Session]
 }
 
-func NewEpochRing(capacity int, initial *Session) EpochRing {
-	r := &defaultEpochRing{
-		capacity: capacity,
-	}
-	r.sessions = append(r.sessions, initial)
+func NewEpochRing(initial *Session) EpochRing {
+	r := &atomicPointerEpochRing{}
+	r.buf[initial.epoch%ringCapacity].Store(initial)
 	return r
 }
 
-func (r *defaultEpochRing) Current() uint16 {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	if len(r.sessions) == 0 {
-		return 0
+func (r *atomicPointerEpochRing) Resolve(epoch uint16) (*Session, bool) {
+	s := r.buf[epoch%ringCapacity].Load()
+	if s == nil || s.epoch != epoch {
+		return nil, false
 	}
-	return r.sessions[len(r.sessions)-1].epoch
+	return s, true
 }
 
-func (r *defaultEpochRing) Resolve(epoch uint16) (*Session, bool) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	for _, session := range r.sessions {
-		if session.epoch == epoch {
-			return session, true
-		}
+func (r *atomicPointerEpochRing) Insert(session *Session) {
+	if old := r.buf[session.epoch%ringCapacity].Swap(session); old != nil {
+		old.Zeroize()
 	}
-	return nil, false
-}
-
-func (r *defaultEpochRing) Insert(session *Session) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	if len(r.sessions) == r.capacity {
-		// Evict oldest; zero key material before releasing.
-		r.sessions[0].Zeroize()
-		r.sessions = r.sessions[1:]
-	}
-	r.sessions = append(r.sessions, session)
-}
-
-func (r *defaultEpochRing) Oldest() (uint16, bool) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	if len(r.sessions) == 0 {
-		return 0, false
-	}
-	return r.sessions[0].epoch, true
-}
-
-func (r *defaultEpochRing) Len() int {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return len(r.sessions)
-}
-
-func (r *defaultEpochRing) Capacity() int {
-	return r.capacity
 }
 
 // ZeroizeAll zeros all sessions in the ring.
 // Called during crypto teardown to ensure key material is cleared.
-func (r *defaultEpochRing) ZeroizeAll() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for _, session := range r.sessions {
-		session.Zeroize()
+func (r *atomicPointerEpochRing) ZeroizeAll() {
+	for i := range r.buf {
+		if old := r.buf[i].Swap(nil); old != nil {
+			old.Zeroize()
+		}
 	}
-	r.sessions = nil
 }

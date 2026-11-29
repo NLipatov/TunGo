@@ -13,7 +13,7 @@ import (
 func TestCrypto_StageEpoch_AllowsSafetyLimitEpoch(t *testing.T) {
 	crypto := makeCrypto(t)
 	crypto.epochCounter = core.MaxEpoch - 1
-	crypto.ring = &testEpochRing{current: core.MaxEpoch - 1}
+	crypto.PromoteSendEpoch(core.MaxEpoch - 1)
 	key := make([]byte, chacha20poly1305.KeySize)
 
 	epoch, err := crypto.StageEpoch(key, key)
@@ -28,38 +28,17 @@ func TestCrypto_StageEpoch_AllowsSafetyLimitEpoch(t *testing.T) {
 func TestCrypto_StageEpoch_RejectsEpochPastSafetyLimit(t *testing.T) {
 	crypto := makeCrypto(t)
 	crypto.epochCounter = core.MaxEpoch
-	crypto.ring = &testEpochRing{current: core.MaxEpoch}
+	crypto.PromoteSendEpoch(core.MaxEpoch)
 	key := make([]byte, chacha20poly1305.KeySize)
 
 	_, err := crypto.StageEpoch(key, key)
 	if !errors.Is(err, chacha20.ErrEpochExhausted) {
 		t.Fatalf("expected ErrEpochExhausted, got %v", err)
 	}
-	if crypto.ring.Current() != core.MaxEpoch {
-		t.Fatalf("current epoch changed after rejection: %d", crypto.ring.Current())
+	if crypto.epochCounter != core.MaxEpoch {
+		t.Fatalf("epoch counter changed after rejection: %d", crypto.epochCounter)
 	}
 }
-
-type testEpochRing struct {
-	current        uint16
-	lenVal         int
-	capVal         int
-	oldest         uint16
-	hasOldest      bool
-	resolveSession *Session
-	resolveOK      bool
-	zeroized       bool
-}
-
-func (r *testEpochRing) Current() uint16 { return r.current }
-func (r *testEpochRing) Resolve(_ uint16) (*Session, bool) {
-	return r.resolveSession, r.resolveOK
-}
-func (r *testEpochRing) Insert(_ *Session)      {}
-func (r *testEpochRing) Oldest() (uint16, bool) { return r.oldest, r.hasOldest }
-func (r *testEpochRing) Len() int               { return r.lenVal }
-func (r *testEpochRing) Capacity() int          { return r.capVal }
-func (r *testEpochRing) ZeroizeAll()            { r.zeroized = true }
 
 func makeCrypto(t *testing.T) *Crypto {
 	t.Helper()
@@ -219,11 +198,10 @@ func TestCrypto_StageEpoch_StagesNewEpoch(t *testing.T) {
 	if epoch != 1 {
 		t.Fatalf("expected epoch=1, got %d", epoch)
 	}
-	if c.ring.Len() != 2 {
-		t.Fatalf("expected 2 sessions in ring, got %d", c.ring.Len())
+	if _, ok := c.ring.Resolve(0); !ok {
+		t.Fatal("expected the previous epoch to stay resolvable")
 	}
 
-	// Verify new epoch is resolvable.
 	s, ok := c.ring.Resolve(epoch)
 	if !ok {
 		t.Fatal("expected new epoch to be resolvable")
@@ -237,21 +215,28 @@ func TestCrypto_StageEpoch_RefusesWhenSendEpochWouldBeEvicted(t *testing.T) {
 	c := makeCrypto(t)
 	key := make([]byte, chacha20poly1305.KeySize)
 
-	// Fill ring to capacity (default=4).
-	for i := 0; i < 3; i++ {
+	// Stage epochs 1..3 without promoting; send epoch stays 0.
+	for i := 1; i < ringCapacity; i++ {
 		if _, err := c.StageEpoch(key, key); err != nil {
 			t.Fatalf("Rekey %d failed: %v", i, err)
 		}
 	}
-	// ring is full: epochs 0,1,2,3. sendEpoch=0 is oldest.
-	if c.ring.Len() != c.ring.Capacity() {
-		t.Fatalf("expected ring at capacity, got %d/%d", c.ring.Len(), c.ring.Capacity())
+
+	// Epoch 4 shares the slot of send epoch 0.
+	if _, err := c.StageEpoch(key, key); err == nil {
+		t.Fatal("expected error when send epoch would be evicted")
+	}
+	if _, ok := c.ring.Resolve(0); !ok {
+		t.Fatal("expected send epoch 0 to stay resolvable after refusal")
+	}
+	if c.epochCounter != ringCapacity-1 {
+		t.Fatalf("epoch counter changed after refusal: %d", c.epochCounter)
 	}
 
-	// Next rekey would evict epoch 0 which is still the send epoch.
-	_, err := c.StageEpoch(key, key)
-	if err == nil {
-		t.Fatal("expected error when send epoch would be evicted")
+	// Once the send epoch moves forward, the slot may be reused.
+	c.PromoteSendEpoch(ringCapacity - 1)
+	if _, err := c.StageEpoch(key, key); err != nil {
+		t.Fatalf("expected rekey to succeed after promotion: %v", err)
 	}
 }
 
@@ -284,23 +269,21 @@ func TestCrypto_RetirePreviousEpoch_DefersToRingEviction(t *testing.T) {
 	if !c.RetirePreviousEpoch() {
 		t.Fatal("expected retirement notification to be accepted")
 	}
-	if c.ring.Len() != 1 {
-		t.Fatalf("expected UDP ring to retain old session, got %d entries", c.ring.Len())
+	if _, ok := c.ring.Resolve(0); !ok {
+		t.Fatal("expected UDP ring to retain the old session")
 	}
 }
 
 func TestCrypto_Zeroize(t *testing.T) {
 	c := makeCrypto(t)
-	r := &testEpochRing{}
-	c.ring = r
 	for i := range c.sessionId {
 		c.sessionId[i] = byte(i + 1)
 	}
 
 	c.Zeroize()
 
-	if !r.zeroized {
-		t.Fatal("expected ring.ZeroizeAll to be called")
+	if _, ok := c.ring.Resolve(0); ok {
+		t.Fatal("expected ring sessions to be cleared")
 	}
 	if c.sessionId != [32]byte{} {
 		t.Fatal("expected sessionId to be zeroized")

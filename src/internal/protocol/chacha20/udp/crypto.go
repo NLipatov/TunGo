@@ -12,8 +12,6 @@ import (
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
-const defaultEpochRingCapacity = 4
-
 // Crypto manages immutable UDP sessions and resolves them via an EpochRing.
 // It holds no raw keys or handshake state.
 type Crypto struct {
@@ -36,7 +34,7 @@ func NewCrypto(
 	initialSession := newSessionWithCiphers(sessionId, sendCipher, recvCipher, isServer, initialEpoch)
 
 	return &Crypto{
-		ring:      NewEpochRing(defaultEpochRingCapacity, initialSession),
+		ring:      NewEpochRing(initialSession),
 		isServer:  isServer,
 		sessionId: sessionId,
 		routeID:   RouteIDFromSessionID(sessionId),
@@ -104,16 +102,14 @@ func (c *Crypto) StageEpoch(c2s, s2c []byte) (uint16, error) {
 		return 0, chacha20.ErrEpochExhausted
 	}
 	nextEpoch := c.epochCounter + 1
-	// Protect against evicting the active send epoch when the ring is full.
 	sendEpoch := c.currentSendEpoch()
-	if oldest, ok := c.ring.Oldest(); ok &&
-		c.ring.Len() == c.ring.Capacity() &&
-		oldest == sendEpoch {
+	// Refuse a rekey whose slot holds the send epoch.
+	// Evicting it would zeroize a session Encrypt may still use, resetting its nonce counter.
+	if nextEpoch-sendEpoch >= ringCapacity {
 		// SECURITY (R-19): Generic error to avoid revealing epoch state.
 		// Detailed reason: active send epoch would be evicted before confirmation.
 		return 0, fmt.Errorf("rekey refused: wait for confirmation before next rekey")
 	}
-
 	sendKey, recvKey := c2s, s2c
 	if c.isServer {
 		sendKey, recvKey = recvKey, sendKey
