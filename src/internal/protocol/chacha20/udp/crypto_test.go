@@ -211,6 +211,28 @@ func TestCrypto_StageEpoch_StagesNewEpoch(t *testing.T) {
 	}
 }
 
+// The epoch ring maps epoch e to slot e % ringCapacity and relies on epochs
+// being consecutive: only then does Insert evict exactly epoch e-ringCapacity,
+// and only then does the send-epoch guard in StageEpoch match slot occupancy.
+func TestCrypto_StageEpoch_AllocatesConsecutiveEpochs(t *testing.T) {
+	c := makeCrypto(t)
+	key := make([]byte, chacha20poly1305.KeySize)
+
+	var prev uint16
+	// Run past several ring wraps so every slot gets reused.
+	for i := 0; i < 3*ringCapacity; i++ {
+		epoch, err := c.StageEpoch(key, key)
+		if err != nil {
+			t.Fatalf("StageEpoch %d: %v", i, err)
+		}
+		if epoch != prev+1 {
+			t.Fatalf("StageEpoch %d allocated epoch %d, want %d", i, epoch, prev+1)
+		}
+		c.PromoteSendEpoch(epoch)
+		prev = epoch
+	}
+}
+
 func TestCrypto_StageEpoch_RefusesWhenSendEpochWouldBeEvicted(t *testing.T) {
 	c := makeCrypto(t)
 	key := make([]byte, chacha20poly1305.KeySize)
