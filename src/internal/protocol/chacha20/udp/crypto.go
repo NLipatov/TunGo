@@ -36,7 +36,7 @@ func NewCrypto(
 	initialSession := newSessionWithCiphers(sessionId, sendCipher, recvCipher, isServer, initialEpoch)
 
 	return &Crypto{
-		ring:      NewEpochRing(defaultEpochRingCapacity, initialEpoch, initialSession),
+		ring:      NewEpochRing(defaultEpochRingCapacity, initialSession),
 		isServer:  isServer,
 		sessionId: sessionId,
 		routeID:   RouteIDFromSessionID(sessionId),
@@ -91,9 +91,6 @@ func (c *Crypto) Decrypt(ciphertext []byte) ([]byte, uint16, error) {
 	if !ok {
 		return nil, 0, ErrUnknownEpoch
 	}
-	if session.Epoch() != epoch {
-		return nil, 0, ErrUnknownEpoch
-	}
 	plaintext, err := session.Decrypt(cipherPayload)
 	if err != nil {
 		return nil, 0, err
@@ -134,7 +131,7 @@ func (c *Crypto) StageEpoch(c2s, s2c []byte) (uint16, error) {
 		return 0, fmt.Errorf("rekey: build recv cipher: %w", err)
 	}
 	newSession := newSessionWithCiphers(c.sessionId, sendCipher, recvCipher, c.isServer, nextEpoch)
-	c.ring.Insert(nextEpoch, newSession)
+	c.ring.Insert(newSession)
 	c.epochCounter = nextEpoch
 	// sendEpoch is intentionally NOT updated here.
 	return nextEpoch, nil

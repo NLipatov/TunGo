@@ -15,7 +15,7 @@ func testSession(epoch uint16) *Session {
 
 func TestEpochRing_NewWithInitialSession(t *testing.T) {
 	s := testSession(0)
-	r := NewEpochRing(4, 0, s)
+	r := NewEpochRing(4, s)
 
 	if r.Current() != 0 {
 		t.Fatalf("expected Current()=0, got %d", r.Current())
@@ -28,27 +28,10 @@ func TestEpochRing_NewWithInitialSession(t *testing.T) {
 	}
 }
 
-func TestEpochRing_NewWithNilSession(t *testing.T) {
-	r := NewEpochRing(4, 0, nil)
-
-	if r.Len() != 0 {
-		t.Fatalf("expected Len()=0, got %d", r.Len())
-	}
-	if r.Current() != 0 {
-		t.Fatalf("expected Current()=0 for empty ring, got %d", r.Current())
-	}
-	if _, ok := r.ResolveCurrent(); ok {
-		t.Fatal("expected ResolveCurrent() to return false for empty ring")
-	}
-	if _, ok := r.Oldest(); ok {
-		t.Fatal("expected Oldest() to return false for empty ring")
-	}
-}
-
 func TestEpochRing_ResolveFindsInserted(t *testing.T) {
-	r := NewEpochRing(4, 0, testSession(0))
-	r.Insert(1, testSession(1))
-	r.Insert(2, testSession(2))
+	r := NewEpochRing(4, testSession(0))
+	r.Insert(testSession(1))
+	r.Insert(testSession(2))
 
 	for _, e := range []uint16{0, 1, 2} {
 		s, ok := r.Resolve(e)
@@ -66,16 +49,16 @@ func TestEpochRing_ResolveFindsInserted(t *testing.T) {
 }
 
 func TestEpochRing_InsertEvictsOldestAtCapacity(t *testing.T) {
-	r := NewEpochRing(3, 0, testSession(0))
-	r.Insert(1, testSession(1))
-	r.Insert(2, testSession(2))
+	r := NewEpochRing(3, testSession(0))
+	r.Insert(testSession(1))
+	r.Insert(testSession(2))
 
 	if r.Len() != 3 {
 		t.Fatalf("expected Len()=3, got %d", r.Len())
 	}
 
 	// Insert 4th — should evict epoch 0.
-	r.Insert(3, testSession(3))
+	r.Insert(testSession(3))
 
 	if r.Len() != 3 {
 		t.Fatalf("expected Len()=3 after eviction, got %d", r.Len())
@@ -90,9 +73,9 @@ func TestEpochRing_InsertEvictsOldestAtCapacity(t *testing.T) {
 }
 
 func TestEpochRing_Current_ReturnsLastInserted(t *testing.T) {
-	r := NewEpochRing(4, 0, testSession(0))
-	r.Insert(5, testSession(5))
-	r.Insert(10, testSession(10))
+	r := NewEpochRing(4, testSession(0))
+	r.Insert(testSession(5))
+	r.Insert(testSession(10))
 
 	if r.Current() != 10 {
 		t.Fatalf("expected Current()=10, got %d", r.Current())
@@ -100,8 +83,8 @@ func TestEpochRing_Current_ReturnsLastInserted(t *testing.T) {
 }
 
 func TestEpochRing_ResolveCurrent(t *testing.T) {
-	r := NewEpochRing(4, 0, testSession(0))
-	r.Insert(7, testSession(7))
+	r := NewEpochRing(4, testSession(0))
+	r.Insert(testSession(7))
 
 	s, ok := r.ResolveCurrent()
 	if !ok {
@@ -113,9 +96,9 @@ func TestEpochRing_ResolveCurrent(t *testing.T) {
 }
 
 func TestEpochRing_Remove(t *testing.T) {
-	r := NewEpochRing(4, 0, testSession(0))
-	r.Insert(1, testSession(1))
-	r.Insert(2, testSession(2))
+	r := NewEpochRing(4, testSession(0))
+	r.Insert(testSession(1))
+	r.Insert(testSession(2))
 
 	if !r.Remove(1) {
 		t.Fatal("expected Remove(1) to return true")
@@ -134,8 +117,8 @@ func TestEpochRing_Remove(t *testing.T) {
 }
 
 func TestEpochRing_Oldest(t *testing.T) {
-	r := NewEpochRing(4, 5, testSession(5))
-	r.Insert(10, testSession(10))
+	r := NewEpochRing(4, testSession(5))
+	r.Insert(testSession(10))
 
 	oldest, ok := r.Oldest()
 	if !ok || oldest != 5 {
@@ -144,9 +127,9 @@ func TestEpochRing_Oldest(t *testing.T) {
 }
 
 func TestEpochRing_ZeroizeAll(t *testing.T) {
-	r := NewEpochRing(4, 0, testSession(0))
-	r.Insert(1, testSession(1))
-	r.Insert(2, testSession(2))
+	r := NewEpochRing(4, testSession(0))
+	r.Insert(testSession(1))
+	r.Insert(testSession(2))
 
 	r.ZeroizeAll()
 
@@ -155,5 +138,11 @@ func TestEpochRing_ZeroizeAll(t *testing.T) {
 	}
 	if _, ok := r.ResolveCurrent(); ok {
 		t.Fatal("expected no current session after ZeroizeAll")
+	}
+	if r.Current() != 0 {
+		t.Fatalf("expected Current()=0 after ZeroizeAll, got %d", r.Current())
+	}
+	if _, ok := r.Oldest(); ok {
+		t.Fatal("expected no oldest epoch after ZeroizeAll")
 	}
 }

@@ -57,7 +57,7 @@ func (r *testEpochRing) Current() uint16 { return r.current }
 func (r *testEpochRing) Resolve(_ uint16) (*Session, bool) {
 	return r.resolveSession, r.resolveOK
 }
-func (r *testEpochRing) Insert(_ uint16, _ *Session) {}
+func (r *testEpochRing) Insert(_ *Session) {}
 func (r *testEpochRing) ResolveCurrent() (*Session, bool) {
 	return r.resolveSession, r.resolveOK
 }
@@ -298,23 +298,6 @@ func TestCrypto_StageEpoch_BadKey(t *testing.T) {
 	_, err := c.StageEpoch([]byte("short"), []byte("short"))
 	if err == nil {
 		t.Fatal("expected error for invalid key length")
-	}
-}
-
-func TestCrypto_Decrypt_EpochMismatch(t *testing.T) {
-	c := makeCrypto(t)
-	r := &testEpochRing{
-		resolveSession: newSessionWithAEAD(7, badAEAD{}),
-		resolveOK:      true,
-	}
-	c.ring = r
-
-	buf := make([]byte, MinPacketSize)
-	binary.BigEndian.PutUint16(buf[EpochOffset:EpochOffset+2], 0)
-
-	_, _, err := c.Decrypt(buf)
-	if !errors.Is(err, ErrUnknownEpoch) {
-		t.Fatalf("expected ErrUnknownEpoch on epoch mismatch, got %v", err)
 	}
 }
 
