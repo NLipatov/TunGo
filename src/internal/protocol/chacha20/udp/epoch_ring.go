@@ -15,7 +15,6 @@ type EpochRing interface {
 	Oldest() (uint16, bool)
 	Len() int
 	Capacity() int
-	Remove(epoch uint16) bool
 	// ZeroizeAll zeros all sessions in the ring.
 	// MUST be called during crypto teardown to ensure key material is cleared.
 	// After this call, all sessions in the ring are unusable.
@@ -87,19 +86,6 @@ func (r *defaultEpochRing) Len() int {
 
 func (r *defaultEpochRing) Capacity() int {
 	return r.capacity
-}
-
-func (r *defaultEpochRing) Remove(epoch uint16) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for i, session := range r.sessions {
-		if session.epoch == epoch {
-			session.Zeroize()
-			r.sessions = append(r.sessions[:i], r.sessions[i+1:]...)
-			return true
-		}
-	}
-	return false
 }
 
 // ZeroizeAll zeros all sessions in the ring.

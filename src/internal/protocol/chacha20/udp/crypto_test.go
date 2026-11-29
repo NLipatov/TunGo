@@ -48,7 +48,6 @@ type testEpochRing struct {
 	hasOldest      bool
 	resolveSession *Session
 	resolveOK      bool
-	removeResult   bool
 	zeroized       bool
 }
 
@@ -60,7 +59,6 @@ func (r *testEpochRing) Insert(_ *Session)      {}
 func (r *testEpochRing) Oldest() (uint16, bool) { return r.oldest, r.hasOldest }
 func (r *testEpochRing) Len() int               { return r.lenVal }
 func (r *testEpochRing) Capacity() int          { return r.capVal }
-func (r *testEpochRing) Remove(_ uint16) bool   { return r.removeResult }
 func (r *testEpochRing) ZeroizeAll()            { r.zeroized = true }
 
 func makeCrypto(t *testing.T) *Crypto {

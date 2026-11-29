@@ -82,27 +82,6 @@ func TestEpochRing_Current_ReturnsLastInserted(t *testing.T) {
 	}
 }
 
-func TestEpochRing_Remove(t *testing.T) {
-	r := NewEpochRing(4, testSession(0))
-	r.Insert(testSession(1))
-	r.Insert(testSession(2))
-
-	if !r.Remove(1) {
-		t.Fatal("expected Remove(1) to return true")
-	}
-	if r.Len() != 2 {
-		t.Fatalf("expected Len()=2, got %d", r.Len())
-	}
-	if _, ok := r.Resolve(1); ok {
-		t.Fatal("expected epoch 1 to be removed")
-	}
-
-	// Remove non-existent.
-	if r.Remove(99) {
-		t.Fatal("expected Remove(99) to return false")
-	}
-}
-
 func TestEpochRing_Oldest(t *testing.T) {
 	r := NewEpochRing(4, testSession(5))
 	r.Insert(testSession(10))
