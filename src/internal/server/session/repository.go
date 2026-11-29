@@ -76,15 +76,15 @@ func (s *Repository) GetByInternalAddrPort(addr netip.Addr) (*Peer, error) {
 	return value, nil
 }
 
-func (s *Repository) GetByRouteID(routeID uint64) (*Peer, error) {
+func (s *Repository) GetByRouteID(routeID uint64) (*Peer, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	value, found := s.routeIDToPeer[routeID]
 	if !found {
-		return nil, ErrNotFound
+		return nil, false
 	}
-	return value, nil
+	return value, true
 }
 
 func (s *Repository) UpdateExternalAddr(peer *Peer, newAddr netip.AddrPort) {

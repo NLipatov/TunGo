@@ -88,14 +88,14 @@ func ipv4Packet(src, dst netip.Addr) []byte {
 	return packet
 }
 
-func TestServer_HandleEstablishedWritesPlaintextToTun(t *testing.T) {
+func TestServer_HandleKnownPeerWritesPlaintextToTun(t *testing.T) {
 	internal := netip.MustParseAddr("10.0.0.2")
 	plaintext := ipv4Packet(internal, netip.MustParseAddr("1.1.1.1"))
 	crypto := &passthroughCrypto{plaintext: plaintext}
 	peer := session.NewPeer(crypto, nil, internal, netip.MustParseAddrPort("192.0.2.1:1"), nil)
 	tun := &testTun{}
 	server := &Server{tun: tun, peers: session.NewRepository()}
-	if err := server.handleEstablished(peer.ExternalAddrPort(), peer, nil); err != nil {
+	if err := server.handleKnownPeer(peer.ExternalAddrPort(), peer, nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(tun.writes) != 1 || string(tun.writes[0]) != string(plaintext) {
@@ -129,9 +129,11 @@ func TestServer_HandleDatagramLooksUpPeerByRouteID(t *testing.T) {
 	if peer.ExternalAddrPort() != roamed {
 		t.Fatalf("external address = %v, want %v", peer.ExternalAddrPort(), roamed)
 	}
+	// An unknown route ID goes to registration, which rejects the frame
+	// without destination metadata before any registrar work.
 	binary.BigEndian.PutUint64(frame[:udpcrypto.RouteIDLength], routeID+1)
-	if err := server.handleDatagram(roamed, frame, nil); err != nil {
-		t.Fatal(err)
+	if err := server.handleDatagram(roamed, frame, nil); err == nil {
+		t.Fatal("unknown route ID must go to registration")
 	}
 	if crypto.decrypts != 1 {
 		t.Fatalf("unknown route ID must not trial-decrypt peers: decrypts=%d", crypto.decrypts)
