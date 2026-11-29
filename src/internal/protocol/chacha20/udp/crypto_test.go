@@ -1,7 +1,6 @@
 package udp
 
 import (
-	"crypto/cipher"
 	"encoding/binary"
 	"errors"
 	"testing"
@@ -57,38 +56,12 @@ func (r *testEpochRing) Current() uint16 { return r.current }
 func (r *testEpochRing) Resolve(_ uint16) (*Session, bool) {
 	return r.resolveSession, r.resolveOK
 }
-func (r *testEpochRing) Insert(_ *Session) {}
-func (r *testEpochRing) ResolveCurrent() (*Session, bool) {
-	return r.resolveSession, r.resolveOK
-}
+func (r *testEpochRing) Insert(_ *Session)      {}
 func (r *testEpochRing) Oldest() (uint16, bool) { return r.oldest, r.hasOldest }
 func (r *testEpochRing) Len() int               { return r.lenVal }
 func (r *testEpochRing) Capacity() int          { return r.capVal }
 func (r *testEpochRing) Remove(_ uint16) bool   { return r.removeResult }
 func (r *testEpochRing) ZeroizeAll()            { r.zeroized = true }
-
-type badAEAD struct{}
-
-func (badAEAD) NonceSize() int { return chacha20poly1305.NonceSize }
-func (badAEAD) Overhead() int  { return chacha20poly1305.Overhead }
-func (badAEAD) Seal(dst, nonce, plaintext, additionalData []byte) []byte {
-	_ = nonce
-	_ = additionalData
-	out := make([]byte, len(dst)+len(plaintext))
-	copy(out, dst)
-	copy(out[len(dst):], plaintext)
-	return out
-}
-func (badAEAD) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, error) {
-	_ = nonce
-	_ = ciphertext
-	_ = additionalData
-	return dst, nil
-}
-
-func newSessionWithAEAD(epoch uint16, a cipher.AEAD) *Session {
-	return newSessionWithCiphers([32]byte{}, a, a, false, epoch)
-}
 
 func makeCrypto(t *testing.T) *Crypto {
 	t.Helper()
@@ -221,10 +194,9 @@ func TestCrypto_Decrypt_UnknownEpoch(t *testing.T) {
 	}
 }
 
-func TestCrypto_Encrypt_NoActiveSession(t *testing.T) {
-	// Create crypto, then manipulate ring to have no sessions.
+func TestCrypto_Encrypt_SendEpochSessionMissing(t *testing.T) {
+	// Epoch 0 stays in the ring; Encrypt must not fall back to it.
 	c := makeCrypto(t)
-	c.ring.Remove(0)
 	c.PromoteSendEpoch(99)
 
 	buf := make(
@@ -234,7 +206,7 @@ func TestCrypto_Encrypt_NoActiveSession(t *testing.T) {
 	)
 	_, err := c.Encrypt(buf)
 	if err == nil {
-		t.Fatal("expected error when no active session")
+		t.Fatal("expected error when the send epoch session is missing")
 	}
 }
 

@@ -55,11 +55,7 @@ func (c *Crypto) Encrypt(plaintext []byte) ([]byte, error) {
 
 	session, ok := c.ring.Resolve(epoch)
 	if !ok {
-		// Should not happen; fall back to latest known session to avoid drop.
-		session, ok = c.ring.ResolveCurrent()
-		if !ok {
-			return nil, fmt.Errorf("no active session")
-		}
+		return nil, fmt.Errorf("send epoch %d session missing", epoch)
 	}
 	// Layout contract for UDP encrypt input:
 	// [8B route-id reserved][12B nonce reserved][payload]

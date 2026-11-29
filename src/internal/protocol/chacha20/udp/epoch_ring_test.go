@@ -82,19 +82,6 @@ func TestEpochRing_Current_ReturnsLastInserted(t *testing.T) {
 	}
 }
 
-func TestEpochRing_ResolveCurrent(t *testing.T) {
-	r := NewEpochRing(4, testSession(0))
-	r.Insert(testSession(7))
-
-	s, ok := r.ResolveCurrent()
-	if !ok {
-		t.Fatal("expected ResolveCurrent() to succeed")
-	}
-	if s.Epoch() != 7 {
-		t.Fatalf("expected current session epoch=7, got %d", s.Epoch())
-	}
-}
-
 func TestEpochRing_Remove(t *testing.T) {
 	r := NewEpochRing(4, testSession(0))
 	r.Insert(testSession(1))
@@ -135,9 +122,6 @@ func TestEpochRing_ZeroizeAll(t *testing.T) {
 
 	if r.Len() != 0 {
 		t.Fatalf("expected ring to be empty after ZeroizeAll, got len=%d", r.Len())
-	}
-	if _, ok := r.ResolveCurrent(); ok {
-		t.Fatal("expected no current session after ZeroizeAll")
 	}
 	if r.Current() != 0 {
 		t.Fatalf("expected Current()=0 after ZeroizeAll, got %d", r.Current())

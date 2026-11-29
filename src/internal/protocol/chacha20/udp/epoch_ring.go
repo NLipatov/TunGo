@@ -12,7 +12,6 @@ type EpochRing interface {
 	Current() uint16
 	Resolve(epoch uint16) (*Session, bool)
 	Insert(session *Session)
-	ResolveCurrent() (*Session, bool)
 	Oldest() (uint16, bool)
 	Len() int
 	Capacity() int
@@ -69,15 +68,6 @@ func (r *defaultEpochRing) Insert(session *Session) {
 		r.sessions = r.sessions[1:]
 	}
 	r.sessions = append(r.sessions, session)
-}
-
-func (r *defaultEpochRing) ResolveCurrent() (*Session, bool) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	if len(r.sessions) == 0 {
-		return nil, false
-	}
-	return r.sessions[len(r.sessions)-1], true
 }
 
 func (r *defaultEpochRing) Oldest() (uint16, bool) {
