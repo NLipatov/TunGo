@@ -105,13 +105,10 @@ func (s *Server) runTransport() error {
 		n, oobn, _, addr, err := s.conn.ReadMsgUDPAddrPort(frame[:], oob[:])
 		if err != nil {
 			if s.ctx.Err() != nil {
-				s.closeRegistrations()
+				s.registrar.closeAll()
 				return nil
 			}
 			slog.Warn("failed to read from UDP", "err", err)
-			continue
-		}
-		if n == 0 {
 			continue
 		}
 		if err := s.handleDatagram(addr, frame[:n], oob[:oobn]); err != nil {
@@ -135,29 +132,39 @@ func (s *Server) reapIdlePeers() {
 	}
 }
 
-func (s *Server) closeRegistrations() {
-	if s.registrar != nil {
-		s.registrar.closeAll()
-	}
-}
-
 func (s *Server) handleDatagram(clientAddrPort netip.AddrPort, frame, oob []byte) error {
 	routeID, ok := udpcrypto.ReadRouteID(frame)
 	if !ok {
 		return nil
 	}
-	peer, err := s.peers.GetByRouteID(routeID)
+	peer, found := s.peers.GetByRouteID(routeID)
+	if !found {
+		return s.handleNewPeer(clientAddrPort, frame, oob)
+	}
+	return s.handleKnownPeer(clientAddrPort, peer, frame)
+}
+
+func (s *Server) handleNewPeer(clientAddrPort netip.AddrPort, frame, oob []byte) error {
+	serverAddr, err := datagramDestination(oob)
 	if err != nil {
-		if s.registrar != nil {
-			serverAddr, err := datagramDestination(oob)
-			if err != nil {
-				return err
-			}
-			s.registrar.enqueuePacket(registrationKey{clientAddrPort: clientAddrPort, serverAddr: serverAddr}, frame)
-		}
+		return err
+	}
+	s.registrar.enqueuePacket(registrationKey{
+		clientAddrPort: clientAddrPort,
+		serverAddr:     serverAddr,
+	}, frame)
+	return nil
+}
+
+func (s *Server) handleKnownPeer(addr netip.AddrPort, peer *session.Peer, frame []byte) error {
+	plaintext, epoch, err := peer.Decrypt(frame)
+	if err != nil {
 		return nil
 	}
-	return s.handleEstablished(clientAddrPort, peer, frame)
+	if peer.ExternalAddrPort() != addr {
+		s.peers.UpdateExternalAddr(peer, addr)
+	}
+	return s.handleDecrypted(peer, epoch, plaintext)
 }
 
 // Copy the destination out of the receive buffer before it is reused. A missing
@@ -178,17 +185,6 @@ func datagramDestination(oob []byte) (netip.Addr, error) {
 		return addr.Unmap(), nil
 	}
 	return netip.Addr{}, errors.New("UDP destination control message missing")
-}
-
-func (s *Server) handleEstablished(addr netip.AddrPort, peer *session.Peer, frame []byte) error {
-	plaintext, epoch, err := peer.Decrypt(frame)
-	if err != nil {
-		return nil
-	}
-	if peer.ExternalAddrPort() != addr {
-		s.peers.UpdateExternalAddr(peer, addr)
-	}
-	return s.handleDecrypted(peer, epoch, plaintext)
 }
 
 func (s *Server) handleDecrypted(

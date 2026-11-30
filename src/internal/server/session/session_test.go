@@ -116,8 +116,9 @@ func TestRepository_AddRouteUpdateAndDelete(t *testing.T) {
 	}
 	got, err := repo.GetByInternalAddrPort(internal)
 	assertPeer(got, err)
-	got, err = repo.GetByRouteID(42)
-	assertPeer(got, err)
+	if got, found := repo.GetByRouteID(42); !found || got != peer {
+		t.Fatalf("route ID lookup: peer=%p found=%v", got, found)
+	}
 	got, err = repo.FindByDestinationIP(netip.MustParseAddr("10.10.3.4"))
 	assertPeer(got, err)
 	got, err = repo.FindByDestinationIP(netip.MustParseAddr("2001:db8::2"))
@@ -138,8 +139,8 @@ func TestRepository_AddRouteUpdateAndDelete(t *testing.T) {
 	if _, err := repo.GetByInternalAddrPort(internal); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("deleted peer lookup error = %v", err)
 	}
-	if _, err := repo.GetByRouteID(42); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("deleted route ID lookup error = %v", err)
+	if _, found := repo.GetByRouteID(42); found {
+		t.Fatal("deleted peer must not be found by route ID")
 	}
 }
 

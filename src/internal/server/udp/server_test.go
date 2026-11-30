@@ -6,13 +6,16 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"net"
 	"net/netip"
 	"testing"
+	"time"
 
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/chacha20/rekey"
 	udpcrypto "tungo/internal/protocol/chacha20/udp"
 	"tungo/internal/protocol/keys"
+	"tungo/internal/protocol/noise"
 	tunnelrekey "tungo/internal/protocol/rekey"
 	"tungo/internal/protocol/servicepacket"
 	"tungo/internal/server/session"
@@ -88,14 +91,14 @@ func ipv4Packet(src, dst netip.Addr) []byte {
 	return packet
 }
 
-func TestServer_HandleEstablishedWritesPlaintextToTun(t *testing.T) {
+func TestServer_HandleKnownPeerWritesPlaintextToTun(t *testing.T) {
 	internal := netip.MustParseAddr("10.0.0.2")
 	plaintext := ipv4Packet(internal, netip.MustParseAddr("1.1.1.1"))
 	crypto := &passthroughCrypto{plaintext: plaintext}
 	peer := session.NewPeer(crypto, nil, internal, netip.MustParseAddrPort("192.0.2.1:1"), nil)
 	tun := &testTun{}
 	server := &Server{tun: tun, peers: session.NewRepository()}
-	if err := server.handleEstablished(peer.ExternalAddrPort(), peer, nil); err != nil {
+	if err := server.handleKnownPeer(peer.ExternalAddrPort(), peer, nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(tun.writes) != 1 || string(tun.writes[0]) != string(plaintext) {
@@ -129,9 +132,11 @@ func TestServer_HandleDatagramLooksUpPeerByRouteID(t *testing.T) {
 	if peer.ExternalAddrPort() != roamed {
 		t.Fatalf("external address = %v, want %v", peer.ExternalAddrPort(), roamed)
 	}
+	// An unknown route ID goes to registration, which rejects the frame
+	// without destination metadata before any registrar work.
 	binary.BigEndian.PutUint64(frame[:udpcrypto.RouteIDLength], routeID+1)
-	if err := server.handleDatagram(roamed, frame, nil); err != nil {
-		t.Fatal(err)
+	if err := server.handleDatagram(roamed, frame, nil); err == nil {
+		t.Fatal("unknown route ID must go to registration")
 	}
 	if crypto.decrypts != 1 {
 		t.Fatalf("unknown route ID must not trial-decrypt peers: decrypts=%d", crypto.decrypts)
@@ -148,6 +153,112 @@ func TestServer_RegistrationRequiresDestination(t *testing.T) {
 	}
 	if count := registrationCount(r); count != 0 {
 		t.Fatalf("registrations = %d, want 0", count)
+	}
+}
+
+type failingCrypto struct {
+	routeID uint64
+}
+
+func (failingCrypto) Encrypt(data []byte) ([]byte, error) { return data, nil }
+func (failingCrypto) Decrypt([]byte) ([]byte, uint16, error) {
+	return nil, 0, errors.New("authentication failed")
+}
+func (c failingCrypto) RouteID() uint64 { return c.routeID }
+
+func TestServer_HandleDatagramDropsUndecryptablePacketOfKnownPeer(t *testing.T) {
+	const routeID uint64 = 0x0102030405060708
+	external := netip.MustParseAddrPort("192.0.2.1:51820")
+	peer := session.NewPeer(failingCrypto{routeID: routeID}, nil, netip.MustParseAddr("10.0.0.2"), external, nil)
+	peers := session.NewRepository()
+	peers.Add(peer)
+	tun := &testTun{}
+	server := &Server{tun: tun, peers: peers}
+	frame := make([]byte, udpcrypto.MinPacketSize)
+	binary.BigEndian.PutUint64(frame[:udpcrypto.RouteIDLength], routeID)
+
+	if err := server.handleDatagram(netip.MustParseAddrPort("192.0.2.2:51820"), frame, nil); err != nil {
+		t.Fatalf("undecryptable packet must be dropped silently, got %v", err)
+	}
+	if len(tun.writes) != 0 {
+		t.Fatalf("TUN writes = %d, want 0", len(tun.writes))
+	}
+	// An unauthenticated packet must not move the peer to its source address.
+	if peer.ExternalAddrPort() != external {
+		t.Fatalf("external address = %v, want %v", peer.ExternalAddrPort(), external)
+	}
+}
+
+// blockingHandshake signals when registration receives its first packet and
+// then waits on the registration queue until the queue is closed.
+type blockingHandshake struct {
+	udpRegHandshake
+	started chan struct{}
+	ended   chan struct{}
+}
+
+func (h *blockingHandshake) ServerSideHandshake(transport noise.HandshakeTransport) (int, error) {
+	buf := make([]byte, 2048)
+	if _, err := transport.Read(buf); err != nil {
+		return 0, err
+	}
+	close(h.started)
+	_, err := transport.Read(buf)
+	close(h.ended)
+	return 0, err
+}
+
+func TestServer_RunTransportRegistersUnknownPeerAndClosesRegistrationsOnCancel(t *testing.T) {
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	if err := setControlMessage(conn); err != nil {
+		t.Fatal(err)
+	}
+
+	h := &blockingHandshake{started: make(chan struct{}), ended: make(chan struct{})}
+	// The registrar outlives the server context, so only closeAll can close its queues.
+	r := newRegistrar(
+		context.Background(), conn, session.NewRepository(),
+		func() handshake { return h }, nil,
+		netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{},
+	)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	server := &Server{ctx: ctx, conn: conn, peers: session.NewRepository(), registrar: r}
+	done := make(chan error, 1)
+	go func() { done <- server.runTransport() }()
+
+	client, err := net.DialUDP("udp4", nil, conn.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	if _, err := client.Write(make([]byte, udpcrypto.MinPacketSize)); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-h.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("unknown peer packet did not reach registration")
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("runTransport returned %v, want nil on cancellation", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("runTransport did not stop after cancellation")
+	}
+	select {
+	case <-h.ended:
+	case <-time.After(2 * time.Second):
+		t.Fatal("registration queue was not closed on shutdown")
 	}
 }
 
