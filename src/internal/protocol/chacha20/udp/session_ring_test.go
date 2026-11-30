@@ -19,25 +19,25 @@ func isZeroized(s *Session) bool {
 	return s.SessionId == [32]byte{}
 }
 
-func TestEpochRing_ResolvesInitialSession(t *testing.T) {
+func TestSessionRing_GetsInitialSession(t *testing.T) {
 	initial := testSession(0)
-	r := NewEpochRing(initial)
+	r := newSessionRing(initial)
 
-	s, ok := r.Resolve(0)
+	s, ok := r.Get(0)
 	if !ok || s != initial {
-		t.Fatalf("Resolve(0) = %p, %v; want initial session", s, ok)
+		t.Fatalf("Get(0) = %p, %v; want initial session", s, ok)
 	}
 }
 
-func TestEpochRing_ResolveFindsInserted(t *testing.T) {
-	r := NewEpochRing(testSession(0))
+func TestSessionRing_GetFindsInserted(t *testing.T) {
+	r := newSessionRing(testSession(0))
 	r.Insert(testSession(1))
 	r.Insert(testSession(2))
 
 	for _, e := range []uint16{0, 1, 2} {
-		s, ok := r.Resolve(e)
+		s, ok := r.Get(e)
 		if !ok {
-			t.Fatalf("expected Resolve(%d) to succeed", e)
+			t.Fatalf("expected Get(%d) to succeed", e)
 		}
 		if s.Epoch() != e {
 			t.Fatalf("expected Epoch()=%d, got %d", e, s.Epoch())
@@ -45,47 +45,47 @@ func TestEpochRing_ResolveFindsInserted(t *testing.T) {
 	}
 }
 
-func TestEpochRing_ResolveRejectsEmptySlot(t *testing.T) {
-	r := NewEpochRing(testSession(0))
+func TestSessionRing_GetRejectsEmptySlot(t *testing.T) {
+	r := newSessionRing(testSession(0))
 
-	if _, ok := r.Resolve(3); ok {
-		t.Fatal("expected Resolve of an empty slot to fail")
+	if _, ok := r.Get(3); ok {
+		t.Fatal("expected Get of an empty slot to fail")
 	}
 }
 
-func TestEpochRing_ResolveRejectsEpochSharingSlot(t *testing.T) {
+func TestSessionRing_GetRejectsEpochSharingSlot(t *testing.T) {
 	// Epoch 4 maps to the slot that holds epoch 0.
-	r := NewEpochRing(testSession(0))
+	r := newSessionRing(testSession(0))
 
-	if _, ok := r.Resolve(ringCapacity); ok {
-		t.Fatalf("expected Resolve(%d) to fail while its slot holds epoch 0", ringCapacity)
+	if _, ok := r.Get(ringCapacity); ok {
+		t.Fatalf("expected Get(%d) to fail while its slot holds epoch 0", ringCapacity)
 	}
 }
 
-func TestEpochRing_InsertEvictsEpochSharingSlot(t *testing.T) {
+func TestSessionRing_InsertEvictsEpochSharingSlot(t *testing.T) {
 	evicted := testSession(0)
-	r := NewEpochRing(evicted)
+	r := newSessionRing(evicted)
 	for e := uint16(1); e <= ringCapacity; e++ {
 		r.Insert(testSession(e))
 	}
 
-	if _, ok := r.Resolve(0); ok {
+	if _, ok := r.Get(0); ok {
 		t.Fatal("expected epoch 0 to be evicted by epoch 4")
 	}
 	if !isZeroized(evicted) {
 		t.Fatal("expected evicted session to be zeroized")
 	}
 	for e := uint16(1); e <= ringCapacity; e++ {
-		if _, ok := r.Resolve(e); !ok {
+		if _, ok := r.Get(e); !ok {
 			t.Fatalf("expected epoch %d to remain resolvable", e)
 		}
 	}
 }
 
-func TestEpochRing_ZeroizeAll(t *testing.T) {
+func TestSessionRing_ZeroizeAll(t *testing.T) {
 	// Leave one slot empty: ZeroizeAll must skip it.
 	sessions := []*Session{testSession(0), testSession(1), testSession(2)}
-	r := NewEpochRing(sessions[0])
+	r := newSessionRing(sessions[0])
 	r.Insert(sessions[1])
 	r.Insert(sessions[2])
 
@@ -95,7 +95,7 @@ func TestEpochRing_ZeroizeAll(t *testing.T) {
 		if !isZeroized(s) {
 			t.Fatalf("expected session of epoch %d to be zeroized", s.Epoch())
 		}
-		if _, ok := r.Resolve(s.Epoch()); ok {
+		if _, ok := r.Get(s.Epoch()); ok {
 			t.Fatalf("expected epoch %d to be unresolvable after ZeroizeAll", s.Epoch())
 		}
 	}

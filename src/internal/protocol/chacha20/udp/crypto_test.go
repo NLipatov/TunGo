@@ -198,11 +198,11 @@ func TestCrypto_StageEpoch_StagesNewEpoch(t *testing.T) {
 	if epoch != 1 {
 		t.Fatalf("expected epoch=1, got %d", epoch)
 	}
-	if _, ok := c.ring.Resolve(0); !ok {
+	if _, ok := c.sessions.Get(0); !ok {
 		t.Fatal("expected the previous epoch to stay resolvable")
 	}
 
-	s, ok := c.ring.Resolve(epoch)
+	s, ok := c.sessions.Get(epoch)
 	if !ok {
 		t.Fatal("expected new epoch to be resolvable")
 	}
@@ -211,7 +211,7 @@ func TestCrypto_StageEpoch_StagesNewEpoch(t *testing.T) {
 	}
 }
 
-// The epoch ring maps epoch e to slot e % ringCapacity and relies on epochs
+// The session ring maps epoch e to slot e % ringCapacity and relies on epochs
 // being consecutive: only then does Insert evict exactly epoch e-ringCapacity,
 // and only then does the send-epoch guard in StageEpoch match slot occupancy.
 func TestCrypto_StageEpoch_AllocatesConsecutiveEpochs(t *testing.T) {
@@ -248,7 +248,7 @@ func TestCrypto_StageEpoch_RefusesWhenSendEpochWouldBeEvicted(t *testing.T) {
 	if _, err := c.StageEpoch(key, key); err == nil {
 		t.Fatal("expected error when send epoch would be evicted")
 	}
-	if _, ok := c.ring.Resolve(0); !ok {
+	if _, ok := c.sessions.Get(0); !ok {
 		t.Fatal("expected send epoch 0 to stay resolvable after refusal")
 	}
 	if c.epochCounter != ringCapacity-1 {
@@ -291,7 +291,7 @@ func TestCrypto_RetirePreviousEpoch_DefersToRingEviction(t *testing.T) {
 	if !c.RetirePreviousEpoch() {
 		t.Fatal("expected retirement notification to be accepted")
 	}
-	if _, ok := c.ring.Resolve(0); !ok {
+	if _, ok := c.sessions.Get(0); !ok {
 		t.Fatal("expected UDP ring to retain the old session")
 	}
 }
@@ -304,7 +304,7 @@ func TestCrypto_Zeroize(t *testing.T) {
 
 	c.Zeroize()
 
-	if _, ok := c.ring.Resolve(0); ok {
+	if _, ok := c.sessions.Get(0); ok {
 		t.Fatal("expected ring sessions to be cleared")
 	}
 	if c.sessionId != [32]byte{} {

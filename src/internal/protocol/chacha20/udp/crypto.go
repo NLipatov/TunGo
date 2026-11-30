@@ -12,10 +12,10 @@ import (
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
-// Crypto manages immutable UDP sessions and resolves them via an EpochRing.
+// Crypto manages immutable UDP sessions and resolves them by epoch via sessionRing.
 // It holds no raw keys or handshake state.
 type Crypto struct {
-	ring         EpochRing
+	sessions     *sessionRing
 	isServer     bool
 	sessionId    [32]byte
 	routeID      uint64
@@ -34,7 +34,7 @@ func NewCrypto(
 	initialSession := newSessionWithCiphers(sessionId, sendCipher, recvCipher, isServer, initialEpoch)
 
 	return &Crypto{
-		ring:      NewEpochRing(initialSession),
+		sessions:  newSessionRing(initialSession),
 		isServer:  isServer,
 		sessionId: sessionId,
 		routeID:   RouteIDFromSessionID(sessionId),
@@ -51,7 +51,7 @@ func (c *Crypto) Encrypt(plaintext []byte) ([]byte, error) {
 	epoch := c.sendEpoch
 	c.mu.RUnlock()
 
-	session, ok := c.ring.Resolve(epoch)
+	session, ok := c.sessions.Get(epoch)
 	if !ok {
 		return nil, fmt.Errorf("send epoch %d session missing", epoch)
 	}
@@ -81,7 +81,7 @@ func (c *Crypto) Decrypt(ciphertext []byte) ([]byte, uint16, error) {
 
 	cipherPayload := ciphertext[NonceOffset:]
 	epoch := binary.BigEndian.Uint16(cipherPayload[core.NonceEpochOffset:chacha20poly1305.NonceSize])
-	session, ok := c.ring.Resolve(epoch)
+	session, ok := c.sessions.Get(epoch)
 	if !ok {
 		return nil, 0, ErrUnknownEpoch
 	}
@@ -123,7 +123,7 @@ func (c *Crypto) StageEpoch(c2s, s2c []byte) (uint16, error) {
 		return 0, fmt.Errorf("rekey: build recv cipher: %w", err)
 	}
 	newSession := newSessionWithCiphers(c.sessionId, sendCipher, recvCipher, c.isServer, nextEpoch)
-	c.ring.Insert(newSession)
+	c.sessions.Insert(newSession)
 	c.epochCounter = nextEpoch
 	// sendEpoch is intentionally NOT updated here.
 	return nextEpoch, nil
@@ -153,8 +153,8 @@ func (c *Crypto) RetirePreviousEpoch() bool { return true }
 
 // Zeroize overwrites all key material with zeros.
 // After this call, the crypto instance is unusable.
-// SECURITY INVARIANT: All session keys in the EpochRing are zeroed.
-// This is guaranteed by the EpochRing interface (ZeroizeAll is mandatory).
+// SECURITY INVARIANT: Zeroize clears every session in the ring, so no key
+// material of any epoch survives.
 func (c *Crypto) Zeroize() {
 	c.rekeyMu.Lock()
 	defer c.rekeyMu.Unlock()
@@ -165,6 +165,5 @@ func (c *Crypto) Zeroize() {
 	securemem.ZeroBytes(c.sessionId[:])
 
 	// Zero all sessions in the ring.
-	// ZeroizeAll is part of EpochRing interface - no type assertion needed.
-	c.ring.ZeroizeAll()
+	c.sessions.ZeroizeAll()
 }
