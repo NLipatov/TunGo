@@ -10,9 +10,6 @@ func (h *IKHandshake) StartRekeyV2(prologue []byte) ([]byte, error) {
 	if !h.Supports(CapabilityRekeyV2) {
 		return nil, fmt.Errorf("noise: rekey v2 was not negotiated")
 	}
-	if err := h.validateClientConfig(); err != nil {
-		return nil, err
-	}
 	if h.pendingRekey != nil {
 		return nil, fmt.Errorf("noise: rekey already in progress")
 	}
@@ -58,9 +55,6 @@ func (h *IKHandshake) FinishRekeyV2(msg2 []byte) ([]byte, []byte, error) {
 func (h *IKHandshake) RespondRekeyV2(prologue, msg1 []byte) ([]byte, []byte, []byte, error) {
 	if !h.Supports(CapabilityRekeyV2) {
 		return nil, nil, nil, fmt.Errorf("noise: rekey v2 was not negotiated")
-	}
-	if err := h.validateServerConfig(); err != nil {
-		return nil, nil, nil, err
 	}
 	hs, err := h.newResponderState(prologue)
 	if err != nil {

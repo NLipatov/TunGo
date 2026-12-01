@@ -120,10 +120,6 @@ func (h *IKHandshake) AllowedIPs() []netip.Prefix {
 // ServerSideHandshake performs Noise IK as responder with DoS protection.
 // Returns the client's ClientID for IP allocation at registration time.
 func (h *IKHandshake) ServerSideHandshake(conn HandshakeTransport) (int, error) {
-	if err := h.validateServerConfig(); err != nil {
-		return 0, err
-	}
-
 	msgWithVersion, err := readHandshakeMessage(conn, "noise: read msg1")
 	if err != nil {
 		return 0, err
@@ -158,10 +154,6 @@ func (h *IKHandshake) ServerSideHandshake(conn HandshakeTransport) (int, error) 
 
 // ClientSideHandshake performs Noise IK as initiator.
 func (h *IKHandshake) ClientSideHandshake(conn net.Conn) error {
-	if err := h.validateClientConfig(); err != nil {
-		return err
-	}
-
 	hs, response, err := h.initiatorAttempt(conn, "noise: send msg1", "noise: read response")
 	if err != nil {
 		return err
@@ -197,26 +189,6 @@ func (h *IKHandshake) ClientSideHandshake(conn net.Conn) error {
 		return err
 	}
 	h.applySessionMaterial(material)
-	return nil
-}
-
-func (h *IKHandshake) validateServerConfig() error {
-	if h.serverPrivKey == nil || h.serverPubKey == nil {
-		return ErrMissingServerKey
-	}
-	if h.allowedPeers == nil {
-		return ErrMissingAllowedPeers
-	}
-	return nil
-}
-
-func (h *IKHandshake) validateClientConfig() error {
-	if h.clientPrivKey == nil || h.clientPubKey == nil {
-		return ErrMissingClientKey
-	}
-	if h.peerPubKey == nil {
-		return ErrMissingServerKey
-	}
 	return nil
 }
 

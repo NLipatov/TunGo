@@ -192,29 +192,19 @@ func TestIKHandshake_Extra_GettersAndNilResult(t *testing.T) {
 	}
 }
 
-func TestIKHandshake_Server_ReadErrorAndMissingServerKey(t *testing.T) {
-	t.Run("missing server key", func(t *testing.T) {
-		h := NewIKHandshakeServer(nil, nil, newTestAllowedPeers(nil), nil, nil)
-		_, err := h.ServerSideHandshake(&queueTransport{})
-		if !errors.Is(err, ErrMissingServerKey) {
-			t.Fatalf("expected ErrMissingServerKey, got %v", err)
-		}
-	})
-
-	t.Run("read error", func(t *testing.T) {
-		serverKP, _ := cipherSuite.GenerateKeypair(nil)
-		h := NewIKHandshakeServer(
-			serverKP.Public,
-			serverKP.Private,
-			newTestAllowedPeers(nil),
-			nil,
-			nil,
-		)
-		_, err := h.ServerSideHandshake(&queueTransport{readErr: io.ErrUnexpectedEOF})
-		if err == nil || !strings.Contains(err.Error(), "noise: read msg1") {
-			t.Fatalf("expected wrapped read msg1 error, got %v", err)
-		}
-	})
+func TestIKHandshake_Server_ReadError(t *testing.T) {
+	serverKP, _ := cipherSuite.GenerateKeypair(nil)
+	h := NewIKHandshakeServer(
+		serverKP.Public,
+		serverKP.Private,
+		newTestAllowedPeers(nil),
+		nil,
+		nil,
+	)
+	_, err := h.ServerSideHandshake(&queueTransport{readErr: io.ErrUnexpectedEOF})
+	if err == nil || !strings.Contains(err.Error(), "noise: read msg1") {
+		t.Fatalf("expected wrapped read msg1 error, got %v", err)
+	}
 }
 
 func TestIKHandshake_Server_UnderLoadCookieRequiredBranches(t *testing.T) {

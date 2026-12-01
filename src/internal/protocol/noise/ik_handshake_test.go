@@ -425,58 +425,6 @@ func TestIKHandshake_FreshEphemeralPerHandshake(t *testing.T) {
 	}
 }
 
-func TestIKHandshake_MissingClientKey(t *testing.T) {
-	serverPubKey := make([]byte, 32)
-
-	// Client without keys
-	clientHS := NewIKHandshakeClient(nil, nil, serverPubKey)
-
-	// Create a mock transport
-	clientConn, _ := net.Pipe()
-	defer closeTestConn(clientConn)
-	clientAdapter, _ := transport.NewFramedConn(clientConn, 2048)
-
-	err := clientHS.ClientSideHandshake(clientAdapter)
-	if err == nil || err != ErrMissingClientKey {
-		t.Fatalf("expected ErrMissingClientKey, got: %v", err)
-	}
-}
-
-func TestIKHandshake_MissingServerKey(t *testing.T) {
-	clientKP, _ := cipherSuite.GenerateKeypair(nil)
-
-	// Client without server's public key
-	clientHS := NewIKHandshakeClient(clientKP.Public, clientKP.Private, nil)
-
-	clientConn, _ := net.Pipe()
-	defer closeTestConn(clientConn)
-	clientAdapter, _ := transport.NewFramedConn(clientConn, 2048)
-
-	err := clientHS.ClientSideHandshake(clientAdapter)
-	if err == nil || err != ErrMissingServerKey {
-		t.Fatalf("expected ErrMissingServerKey, got: %v", err)
-	}
-}
-
-func TestIKHandshake_ServerMissingAllowedPeers(t *testing.T) {
-	serverKP, _ := cipherSuite.GenerateKeypair(nil)
-
-	serverHS := NewIKHandshakeServer(
-		serverKP.Public, serverKP.Private,
-		nil, // No allowed peers
-		nil, nil,
-	)
-
-	serverConn, _ := net.Pipe()
-	defer closeTestConn(serverConn)
-	serverAdapter, _ := transport.NewFramedConn(serverConn, 2048)
-
-	_, err := serverHS.ServerSideHandshake(serverAdapter)
-	if err == nil || err != ErrMissingAllowedPeers {
-		t.Fatalf("expected ErrMissingAllowedPeers, got: %v", err)
-	}
-}
-
 func TestIKHandshake_InvalidMAC1(t *testing.T) {
 	serverKP, _ := cipherSuite.GenerateKeypair(nil)
 	clientKP, _ := cipherSuite.GenerateKeypair(nil)
@@ -841,19 +789,6 @@ func TestSecurity_CookieBoundToEphemeral(t *testing.T) {
 	differentIP, _ := netip.ParseAddr("192.168.1.200")
 	if cm.ValidateCookie(differentIP, cookie1) {
 		t.Fatal("cookie should be invalid for different IP")
-	}
-}
-
-func TestIKHandshake_ServerMissingKeys(t *testing.T) {
-	// Server with nil keys
-	serverHS := NewIKHandshakeServer(nil, nil, newTestAllowedPeers(nil), nil, nil)
-	serverConn, _ := net.Pipe()
-	defer closeTestConn(serverConn)
-	serverAdapter, _ := transport.NewFramedConn(serverConn, 2048)
-
-	_, err := serverHS.ServerSideHandshake(serverAdapter)
-	if err != ErrMissingServerKey {
-		t.Fatalf("expected ErrMissingServerKey, got: %v", err)
 	}
 }
 

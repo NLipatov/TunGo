@@ -32,13 +32,4 @@ var (
 	// ErrHandshakeFailed is the uniform external error for any handshake failure.
 	// This error MUST be returned to external clients to prevent information leakage.
 	ErrHandshakeFailed = errors.New("handshake failed")
-
-	// ErrMissingClientKey indicates client keys are not configured.
-	ErrMissingClientKey = errors.New("client keys not configured")
-
-	// ErrMissingServerKey indicates server keys are not configured.
-	ErrMissingServerKey = errors.New("server keys not configured")
-
-	// ErrMissingAllowedPeers indicates AllowedPeers is not configured.
-	ErrMissingAllowedPeers = errors.New("allowed peers not configured")
 )
