@@ -76,7 +76,7 @@ func deriveCookieEncryptionKey(serverPubKey, clientEphemeral []byte) [32]byte {
 	h, _ := blake2s.New256(nil)
 	h.Write([]byte(CookieLabel))
 	h.Write([]byte(ProtocolID))
-	h.Write([]byte{byte(ProtocolVersion)})
+	h.Write([]byte{byte(HandshakeVersion)})
 	h.Write(serverPubKey)
 	h.Write(clientEphemeral)
 	var key [32]byte

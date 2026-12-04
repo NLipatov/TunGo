@@ -256,8 +256,8 @@ func TestPrependVersion(t *testing.T) {
 		t.Fatalf("expected length %d, got %d", len(msg)+VersionSize, len(withVersion))
 	}
 
-	if withVersion[0] != ProtocolVersion {
-		t.Fatalf("expected version %d, got %d", ProtocolVersion, withVersion[0])
+	if withVersion[0] != HandshakeVersion {
+		t.Fatalf("expected version %d, got %d", HandshakeVersion, withVersion[0])
 	}
 
 	if !bytes.Equal(withVersion[VersionSize:], msg) {
@@ -308,8 +308,8 @@ func TestCheckVersion_Unknown(t *testing.T) {
 			msg[0] = tc.version
 
 			_, err := CheckVersion(msg)
-			if err != ErrUnknownProtocol {
-				t.Fatalf("expected ErrUnknownProtocol for version %d, got: %v", tc.version, err)
+			if err != ErrUnknownHandshakeVersion {
+				t.Fatalf("expected ErrUnknownHandshakeVersion for version %d, got: %v", tc.version, err)
 			}
 		})
 	}
@@ -317,7 +317,7 @@ func TestCheckVersion_Unknown(t *testing.T) {
 
 func TestCheckVersion_TooShort(t *testing.T) {
 	msg := make([]byte, 10) // Too short
-	msg[0] = ProtocolVersion
+	msg[0] = HandshakeVersion
 
 	_, err := CheckVersion(msg)
 	if err != ErrMsgTooShort {
@@ -330,8 +330,8 @@ func TestCheckVersion_ZeroVersion(t *testing.T) {
 	msg[0] = 0 // Version 0 is unknown
 
 	_, err := CheckVersion(msg)
-	if err != ErrUnknownProtocol {
-		t.Fatalf("expected ErrUnknownProtocol, got: %v", err)
+	if err != ErrUnknownHandshakeVersion {
+		t.Fatalf("expected ErrUnknownHandshakeVersion, got: %v", err)
 	}
 }
 

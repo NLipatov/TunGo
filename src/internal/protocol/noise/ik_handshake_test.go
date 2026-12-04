@@ -451,7 +451,7 @@ func TestIKHandshake_InvalidMAC1(t *testing.T) {
 	// Send garbage with valid version byte but invalid MAC1
 	go func() {
 		garbage := make([]byte, MinTotalSizeWithVersion)
-		garbage[0] = ProtocolVersion // Valid version prefix
+		garbage[0] = HandshakeVersion // Valid version prefix
 		// Rest is zeros - invalid MAC1
 		_, _ = clientAdapter.Write(garbage)
 	}()
@@ -563,8 +563,8 @@ func TestSecurity_HandshakeReplayMsg1(t *testing.T) {
 	}
 }
 
-// TestSecurity_RejectUnknownProtocolVersions verifies that the IK server rejects unknown protocol versions.
-func TestSecurity_RejectUnknownProtocolVersions(t *testing.T) {
+// TestSecurity_RejectUnknownHandshakeVersions verifies that the IK server rejects unknown handshake versions.
+func TestSecurity_RejectUnknownHandshakeVersions(t *testing.T) {
 	serverKP, _ := cipherSuite.GenerateKeypair(nil)
 	clientKP, _ := cipherSuite.GenerateKeypair(nil)
 
@@ -601,8 +601,8 @@ func TestSecurity_RejectUnknownProtocolVersions(t *testing.T) {
 		}()
 
 		err := <-srvCh
-		if err != ErrUnknownProtocol {
-			t.Fatalf("expected ErrUnknownProtocol, got: %v", err)
+		if err != ErrUnknownHandshakeVersion {
+			t.Fatalf("expected ErrUnknownHandshakeVersion, got: %v", err)
 		}
 	})
 
@@ -633,8 +633,8 @@ func TestSecurity_RejectUnknownProtocolVersions(t *testing.T) {
 		}()
 
 		err := <-srvCh
-		if err != ErrUnknownProtocol {
-			t.Fatalf("expected ErrUnknownProtocol, got: %v", err)
+		if err != ErrUnknownHandshakeVersion {
+			t.Fatalf("expected ErrUnknownHandshakeVersion, got: %v", err)
 		}
 	})
 
@@ -839,7 +839,7 @@ func TestSecurity_MAC1VerifiedBeforeAllocation(t *testing.T) {
 
 	// Construct a fake msg1 with valid version but invalid MAC1
 	fakeMsg := make([]byte, MinTotalSizeWithVersion)
-	fakeMsg[0] = ProtocolVersion // Valid version prefix
+	fakeMsg[0] = HandshakeVersion // Valid version prefix
 	// Rest: first 32 bytes are "ephemeral", rest is garbage
 	// MAC1 and MAC2 (last 32 bytes) are zeros - invalid
 

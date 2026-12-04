@@ -13,13 +13,13 @@ const (
 	// ProtocolID is the protocol identifier for domain separation.
 	ProtocolID = "TunGo"
 
-	// ProtocolVersion is the current protocol version (IK pattern).
+	// HandshakeVersion is the current handshake version (IK pattern).
 	// Version 0: Reserved (reject)
 	// Version 1: Noise IK (current)
 	// Version 2+: Reserved for future
-	ProtocolVersion = 1
+	HandshakeVersion = 1
 
-	// VersionSize is the size of the protocol version prefix.
+	// VersionSize is the size of the handshake version prefix.
 	VersionSize = 1
 
 	// MAC1Label is the label for MAC1 key derivation.
@@ -58,7 +58,7 @@ func deriveMAC1Key(serverPubKey []byte) [32]byte {
 	h, _ := blake2s.New256(nil)
 	h.Write([]byte(MAC1Label))
 	h.Write([]byte(ProtocolID))
-	h.Write([]byte{byte(ProtocolVersion)})
+	h.Write([]byte{byte(HandshakeVersion)})
 	h.Write(serverPubKey)
 	var key [32]byte
 	copy(key[:], h.Sum(nil))
@@ -99,7 +99,7 @@ func deriveMAC2Key(cookie []byte) [32]byte {
 	h, _ := blake2s.New256(nil)
 	h.Write([]byte(MAC2Label))
 	h.Write([]byte(ProtocolID))
-	h.Write([]byte{byte(ProtocolVersion)})
+	h.Write([]byte{byte(HandshakeVersion)})
 	h.Write(cookie)
 	var key [32]byte
 	copy(key[:], h.Sum(nil))
@@ -179,16 +179,16 @@ func AppendMACs(msg1, serverPubKey, cookie []byte) ([]byte, error) {
 	return result, nil
 }
 
-// PrependVersion adds the protocol version byte to a message.
+// PrependVersion adds the handshake version byte to a message.
 // Wire format: [version (1)] [msg...]
 func PrependVersion(msg []byte) []byte {
 	result := make([]byte, VersionSize+len(msg))
-	result[0] = ProtocolVersion
+	result[0] = HandshakeVersion
 	copy(result[VersionSize:], msg)
 	return result
 }
 
-// CheckVersion verifies the protocol version byte and returns the message without it.
+// CheckVersion verifies the handshake version byte and returns the message without it.
 // Returns error if version is unsupported or message is too short.
 // This MUST be called BEFORE MAC1 verification.
 func CheckVersion(msgWithVersion []byte) ([]byte, error) {
@@ -198,10 +198,10 @@ func CheckVersion(msgWithVersion []byte) ([]byte, error) {
 
 	version := msgWithVersion[0]
 	switch version {
-	case ProtocolVersion: // Version 1 = IK
+	case HandshakeVersion: // Version 1 = IK
 		return msgWithVersion[VersionSize:], nil
 	default:
 		// Version 0 and 2+ are unknown/reserved
-		return nil, ErrUnknownProtocol
+		return nil, ErrUnknownHandshakeVersion
 	}
 }
