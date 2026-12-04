@@ -82,7 +82,7 @@ func (t *cookieRetryTransport) Read(p []byte) (int, error) {
 
 func (t *cookieRetryTransport) Write(p []byte) (int, error) {
 	t.writes++
-	msg1WithMAC, err := CheckVersion(p)
+	msg1WithMAC, err := unwrapClientMsg(p)
 	if err != nil {
 		t.t.Fatalf("unexpected version parse error in test transport: %v", err)
 	}
@@ -160,7 +160,7 @@ func newClientMsg1WithVersion(t *testing.T, clientPriv, clientPub, serverPub []b
 	if err != nil {
 		t.Fatalf("AppendMACs error: %v", err)
 	}
-	return PrependVersion(withMAC)
+	return wrapClientMsg(withMAC)
 }
 
 func TestIKHandshake_Extra_GettersAndNilResult(t *testing.T) {
@@ -396,12 +396,12 @@ func TestIKHandshake_Server_ErrorBranches(t *testing.T) {
 	t.Run("server invalid key fails during msg1 read", func(t *testing.T) {
 		serverPub := []byte{1}
 		serverPriv := []byte{2}
-		noiseMsg := bytes.Repeat([]byte{3}, MinMsg1Size)
+		noiseMsg := bytes.Repeat([]byte{3}, minMsg1Size)
 		withMAC, err := AppendMACs(noiseMsg, serverPub, nil)
 		if err != nil {
 			t.Fatalf("AppendMACs error: %v", err)
 		}
-		msg := PrependVersion(withMAC)
+		msg := wrapClientMsg(withMAC)
 
 		h := NewIKHandshakeServer(
 			serverPub,
@@ -419,12 +419,12 @@ func TestIKHandshake_Server_ErrorBranches(t *testing.T) {
 
 	t.Run("server read msg1 crypto failure", func(t *testing.T) {
 		serverKP, _ := cipherSuite.GenerateKeypair(nil)
-		noiseMsg := bytes.Repeat([]byte{0xAA}, MinMsg1Size)
+		noiseMsg := bytes.Repeat([]byte{0xAA}, minMsg1Size)
 		withMAC, err := AppendMACs(noiseMsg, serverKP.Public, nil)
 		if err != nil {
 			t.Fatalf("AppendMACs error: %v", err)
 		}
-		msg := PrependVersion(withMAC)
+		msg := wrapClientMsg(withMAC)
 
 		h := NewIKHandshakeServer(
 			serverKP.Public,
@@ -612,7 +612,7 @@ func (t *msg2OnlyTransport) Read(p []byte) (int, error) {
 }
 
 func (t *msg2OnlyTransport) Write(p []byte) (int, error) {
-	msg1WithMAC, err := CheckVersion(p)
+	msg1WithMAC, err := unwrapClientMsg(p)
 	if err != nil {
 		t.t.Fatalf("unexpected version parse error in msg2OnlyTransport: %v", err)
 	}

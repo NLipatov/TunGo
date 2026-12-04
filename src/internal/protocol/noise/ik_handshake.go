@@ -120,26 +120,26 @@ func (h *IKHandshake) AllowedIPs() []netip.Prefix {
 // ServerSideHandshake performs Noise IK as responder with DoS protection.
 // Returns the client's ClientID for IP allocation at registration time.
 func (h *IKHandshake) ServerSideHandshake(conn HandshakeTransport) (int, error) {
-	msgWithVersion, err := readHandshakeMessage(conn, "noise: read msg1")
+	raw, err := readMsg(conn, "noise: read msg1")
 	if err != nil {
 		return 0, err
 	}
-	msg1WithMAC, err := CheckVersion(msgWithVersion)
+	msg, err := unwrapClientMsg(raw)
 	if err != nil {
 		return 0, err
 	}
-	if !VerifyMAC1(msg1WithMAC, h.serverPubKey) {
+	if !VerifyMAC1(msg, h.serverPubKey) {
 		return 0, ErrInvalidMAC1
 	}
 
 	if h.loadMonitor != nil {
 		h.loadMonitor.RecordHandshake()
 	}
-	if err := h.enforceCookieIfNeeded(conn, msg1WithMAC); err != nil {
+	if err := h.enforceCookieIfNeeded(conn, msg); err != nil {
 		return 0, err
 	}
 
-	outcome, err := h.runResponderNoise(conn, msg1WithMAC)
+	outcome, err := h.runResponderNoise(conn, msg)
 	if err != nil {
 		return 0, err
 	}
@@ -320,7 +320,6 @@ func (h *IKHandshake) initiatorAttempt(
 	if err != nil {
 		return nil, nil, err
 	}
-
 	msg1, _, _, err := hs.WriteMessage(nil, []byte{byte(CapabilityRekeyV2)})
 	if err != nil {
 		zeroizeLocalEphemeral(hs)
@@ -331,12 +330,12 @@ func (h *IKHandshake) initiatorAttempt(
 		zeroizeLocalEphemeral(hs)
 		return nil, nil, fmt.Errorf("noise: append MACs: %w", err)
 	}
-	msgWithVersion := PrependVersion(msg1WithMAC)
+	msgWithVersion := wrapClientMsg(msg1WithMAC)
 	if _, err := conn.Write(msgWithVersion); err != nil {
 		zeroizeLocalEphemeral(hs)
 		return nil, nil, fmt.Errorf("%s: %w", sendErrPrefix, err)
 	}
-	response, err := readHandshakeMessage(conn, readErrPrefix)
+	response, err := readMsg(conn, readErrPrefix)
 	if err != nil {
 		zeroizeLocalEphemeral(hs)
 		return nil, nil, err
@@ -395,7 +394,7 @@ func (h *IKHandshake) applySessionMaterial(material sessionMaterial) {
 	h.id = material.id
 }
 
-func readHandshakeMessage(
+func readMsg(
 	conn HandshakeTransport,
 	errPrefix string,
 ) ([]byte, error) {

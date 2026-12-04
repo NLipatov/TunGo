@@ -450,8 +450,8 @@ func TestIKHandshake_InvalidMAC1(t *testing.T) {
 
 	// Send garbage with valid version byte but invalid MAC1
 	go func() {
-		garbage := make([]byte, MinTotalSizeWithVersion)
-		garbage[0] = HandshakeVersion // Valid version prefix
+		garbage := make([]byte, minTotalSizeWithVersion)
+		garbage[0] = byte(NoiseIK) // Valid version prefix
 		// Rest is zeros - invalid MAC1
 		_, _ = clientAdapter.Write(garbage)
 	}()
@@ -595,7 +595,7 @@ func TestSecurity_RejectUnknownHandshakeVersions(t *testing.T) {
 		}()
 		go func() {
 			// Send message with version=0 (reserved)
-			msg := make([]byte, MinTotalSizeWithVersion)
+			msg := make([]byte, minTotalSizeWithVersion)
 			msg[0] = 0 // Version 0 = reserved
 			_, _ = clientAdapter.Write(msg)
 		}()
@@ -627,7 +627,7 @@ func TestSecurity_RejectUnknownHandshakeVersions(t *testing.T) {
 		}()
 		go func() {
 			// Send message with future version
-			msg := make([]byte, MinTotalSizeWithVersion)
+			msg := make([]byte, minTotalSizeWithVersion)
 			msg[0] = 2 // Version 2 = future/reserved
 			_, _ = clientAdapter.Write(msg)
 		}()
@@ -838,8 +838,8 @@ func TestSecurity_MAC1VerifiedBeforeAllocation(t *testing.T) {
 	clientAdapter, _ := transport.NewFramedConn(clientConn, 2048)
 
 	// Construct a fake msg1 with valid version but invalid MAC1
-	fakeMsg := make([]byte, MinTotalSizeWithVersion)
-	fakeMsg[0] = HandshakeVersion // Valid version prefix
+	fakeMsg := make([]byte, minTotalSizeWithVersion)
+	fakeMsg[0] = byte(NoiseIK) // Valid version prefix
 	// Rest: first 32 bytes are "ephemeral", rest is garbage
 	// MAC1 and MAC2 (last 32 bytes) are zeros - invalid
 

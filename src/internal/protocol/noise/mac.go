@@ -13,15 +13,6 @@ const (
 	// ProtocolID is the protocol identifier for domain separation.
 	ProtocolID = "TunGo"
 
-	// HandshakeVersion is the current handshake version (IK pattern).
-	// Version 0: Reserved (reject)
-	// Version 1: Noise IK (current)
-	// Version 2+: Reserved for future
-	HandshakeVersion = 1
-
-	// VersionSize is the size of the handshake version prefix.
-	VersionSize = 1
-
 	// MAC1Label is the label for MAC1 key derivation.
 	MAC1Label = "mac1"
 
@@ -39,17 +30,6 @@ const (
 
 	// EphemeralSize is the size of the ephemeral public key.
 	EphemeralSize = 32
-
-	// MinMsg1Size is the minimum size of Noise IK msg1.
-	// ephemeral (32) + encrypted_static (32+16) = 80 bytes minimum
-	MinMsg1Size = 80
-
-	// MinTotalSize is the minimum total size including MACs (without version prefix).
-	MinTotalSize = MinMsg1Size + MAC1Size + MAC2Size
-
-	// MinTotalSizeWithVersion is the minimum total size including version prefix and MACs.
-	// Wire format: [version (1)] [noise_msg1 (≥80)] [MAC1 (16)] [MAC2 (16)]
-	MinTotalSizeWithVersion = VersionSize + MinTotalSize
 )
 
 // deriveMAC1Key derives the MAC1 key using BLAKE2s with full domain separation:
@@ -58,7 +38,7 @@ func deriveMAC1Key(serverPubKey []byte) [32]byte {
 	h, _ := blake2s.New256(nil)
 	h.Write([]byte(MAC1Label))
 	h.Write([]byte(ProtocolID))
-	h.Write([]byte{byte(HandshakeVersion)})
+	h.Write([]byte{byte(NoiseIK)})
 	h.Write(serverPubKey)
 	var key [32]byte
 	copy(key[:], h.Sum(nil))
@@ -81,7 +61,7 @@ func ComputeMAC1(msg1, serverPubKey []byte) []byte {
 // This is stateless and cheap - MUST be verified before any allocation or DH.
 // Returns false if the message is too short or MAC1 is invalid.
 func VerifyMAC1(msg1WithMAC, serverPubKey []byte) bool {
-	if len(msg1WithMAC) < MinTotalSize {
+	if len(msg1WithMAC) < minTotalSize {
 		return false
 	}
 
@@ -99,7 +79,7 @@ func deriveMAC2Key(cookie []byte) [32]byte {
 	h, _ := blake2s.New256(nil)
 	h.Write([]byte(MAC2Label))
 	h.Write([]byte(ProtocolID))
-	h.Write([]byte{byte(HandshakeVersion)})
+	h.Write([]byte{byte(NoiseIK)})
 	h.Write(cookie)
 	var key [32]byte
 	copy(key[:], h.Sum(nil))
@@ -121,7 +101,7 @@ func ComputeMAC2(msg1, mac1, cookie []byte) []byte {
 
 // VerifyMAC2 verifies MAC2 given the full message and the expected cookie.
 func VerifyMAC2(msg1WithMAC, cookie []byte) bool {
-	if len(msg1WithMAC) < MinTotalSize {
+	if len(msg1WithMAC) < minTotalSize {
 		return false
 	}
 
@@ -136,7 +116,7 @@ func VerifyMAC2(msg1WithMAC, cookie []byte) bool {
 
 // ExtractNoiseMsg extracts the Noise message from msg1WithMAC.
 func ExtractNoiseMsg(msg1WithMAC []byte) []byte {
-	if len(msg1WithMAC) < MinTotalSize {
+	if len(msg1WithMAC) < minTotalSize {
 		return nil
 	}
 	return msg1WithMAC[:len(msg1WithMAC)-MAC1Size-MAC2Size]
@@ -146,7 +126,7 @@ func ExtractNoiseMsg(msg1WithMAC []byte) []byte {
 // CRITICAL: This MUST only be called AFTER MAC1 verification succeeds.
 // The ephemeral is the first 32 bytes of the Noise IK msg1 (always plaintext).
 func ExtractClientEphemeral(msg1WithMAC []byte) []byte {
-	if len(msg1WithMAC) < MinTotalSize {
+	if len(msg1WithMAC) < minTotalSize {
 		return nil
 	}
 	noiseMsg := ExtractNoiseMsg(msg1WithMAC)
@@ -177,31 +157,4 @@ func AppendMACs(msg1, serverPubKey, cookie []byte) ([]byte, error) {
 	}
 
 	return result, nil
-}
-
-// PrependVersion adds the handshake version byte to a message.
-// Wire format: [version (1)] [msg...]
-func PrependVersion(msg []byte) []byte {
-	result := make([]byte, VersionSize+len(msg))
-	result[0] = HandshakeVersion
-	copy(result[VersionSize:], msg)
-	return result
-}
-
-// CheckVersion verifies the handshake version byte and returns the message without it.
-// Returns error if version is unsupported or message is too short.
-// This MUST be called BEFORE MAC1 verification.
-func CheckVersion(msgWithVersion []byte) ([]byte, error) {
-	if len(msgWithVersion) < MinTotalSizeWithVersion {
-		return nil, ErrMsgTooShort
-	}
-
-	version := msgWithVersion[0]
-	switch version {
-	case HandshakeVersion: // Version 1 = IK
-		return msgWithVersion[VersionSize:], nil
-	default:
-		// Version 0 and 2+ are unknown/reserved
-		return nil, ErrUnknownHandshakeVersion
-	}
 }

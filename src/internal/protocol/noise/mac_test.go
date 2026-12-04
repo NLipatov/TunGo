@@ -48,7 +48,7 @@ func TestMAC1_Verification_Valid(t *testing.T) {
 	serverPubKey[0] = 1
 
 	// Create a properly formatted msg1 with MACs
-	noiseMsg := make([]byte, MinMsg1Size)
+	noiseMsg := make([]byte, minMsg1Size)
 	for i := range noiseMsg {
 		noiseMsg[i] = byte(i)
 	}
@@ -67,14 +67,14 @@ func TestMAC1_Verification_Invalid(t *testing.T) {
 	serverPubKey := make([]byte, 32)
 	serverPubKey[0] = 1
 
-	noiseMsg := make([]byte, MinMsg1Size)
+	noiseMsg := make([]byte, minMsg1Size)
 	msg1WithMAC, err := AppendMACs(noiseMsg, serverPubKey, nil)
 	if err != nil {
 		t.Fatalf("AppendMACs error: %v", err)
 	}
 
 	// Corrupt MAC1
-	msg1WithMAC[MinMsg1Size]++
+	msg1WithMAC[minMsg1Size]++
 
 	if VerifyMAC1(msg1WithMAC, serverPubKey) {
 		t.Fatal("MAC1 verification should fail for corrupted message")
@@ -83,7 +83,7 @@ func TestMAC1_Verification_Invalid(t *testing.T) {
 
 func TestMAC1_Verification_Truncated(t *testing.T) {
 	serverPubKey := make([]byte, 32)
-	shortMsg := make([]byte, MinTotalSize-1)
+	shortMsg := make([]byte, minTotalSize-1)
 
 	if VerifyMAC1(shortMsg, serverPubKey) {
 		t.Fatal("MAC1 verification should fail for truncated message")
@@ -109,7 +109,7 @@ func TestMAC1_DifferentVersionProducesDifferentKey(t *testing.T) {
 }
 
 func TestMAC2_Computation(t *testing.T) {
-	msg1 := make([]byte, MinMsg1Size)
+	msg1 := make([]byte, minMsg1Size)
 	mac1 := make([]byte, MAC1Size)
 	cookie := make([]byte, CookieSize)
 	cookie[0] = 1
@@ -131,7 +131,7 @@ func TestMAC2_Verification(t *testing.T) {
 	serverPubKey := make([]byte, 32)
 	cookie := []byte("test_cookie_1234") // 16 bytes
 
-	noiseMsg := make([]byte, MinMsg1Size)
+	noiseMsg := make([]byte, minMsg1Size)
 	msg1WithMAC, err := AppendMACs(noiseMsg, serverPubKey, cookie)
 	if err != nil {
 		t.Fatalf("AppendMACs error: %v", err)
@@ -149,7 +149,7 @@ func TestMAC2_Verification(t *testing.T) {
 }
 
 func TestExtractNoiseMsg(t *testing.T) {
-	noiseMsg := make([]byte, MinMsg1Size)
+	noiseMsg := make([]byte, minMsg1Size)
 	for i := range noiseMsg {
 		noiseMsg[i] = byte(i)
 	}
@@ -173,7 +173,7 @@ func TestExtractClientEphemeral(t *testing.T) {
 		ephemeral[i] = byte(i + 100)
 	}
 
-	noiseMsg := make([]byte, MinMsg1Size)
+	noiseMsg := make([]byte, minMsg1Size)
 	copy(noiseMsg[:EphemeralSize], ephemeral)
 
 	serverPubKey := make([]byte, 32)
@@ -189,7 +189,7 @@ func TestExtractClientEphemeral(t *testing.T) {
 }
 
 func TestExtractClientEphemeral_TooShort(t *testing.T) {
-	shortMsg := make([]byte, MinTotalSize-1)
+	shortMsg := make([]byte, minTotalSize-1)
 	extracted := ExtractClientEphemeral(shortMsg)
 	if extracted != nil {
 		t.Fatal("should return nil for truncated message")
@@ -197,7 +197,7 @@ func TestExtractClientEphemeral_TooShort(t *testing.T) {
 }
 
 func TestAppendMACs_WithoutCookie(t *testing.T) {
-	noiseMsg := make([]byte, MinMsg1Size)
+	noiseMsg := make([]byte, minMsg1Size)
 	serverPubKey := make([]byte, 32)
 
 	msg1WithMAC, err := AppendMACs(noiseMsg, serverPubKey, nil)
@@ -205,13 +205,13 @@ func TestAppendMACs_WithoutCookie(t *testing.T) {
 		t.Fatalf("AppendMACs error: %v", err)
 	}
 
-	expectedLen := MinMsg1Size + MAC1Size + MAC2Size
+	expectedLen := minMsg1Size + MAC1Size + MAC2Size
 	if len(msg1WithMAC) != expectedLen {
 		t.Fatalf("expected length %d, got %d", expectedLen, len(msg1WithMAC))
 	}
 
 	// MAC2 should be random (not all zeros) when no cookie
-	mac2Start := MinMsg1Size + MAC1Size
+	mac2Start := minMsg1Size + MAC1Size
 	allZero := true
 	for i := mac2Start; i < len(msg1WithMAC); i++ {
 		if msg1WithMAC[i] != 0 {
@@ -225,7 +225,7 @@ func TestAppendMACs_WithoutCookie(t *testing.T) {
 }
 
 func TestAppendMACs_WithCookie(t *testing.T) {
-	noiseMsg := make([]byte, MinMsg1Size)
+	noiseMsg := make([]byte, minMsg1Size)
 	serverPubKey := make([]byte, 32)
 	cookie := []byte("valid_cookie_123") // 16 bytes
 
@@ -235,7 +235,7 @@ func TestAppendMACs_WithCookie(t *testing.T) {
 	}
 
 	// MAC2 should NOT be zeros when cookie provided
-	mac2Start := MinMsg1Size + MAC1Size
+	mac2Start := minMsg1Size + MAC1Size
 	allZero := true
 	for i := mac2Start; i < len(msg1WithMAC); i++ {
 		if msg1WithMAC[i] != 0 {
@@ -248,95 +248,8 @@ func TestAppendMACs_WithCookie(t *testing.T) {
 	}
 }
 
-func TestPrependVersion(t *testing.T) {
-	msg := []byte("test message")
-	withVersion := PrependVersion(msg)
-
-	if len(withVersion) != len(msg)+VersionSize {
-		t.Fatalf("expected length %d, got %d", len(msg)+VersionSize, len(withVersion))
-	}
-
-	if withVersion[0] != HandshakeVersion {
-		t.Fatalf("expected version %d, got %d", HandshakeVersion, withVersion[0])
-	}
-
-	if !bytes.Equal(withVersion[VersionSize:], msg) {
-		t.Fatal("message content should be preserved after version byte")
-	}
-}
-
-func TestCheckVersion_Valid(t *testing.T) {
-	noiseMsg := make([]byte, MinTotalSize)
-	withVersion := PrependVersion(noiseMsg)
-
-	extracted, err := CheckVersion(withVersion)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	if !bytes.Equal(extracted, noiseMsg) {
-		t.Fatal("extracted message should match original")
-	}
-}
-
-func TestCheckVersion_Version1Valid(t *testing.T) {
-	msg := make([]byte, MinTotalSizeWithVersion)
-	msg[0] = 1 // Version 1 = IK (current)
-
-	extracted, err := CheckVersion(msg)
-	if err != nil {
-		t.Fatalf("version 1 should be valid, got error: %v", err)
-	}
-	if len(extracted) != MinTotalSize {
-		t.Fatalf("expected extracted length %d, got %d", MinTotalSize, len(extracted))
-	}
-}
-
-func TestCheckVersion_Unknown(t *testing.T) {
-	tests := []struct {
-		name    string
-		version byte
-	}{
-		{"version 2 (future)", 2},
-		{"version 99 (unknown)", 99},
-		{"version 255 (max)", 255},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			msg := make([]byte, MinTotalSizeWithVersion)
-			msg[0] = tc.version
-
-			_, err := CheckVersion(msg)
-			if err != ErrUnknownHandshakeVersion {
-				t.Fatalf("expected ErrUnknownHandshakeVersion for version %d, got: %v", tc.version, err)
-			}
-		})
-	}
-}
-
-func TestCheckVersion_TooShort(t *testing.T) {
-	msg := make([]byte, 10) // Too short
-	msg[0] = HandshakeVersion
-
-	_, err := CheckVersion(msg)
-	if err != ErrMsgTooShort {
-		t.Fatalf("expected ErrMsgTooShort, got: %v", err)
-	}
-}
-
-func TestCheckVersion_ZeroVersion(t *testing.T) {
-	msg := make([]byte, MinTotalSizeWithVersion)
-	msg[0] = 0 // Version 0 is unknown
-
-	_, err := CheckVersion(msg)
-	if err != ErrUnknownHandshakeVersion {
-		t.Fatalf("expected ErrUnknownHandshakeVersion, got: %v", err)
-	}
-}
-
 func TestVerifyMAC2_TooShort(t *testing.T) {
-	short := make([]byte, MinTotalSize-1)
+	short := make([]byte, minTotalSize-1)
 	cookie := make([]byte, CookieSize)
 	if VerifyMAC2(short, cookie) {
 		t.Fatal("VerifyMAC2 should return false for truncated message")
@@ -344,7 +257,7 @@ func TestVerifyMAC2_TooShort(t *testing.T) {
 }
 
 func TestExtractNoiseMsg_TooShort(t *testing.T) {
-	short := make([]byte, MinTotalSize-1)
+	short := make([]byte, minTotalSize-1)
 	if ExtractNoiseMsg(short) != nil {
 		t.Fatal("ExtractNoiseMsg should return nil for truncated message")
 	}
@@ -352,11 +265,11 @@ func TestExtractNoiseMsg_TooShort(t *testing.T) {
 
 func TestExtractClientEphemeral_NoiseMsgTooShort(t *testing.T) {
 	// Message has enough total size but noise part < EphemeralSize
-	// Create a message that's MinTotalSize exactly — noiseMsg will be 80 bytes, which is >= 32 (EphemeralSize).
+	// Create a message that's minTotalSize exactly — noiseMsg will be 80 bytes, which is >= 32 (EphemeralSize).
 	// So we need an edge case where noiseMsg is < EphemeralSize.
-	// That can't happen because MinTotalSize = MinMsg1Size + MAC1Size + MAC2Size and MinMsg1Size = 80 >= EphemeralSize.
+	// That can't happen because minTotalSize = minMsg1Size + MAC1Size + MAC2Size and minMsg1Size = 80 >= EphemeralSize.
 	// So we only test the too-short outer boundary.
-	short := make([]byte, MinTotalSize-1)
+	short := make([]byte, minTotalSize-1)
 	if ExtractClientEphemeral(short) != nil {
 		t.Fatal("ExtractClientEphemeral should return nil for too-short message")
 	}
@@ -367,7 +280,7 @@ func TestAppendMACs_VerifyRoundTrip(t *testing.T) {
 	serverPubKey[0] = 42
 	cookie := []byte("roundtrip_cookie")
 
-	noiseMsg := make([]byte, MinMsg1Size)
+	noiseMsg := make([]byte, minMsg1Size)
 	for i := range noiseMsg {
 		noiseMsg[i] = byte(i * 3)
 	}
@@ -390,24 +303,8 @@ func TestAppendMACs_VerifyRoundTrip(t *testing.T) {
 	}
 }
 
-func TestPrependCheckVersion_RoundTrip(t *testing.T) {
-	msg := make([]byte, MinTotalSize)
-	for i := range msg {
-		msg[i] = byte(i)
-	}
-
-	withVersion := PrependVersion(msg)
-	extracted, err := CheckVersion(withVersion)
-	if err != nil {
-		t.Fatalf("CheckVersion failed: %v", err)
-	}
-	if !bytes.Equal(extracted, msg) {
-		t.Fatal("roundtrip through PrependVersion/CheckVersion failed")
-	}
-}
-
 func TestAppendMACs_EmptyCookie_MAC2Random(t *testing.T) {
-	noiseMsg := make([]byte, MinMsg1Size)
+	noiseMsg := make([]byte, minMsg1Size)
 	serverPubKey := make([]byte, 32)
 
 	// Empty slice (not nil) — MAC2 should be random, not zeros.
@@ -416,7 +313,7 @@ func TestAppendMACs_EmptyCookie_MAC2Random(t *testing.T) {
 		t.Fatalf("AppendMACs error: %v", err)
 	}
 
-	mac2Start := MinMsg1Size + MAC1Size
+	mac2Start := minMsg1Size + MAC1Size
 	allZero := true
 	for i := mac2Start; i < len(msg1WithMAC); i++ {
 		if msg1WithMAC[i] != 0 {
@@ -431,35 +328,35 @@ func TestAppendMACs_EmptyCookie_MAC2Random(t *testing.T) {
 
 func TestVerifyMAC1_ExactMinSize(t *testing.T) {
 	serverPubKey := make([]byte, 32)
-	noiseMsg := make([]byte, MinMsg1Size)
+	noiseMsg := make([]byte, minMsg1Size)
 	msg, err := AppendMACs(noiseMsg, serverPubKey, nil)
 	if err != nil {
 		t.Fatalf("AppendMACs error: %v", err)
 	}
 
-	// Message is exactly MinTotalSize — should pass.
+	// Message is exactly minTotalSize — should pass.
 	if !VerifyMAC1(msg, serverPubKey) {
-		t.Fatal("MAC1 should verify for message at exact MinTotalSize")
+		t.Fatal("MAC1 should verify for message at exact minTotalSize")
 	}
 }
 
 func TestVerifyMAC2_ExactMinSize(t *testing.T) {
 	serverPubKey := make([]byte, 32)
 	cookie := []byte("exact_min_cookie") // 16 bytes
-	noiseMsg := make([]byte, MinMsg1Size)
+	noiseMsg := make([]byte, minMsg1Size)
 	msg, err := AppendMACs(noiseMsg, serverPubKey, cookie)
 	if err != nil {
 		t.Fatalf("AppendMACs error: %v", err)
 	}
 
 	if !VerifyMAC2(msg, cookie) {
-		t.Fatal("MAC2 should verify for message at exact MinTotalSize")
+		t.Fatal("MAC2 should verify for message at exact minTotalSize")
 	}
 }
 
 func TestExtractNoiseMsg_ExactMinSize(t *testing.T) {
 	serverPubKey := make([]byte, 32)
-	noiseMsg := make([]byte, MinMsg1Size)
+	noiseMsg := make([]byte, minMsg1Size)
 	for i := range noiseMsg {
 		noiseMsg[i] = byte(i + 50)
 	}
@@ -470,7 +367,7 @@ func TestExtractNoiseMsg_ExactMinSize(t *testing.T) {
 
 	extracted := ExtractNoiseMsg(msg)
 	if !bytes.Equal(extracted, noiseMsg) {
-		t.Fatal("should extract noise msg at exact MinTotalSize")
+		t.Fatal("should extract noise msg at exact minTotalSize")
 	}
 }
 

@@ -76,7 +76,7 @@ func checkTransportCookie(t *testing.T, conn HandshakeTransport, wantIP netip.Ad
 	load := NewLoadMonitor(1)
 	load.handshakesPerSecond.Store(2)
 	handshake := &IKHandshake{serverPubKey: bytes.Repeat([]byte{1}, 32), cookieManager: manager, loadMonitor: load}
-	message := make([]byte, MinTotalSize)
+	message := make([]byte, minTotalSize)
 	if err := handshake.enforceCookieIfNeeded(conn, message); !errors.Is(err, ErrCookieRequired) {
 		t.Fatalf("cookie challenge result = %v", err)
 	}
@@ -90,7 +90,7 @@ func checkTransportCookie(t *testing.T, conn HandshakeTransport, wantIP netip.Ad
 	if manager.ValidateCookie(netip.MustParseAddr("203.0.113.99"), cookie) {
 		t.Fatal("cookie accepted for unrelated IP")
 	}
-	validMessage, err := AppendMACs(make([]byte, MinMsg1Size), handshake.serverPubKey, cookie)
+	validMessage, err := AppendMACs(make([]byte, minMsg1Size), handshake.serverPubKey, cookie)
 	if err != nil {
 		t.Fatal(err)
 	}
