@@ -131,14 +131,10 @@ func (h *IKHandshake) ServerSideHandshake(conn HandshakeTransport) (int, error) 
 	if !VerifyMAC1(msg, h.serverPubKey) {
 		return 0, ErrInvalidMAC1
 	}
-
-	if h.loadMonitor != nil {
-		h.loadMonitor.RecordHandshake()
-	}
+	h.loadMonitor.RecordHandshake()
 	if err := h.enforceCookieIfNeeded(conn, msg); err != nil {
 		return 0, err
 	}
-
 	outcome, err := h.runResponderNoise(conn, msg)
 	if err != nil {
 		return 0, err
@@ -196,10 +192,9 @@ func (h *IKHandshake) enforceCookieIfNeeded(
 	conn HandshakeTransport,
 	msg1WithMAC []byte,
 ) error {
-	if h.loadMonitor == nil || !h.loadMonitor.UnderLoad() || h.cookieManager == nil {
+	if h.loadMonitor.UnderLoad() {
 		return nil
 	}
-
 	clientEphemeral := ExtractClientEphemeral(msg1WithMAC)
 	if clientEphemeral == nil {
 		return ErrMsgTooShort
