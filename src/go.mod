@@ -37,3 +37,5 @@ require (
 	github.com/xo/terminfo v1.2.0 // indirect
 	golang.org/x/text v0.43.0 // indirect
 )
+
+replace github.com/flynn/noise => github.com/NLipatov/noise v0.0.0-20261206105146-05bbb1a59675
