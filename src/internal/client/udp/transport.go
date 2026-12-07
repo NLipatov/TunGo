@@ -130,7 +130,7 @@ func (t *transportHandler) handleControlplane(
 		// Server cannot create new epochs - reconnect immediately.
 		slog.Warn("received EpochExhausted from server, initiating reconnect")
 		return true, errEpochExhausted
-	case servicepacket.RekeyAck, servicepacket.RekeyAckV2:
+	case servicepacket.RekeyAckV3:
 		if t.rekey == nil {
 			return true, nil
 		}

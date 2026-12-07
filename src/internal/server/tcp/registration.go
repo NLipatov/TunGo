@@ -20,6 +20,7 @@ import (
 type handshake interface {
 	chacha20.KeyMaterial
 	ServerSideHandshake(noise.HandshakeTransport) (int, error)
+	rekeyHandshake
 }
 
 type authenticatedHandshake interface {
@@ -27,9 +28,8 @@ type authenticatedHandshake interface {
 	AllowedIPs() []netip.Prefix
 }
 
-type rekeyV2Handshake interface {
-	Supports(noise.Capability) bool
-	RespondRekeyV2(prologue, msg1 []byte) (msg2, c2s, s2c []byte, err error)
+type rekeyHandshake interface {
+	RespondRekey(prologue, msg1 []byte, pattern noise.HandshakePattern) (msg2, c2s, s2c []byte, err error)
 }
 
 type epochController interface {
@@ -137,11 +137,7 @@ func (r *registrar) registerClient(conn net.Conn) (*session.Peer, *peerSender, i
 	}
 	var rekeyCoordinator *rekey.ServerRekeyCoordinator
 	if epochController != nil {
-		var rehandshake rekeyV2Handshake
-		if capable, ok := h.(rekeyV2Handshake); ok && capable.Supports(noise.CapabilityRekeyV2) {
-			rehandshake = capable
-		}
-		rekeyCoordinator = rekey.NewServerRekeyCoordinator(epochController, rehandshake)
+		rekeyCoordinator = rekey.NewServerRekeyCoordinator(epochController, h)
 	}
 
 	// If session not found, or client is using a new (IP, port) address (e.g., after NAT rebinding), re-register the client.

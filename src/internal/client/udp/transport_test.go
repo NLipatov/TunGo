@@ -18,17 +18,12 @@ import (
 	corechacha20 "tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/chacha20/rekey"
 	chacha20 "tungo/internal/protocol/chacha20/udp"
-	"tungo/internal/protocol/keys"
 	tunnelrekey "tungo/internal/protocol/rekey"
 	"tungo/internal/protocol/servicepacket"
-
-	"golang.org/x/crypto/curve25519"
 )
 
-const (
-	testRekeyPublicKeyLen = 32
-	testRekeyPacketLen    = 3 + testRekeyPublicKeyLen
-)
+// testRekeyPacketLen is large enough for a service header plus the fake msg1.
+const testRekeyPacketLen = 64
 
 type dummyEpochManager struct{}
 
@@ -94,21 +89,27 @@ func newTestTransportHandler(
 }
 
 func TestHandleControlplane_RekeyAckTypes(t *testing.T) {
-	for _, kind := range []servicepacket.HeaderType{servicepacket.RekeyAck, servicepacket.RekeyAckV2} {
-		name := "v1"
-		if kind == servicepacket.RekeyAckV2 {
-			name = "v2"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		kind  servicepacket.HeaderType
+		calls int
+	}{
+		{"v3 is handled", servicepacket.RekeyAckV3, 1},
+		{"legacy v1 is ignored", servicepacket.RekeyAck, 0},
+		{"legacy v2 is ignored", servicepacket.RekeyAckV2, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ack := make([]byte, 3)
-			if err := servicepacket.Encode(kind, ack); err != nil {
+			if err := servicepacket.Encode(tc.kind, ack); err != nil {
 				t.Fatal(err)
 			}
 			recorder := &rekeyAckRecorder{}
 			handler := newTestTransportHandler(context.Background(), nil, nil, nil, nil, recorder, nil)
-			handled, err := handler.handleControlplane(0, ack)
-			if err != nil || !handled || recorder.calls != 1 {
-				t.Fatalf("handled=%v calls=%d err=%v", handled, recorder.calls, err)
+			if _, err := handler.handleControlplane(0, ack); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if recorder.calls != tc.calls {
+				t.Fatalf("rekey ack calls=%d, want %d", recorder.calls, tc.calls)
 			}
 		})
 	}
@@ -154,17 +155,12 @@ func buildTestUDPPacket(epoch uint16, payload []byte) []byte {
 	return packet
 }
 
-func buildTestRekeyAck(t *testing.T, crypto keys.KeyDeriver) []byte {
+func buildTestRekeyAck(t *testing.T) []byte {
 	t.Helper()
-	serverPub, _, err := crypto.GenerateX25519KeyPair()
-	if err != nil {
+	payload := append(make([]byte, 3), []byte("noise-msg2")...)
+	if err := servicepacket.Encode(servicepacket.RekeyAckV3, payload); err != nil {
 		t.Fatal(err)
 	}
-	payload := make([]byte, testRekeyPacketLen)
-	if err := servicepacket.Encode(servicepacket.RekeyAck, payload); err != nil {
-		t.Fatal(err)
-	}
-	copy(payload[3:], serverPub)
 	return payload
 }
 
@@ -334,9 +330,9 @@ func TestHandleTransport_SuccessThenCancel(t *testing.T) {
 	}
 }
 
-// Regression test for repeated RekeyInit before Ack: pending private key must stay the same,
-// otherwise the RekeyAck computed with the first pubkey would derive mismatched session keys.
-func TestHandleTransport_RekeyAckAfterDoubleInit_UsesOriginalPendingKey(t *testing.T) {
+// Regression test for repeated RekeyInit before Ack: the retry must carry the same
+// msg1, so the Ack for the first send completes the one in-flight handshake.
+func TestHandleTransport_RekeyAckAfterDoubleInit_CompletesOriginalHandshake(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -350,9 +346,8 @@ func TestHandleTransport_RekeyAckAfterDoubleInit_UsesOriginalPendingKey(t *testi
 	}}
 	writer := &fakeWriter{}
 	crypto := &tunhandlerTestRakeCrypto{} // passthrough
-	coordinator := tunnelrekey.NewClientRekeyCoordinator(
-		&keys.DefaultKeyDeriver{}, ctrl, nil, 5*time.Millisecond, time.Now(),
-	)
+	initiator := &fakeRekeyInitiator{}
+	coordinator := tunnelrekey.NewClientRekeyCoordinator(ctrl, 5*time.Millisecond, time.Now(), initiator)
 	tunHandler := newTunHandler(ctx, reader, packetsender.New(writer, crypto), coordinator, nil)
 
 	doneTun := make(chan struct{})
@@ -361,90 +356,36 @@ func TestHandleTransport_RekeyAckAfterDoubleInit_UsesOriginalPendingKey(t *testi
 		close(doneTun)
 	}()
 
-	waitForWrites := func(w *fakeWriter, want int) {
-		deadline := time.Now().Add(300 * time.Millisecond)
-		for w.packetCount() < want && time.Now().Before(deadline) {
-			time.Sleep(5 * time.Millisecond)
-		}
+	deadline := time.Now().Add(300 * time.Millisecond)
+	for writer.packetCount() < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
 	}
-	waitForWrites(writer, 2)
 	cancel()  // stop tun handler loop
 	<-doneTun // ensure exit
 	if len(writer.data) < 2 {
 		t.Fatalf("expected at least two RekeyInit packets, got %d", len(writer.data))
 	}
-
-	// Extract the retried client public key for expected derivation.
-	firstPub := func(pkt []byte) []byte {
-		start := udpPayloadOffset + 3
-		end := start + testRekeyPublicKeyLen
-		if len(pkt) < end {
-			t.Fatalf("rekey packet too short: %d", len(pkt))
-		}
-		out := make([]byte, testRekeyPublicKeyLen)
-		copy(out, pkt[start:end])
-		return out
-	}(writer.data[0])
-	secondPub := func(pkt []byte) []byte {
-		start := udpPayloadOffset + 3
-		end := start + testRekeyPublicKeyLen
-		if len(pkt) < end {
-			t.Fatalf("rekey packet too short: %d", len(pkt))
-		}
-		out := make([]byte, testRekeyPublicKeyLen)
-		copy(out, pkt[start:end])
-		return out
-	}(writer.data[1])
-	if !bytes.Equal(firstPub, secondPub) {
-		t.Fatalf("public keys differ across RekeyInit retries")
+	if !bytes.Equal(writer.data[0][udpPayloadOffset:], writer.data[1][udpPayloadOffset:]) {
+		t.Fatal("msg1 differs across RekeyInit retries")
 	}
 
-	// --- Step 2: craft RekeyAck for the FIRST pubkey and feed TransportHandler.
-	hc := &keys.DefaultKeyDeriver{}
-	serverPub, serverPriv, err := hc.GenerateX25519KeyPair()
-	if err != nil {
-		t.Fatalf("failed to gen server key: %v", err)
-	}
-	shared, err := curve25519.X25519(serverPriv[:], firstPub)
-	if err != nil {
-		t.Fatalf("shared derivation failed: %v", err)
-	}
-	currentC2S, currentS2C := ctrl.CurrentKeys()
-	expectedC2S, err := hc.DeriveKey(shared, currentC2S, []byte("tungo-rekey-c2s"))
-	if err != nil {
-		t.Fatalf("derive c2s failed: %v", err)
-	}
-	expectedS2C, err := hc.DeriveKey(shared, currentS2C, []byte("tungo-rekey-s2c"))
-	if err != nil {
-		t.Fatalf("derive s2c failed: %v", err)
-	}
-
-	ackPayload := make([]byte, testRekeyPacketLen)
-	if err := servicepacket.Encode(servicepacket.RekeyAck, ackPayload); err != nil {
-		t.Fatalf("encode ack failed: %v", err)
-	}
-	copy(ackPayload[3:], serverPub)
-
-	// The server sends the ACK under the epoch that carried the Init.
-	cipherAck := buildTestUDPPacket(0, ackPayload)
-	r := &thTestReader{reads: []func(p []byte) (int, error){
-		func(p []byte) (int, error) { copy(p, cipherAck); return len(cipherAck), nil },
-		func(p []byte) (int, error) { <-ctx.Done(); return 0, errors.New("stop") },
-	}}
-	w := &thTestWriter{}
-
+	// --- Step 2: the server sends the ACK under the epoch that carried the Init.
+	cipherAck := buildTestUDPPacket(0, buildTestRekeyAck(t))
 	transportCtx, transportCancel := context.WithCancel(context.Background())
 	defer transportCancel()
-	h := newTestTransportHandler(transportCtx, r, w, &thAckCrypto{}, ctrl, coordinator, nil)
+	r := &thTestReader{reads: []func(p []byte) (int, error){
+		func(p []byte) (int, error) { copy(p, cipherAck); return len(cipherAck), nil },
+		func(p []byte) (int, error) { <-transportCtx.Done(); return 0, errors.New("stop") },
+	}}
+	h := newTestTransportHandler(transportCtx, r, &thTestWriter{}, &thAckCrypto{}, ctrl, coordinator, nil)
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- h.HandleTransport() }()
 
-	// Wait for rekey to apply.
-	deadline := time.Now().Add(300 * time.Millisecond)
+	deadline = time.Now().Add(300 * time.Millisecond)
 	for {
 		gotC2S, gotS2C := ctrl.CurrentKeys()
-		if bytes.Equal(gotC2S, expectedC2S) && bytes.Equal(gotS2C, expectedS2C) {
+		if bytes.Equal(gotC2S, fakeRekeyC2S) && bytes.Equal(gotS2C, fakeRekeyS2C) {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -455,22 +396,17 @@ func TestHandleTransport_RekeyAckAfterDoubleInit_UsesOriginalPendingKey(t *testi
 	transportCancel()
 	<-errCh //nolint: errcheck
 
-	// Validate derived keys match the ones expected from the ORIGINAL pending priv.
-	gotC2S, gotS2C := ctrl.CurrentKeys()
-	if !bytes.Equal(gotC2S, expectedC2S) {
-		t.Fatalf("C2S key mismatch; got %x want %x", gotC2S, expectedC2S)
-	}
-	if !bytes.Equal(gotS2C, expectedS2C) {
-		t.Fatalf("S2C key mismatch; got %x want %x", gotS2C, expectedS2C)
+	if starts, finishes := initiator.counts(); starts != 1 || finishes != 1 {
+		t.Fatalf("starts=%d finishes=%d, want 1 and 1", starts, finishes)
 	}
 }
 
 func TestHandleDatagram_RejectsStaleRekeyAckAcrossTransactions(t *testing.T) {
-	crypto := &keys.DefaultKeyDeriver{}
 	epochManager := &incEpochManager{}
 	controller := rekey.NewStateMachine(epochManager, make([]byte, 32), make([]byte, 32))
 	now := time.Now()
-	coordinator := tunnelrekey.NewClientRekeyCoordinator(crypto, controller, nil, time.Millisecond, now)
+	initiator := &fakeRekeyInitiator{}
+	coordinator := tunnelrekey.NewClientRekeyCoordinator(controller, time.Millisecond, now, initiator)
 	handler := newTestTransportHandler(
 		context.Background(),
 		&thTestReader{},
@@ -486,7 +422,7 @@ func TestHandleDatagram_RejectsStaleRekeyAckAcrossTransactions(t *testing.T) {
 	); err != nil || !ok {
 		t.Fatalf("first init: ok=%v err=%v", ok, err)
 	}
-	firstAck := buildTestRekeyAck(t, crypto)
+	firstAck := buildTestRekeyAck(t)
 	if _, err := handler.handleDatagram(buildTestUDPPacket(0, firstAck)); err != nil {
 		t.Fatalf("first ack: %v", err)
 	}
@@ -508,8 +444,11 @@ func TestHandleDatagram_RejectsStaleRekeyAckAcrossTransactions(t *testing.T) {
 	if got := controller.SendEpoch(); got != 1 {
 		t.Fatalf("stale ack changed send epoch to %d, want 1", got)
 	}
+	if _, finishes := initiator.counts(); finishes != 1 {
+		t.Fatalf("stale ack reached FinishRekeyV3: finishes=%d, want 1", finishes)
+	}
 
-	secondAck := buildTestRekeyAck(t, crypto)
+	secondAck := buildTestRekeyAck(t)
 	if _, err := handler.handleDatagram(buildTestUDPPacket(1, secondAck)); err != nil {
 		t.Fatalf("second ack: %v", err)
 	}
@@ -667,11 +606,6 @@ func TestHandleTransport_ShortPacket_SkippedAfterServiceCheck(t *testing.T) {
 }
 
 func TestHandleTransport_EpochExhausted_ReturnsError(t *testing.T) {
-	keyDeriver := &keys.DefaultKeyDeriver{}
-	serverPub, _, err := keyDeriver.GenerateX25519KeyPair()
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	rk := &incEpochManager{err: corechacha20.ErrEpochExhausted}
 	ctrl := rekey.NewStateMachine(rk, make([]byte, 32), make([]byte, 32))
@@ -682,12 +616,7 @@ func TestHandleTransport_EpochExhausted_ReturnsError(t *testing.T) {
 		t.Fatalf("seed pending rekey: ok=%v err=%v", ok, buildErr)
 	}
 
-	// Build a RekeyAck plaintext that will be "decrypted" by thTestCrypto.
-	ackPayload := make([]byte, testRekeyPacketLen)
-	_ = servicepacket.Encode(servicepacket.RekeyAck, ackPayload)
-	copy(ackPayload[3:], serverPub)
-
-	cipher := buildTestUDPPacket(0, ackPayload)
+	cipher := buildTestUDPPacket(0, buildTestRekeyAck(t))
 	r := &thTestReader{reads: []func(p []byte) (int, error){
 		func(p []byte) (int, error) { copy(p, cipher); return len(cipher), nil },
 	}}
@@ -695,7 +624,7 @@ func TestHandleTransport_EpochExhausted_ReturnsError(t *testing.T) {
 	crypto := &thAckCrypto{}
 	h := newTestTransportHandler(context.Background(), r, w, crypto, ctrl, coordinator, nil)
 
-	err = h.HandleTransport()
+	err := h.HandleTransport()
 	if err == nil {
 		t.Fatal("expected epoch exhaustion error")
 	}
@@ -747,9 +676,9 @@ func TestHandleTransport_ShortRekeyAck_IgnoredAndContinues(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Build an ACK with a valid header but no public key.
-	ackPayload := make([]byte, 3) // only header, no public key
-	_ = servicepacket.Encode(servicepacket.RekeyAck, ackPayload)
+	// An ACK without a rekey in flight is stale and must be ignored.
+	ackPayload := make([]byte, 3)
+	_ = servicepacket.Encode(servicepacket.RekeyAckV3, ackPayload)
 
 	cipher := buildTestUDPPacket(0, ackPayload)
 	r := &thTestReader{reads: []func(p []byte) (int, error){

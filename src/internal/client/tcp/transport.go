@@ -95,7 +95,7 @@ func (t *transportHandler) HandleTransport() error {
 				case servicepacket.EpochExhausted:
 					slog.Warn("received EpochExhausted from server, initiating reconnect")
 					return errEpochExhausted
-				case servicepacket.RekeyAck, servicepacket.RekeyAckV2:
+				case servicepacket.RekeyAckV3:
 					if err := t.handleRekeyAck(carrierEpoch, payload); err != nil {
 						return err
 					}

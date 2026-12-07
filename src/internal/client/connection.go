@@ -21,7 +21,6 @@ import (
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/chacha20/tcp"
 	"tungo/internal/protocol/chacha20/udp"
-	"tungo/internal/protocol/keys"
 	"tungo/internal/protocol/noise"
 	"tungo/internal/protocol/rekey"
 	tcptransport "tungo/internal/transport/tcp"
@@ -41,11 +40,6 @@ type epochController interface {
 	ActivateSendEpoch(uint16)
 	ObservePeerEpoch(uint16)
 	CurrentKeys() (clientToServer, serverToClient []byte)
-}
-
-type rekeyV2Handshake interface {
-	StartRekeyV2(prologue []byte) ([]byte, error)
-	FinishRekeyV2(msg2 []byte) (c2s, s2c []byte, err error)
 }
 
 func (c *Client) connect(
@@ -235,16 +229,11 @@ func (c *Client) handshake(
 		closeAdapter()
 		return nil, nil, nil, fmt.Errorf("failed to create client crypto: %w", err)
 	}
-	var rehandshake rekeyV2Handshake
-	if handshake.Supports(noise.CapabilityRekeyV2) {
-		rehandshake = handshake
-	}
 	coordinator := rekey.NewClientRekeyCoordinator(
-		&keys.DefaultKeyDeriver{},
 		epochController,
-		rehandshake,
 		settings.DefaultRekeyInterval,
 		time.Now().UTC(),
+		handshake,
 	)
 	return conn, cr, coordinator, nil
 }

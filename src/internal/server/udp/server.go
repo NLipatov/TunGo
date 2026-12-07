@@ -245,7 +245,7 @@ func (s *Server) runTun() error {
 func (s *Server) handleService(peer *session.Peer, carrierEpoch uint16, plaintext []byte) (bool, error) {
 	if kind, ok := servicepacket.Parse(plaintext); ok {
 		switch kind {
-		case servicepacket.RekeyInit, servicepacket.RekeyInitV2:
+		case servicepacket.RekeyInit, servicepacket.RekeyInitV2, servicepacket.RekeyInitV3:
 			return true, s.handleRekey(peer, carrierEpoch, plaintext)
 		case servicepacket.Ping:
 			return true, s.sendService(peer, servicepacket.Pong, nil)

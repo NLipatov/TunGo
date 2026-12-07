@@ -10,7 +10,6 @@ import (
 	"tungo/internal/config/settings"
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/chacha20/rekey"
-	"tungo/internal/protocol/keys"
 	"tungo/internal/protocol/servicepacket"
 
 	"golang.org/x/crypto/chacha20poly1305"
@@ -239,14 +238,18 @@ func TestTransportHandler_Happy_ThenEOF(t *testing.T) {
 }
 
 func TestTransportHandler_RekeyAck_Handled(t *testing.T) {
-	for _, kind := range []servicepacket.HeaderType{servicepacket.RekeyAck, servicepacket.RekeyAckV2} {
-		name := "v1"
-		if kind == servicepacket.RekeyAckV2 {
-			name = "v2"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		kind  servicepacket.HeaderType
+		calls int
+	}{
+		{"v3 is handled", servicepacket.RekeyAckV3, 1},
+		{"legacy v1 is ignored", servicepacket.RekeyAck, 0},
+		{"legacy v2 is ignored", servicepacket.RekeyAckV2, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ackPayload := make([]byte, testRekeyPacketLen)
-			_ = servicepacket.Encode(kind, ackPayload)
+			_ = servicepacket.Encode(tc.kind, ackPayload)
 			cipher := make([]byte, chacha20poly1305.Overhead+len(ackPayload))
 			ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
 			rekeyAck := &TransportHandlerMockRekeyAck{}
@@ -267,8 +270,8 @@ func TestTransportHandler_RekeyAck_Handled(t *testing.T) {
 			if err := h.HandleTransport(); err != io.EOF {
 				t.Fatalf("want io.EOF after rekey ack, got %v", err)
 			}
-			if rekeyAck.calls != 1 {
-				t.Fatalf("rekey ack calls=%d, want 1", rekeyAck.calls)
+			if rekeyAck.calls != tc.calls {
+				t.Fatalf("rekey ack calls=%d, want %d", rekeyAck.calls, tc.calls)
 			}
 		})
 	}
@@ -276,7 +279,7 @@ func TestTransportHandler_RekeyAck_Handled(t *testing.T) {
 
 func TestTransportHandler_RekeyAck_NilHandler(t *testing.T) {
 	ackPayload := make([]byte, testRekeyPacketLen)
-	_ = servicepacket.Encode(servicepacket.RekeyAck, ackPayload)
+	_ = servicepacket.Encode(servicepacket.RekeyAckV3, ackPayload)
 
 	cipher := make([]byte, chacha20poly1305.Overhead+len(ackPayload))
 
@@ -344,15 +347,8 @@ func TestTransportHandler_EpochExhausted_ReturnsError(t *testing.T) {
 }
 
 func TestTransportHandler_HandleRekeyAck_EpochExhausted(t *testing.T) {
-	keyDeriver := &keys.DefaultKeyDeriver{}
-	serverPub, _, err := keyDeriver.GenerateX25519KeyPair()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	ackPayload := make([]byte, testRekeyPacketLen)
-	_ = servicepacket.Encode(servicepacket.RekeyAck, ackPayload)
-	copy(ackPayload[3:], serverPub)
+	ackPayload := append(make([]byte, 3), []byte("noise-msg2")...)
+	_ = servicepacket.Encode(servicepacket.RekeyAckV3, ackPayload)
 
 	cipher := make([]byte, chacha20poly1305.Overhead+len(ackPayload))
 
@@ -374,7 +370,7 @@ func TestTransportHandler_HandleRekeyAck_EpochExhausted(t *testing.T) {
 
 		nil)
 
-	err = h.HandleTransport()
+	err := h.HandleTransport()
 	if !errors.Is(err, errEpochExhausted) {
 		t.Fatalf("want ErrEpochExhausted on epoch exhaustion, got %v", err)
 	}
@@ -447,7 +443,7 @@ func TestTransportHandler_HandleRekeyAck_ErrorDoesNotBubble(t *testing.T) {
 	impl := h
 
 	shortAck := make([]byte, 3)
-	_ = servicepacket.Encode(servicepacket.RekeyAck, shortAck)
+	_ = servicepacket.Encode(servicepacket.RekeyAckV3, shortAck)
 	if err := impl.handleRekeyAck(0, shortAck); err != nil {
 		t.Fatalf("expected nil on ack install/apply error, got %v", err)
 	}

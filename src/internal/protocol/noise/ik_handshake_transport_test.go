@@ -76,25 +76,28 @@ func checkTransportCookie(t *testing.T, conn HandshakeTransport, wantIP netip.Ad
 	load := NewLoadMonitor(1)
 	load.handshakesPerSecond.Store(2)
 	handshake := &IKHandshake{serverPubKey: bytes.Repeat([]byte{1}, 32), cookieManager: manager, loadMonitor: load}
-	message := make([]byte, minTotalSize)
-	if err := handshake.enforceCookieIfNeeded(conn, message); !errors.Is(err, ErrCookieRequired) {
+	env, err := unsealMsg1(sealMsg1(testNoiseMsg(), handshake.serverPubKey, nil, NoiseIK), handshake.serverPubKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := handshake.enforceCookieIfNeeded(conn, env.msg1, env.mac1, env.mac2, env.pattern); !errors.Is(err, ErrCookieRequired) {
 		t.Fatalf("cookie challenge result = %v", err)
 	}
-	cookie, err := DecryptCookieReply(readReply(), ExtractClientEphemeral(message), handshake.serverPubKey)
+	cookie, err := DecryptCookieReply(readReply(), ExtractClientEphemeral(env.msg1), handshake.serverPubKey, NoiseIK)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !manager.ValidateCookie(wantIP, cookie) {
+	if !acceptsCookie(manager, wantIP, cookie) {
 		t.Fatalf("cookie not bound to %s", wantIP)
 	}
-	if manager.ValidateCookie(netip.MustParseAddr("203.0.113.99"), cookie) {
+	if acceptsCookie(manager, netip.MustParseAddr("203.0.113.99"), cookie) {
 		t.Fatal("cookie accepted for unrelated IP")
 	}
-	validMessage, err := AppendMACs(make([]byte, minMsg1Size), handshake.serverPubKey, cookie)
+	retry, err := unsealMsg1(sealMsg1(testNoiseMsg(), handshake.serverPubKey, cookie, NoiseIK), handshake.serverPubKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := handshake.enforceCookieIfNeeded(conn, validMessage); err != nil {
+	if err := handshake.enforceCookieIfNeeded(conn, retry.msg1, retry.mac1, retry.mac2, retry.pattern); err != nil {
 		t.Fatalf("valid cookie retry rejected: %v", err)
 	}
 }

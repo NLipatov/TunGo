@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 
 	"tungo/internal/protocol/keys"
+	"tungo/internal/protocol/noise"
 	"tungo/internal/protocol/securemem"
 	"tungo/internal/protocol/servicepacket"
 
@@ -30,8 +31,8 @@ type epochController interface {
 	CurrentKeys() (clientToServer, serverToClient []byte)
 }
 
-type serverRekeyV2Handshake interface {
-	RespondRekeyV2(prologue, msg1 []byte) (msg2, c2s, s2c []byte, err error)
+type serverRekeyHandshake interface {
+	RespondRekey(prologue, msg1 []byte, pattern noise.HandshakePattern) (msg2, c2s, s2c []byte, err error)
 }
 
 func (t *serverRekeyTransaction) complete() bool {
@@ -44,15 +45,15 @@ func (t *serverRekeyTransaction) complete() bool {
 type ServerRekeyCoordinator struct {
 	mu         sync.Mutex
 	controller epochController
-	v2         serverRekeyV2Handshake
+	rekey      serverRekeyHandshake
 	current    atomic.Pointer[serverRekeyTransaction]
 }
 
 func NewServerRekeyCoordinator(
 	controller epochController,
-	v2 serverRekeyV2Handshake,
+	rekey serverRekeyHandshake,
 ) *ServerRekeyCoordinator {
-	return &ServerRekeyCoordinator{controller: controller, v2: v2}
+	return &ServerRekeyCoordinator{controller: controller, rekey: rekey}
 }
 
 var (
@@ -71,13 +72,19 @@ func (c *ServerRekeyCoordinator) Handle(
 		return nil, 0, false, nil
 	}
 	kind, ok := servicepacket.Parse(plaindata)
-	if !ok || (kind != servicepacket.RekeyInit && kind != servicepacket.RekeyInitV2) {
+	if !ok ||
+		(kind != servicepacket.RekeyInit &&
+			kind != servicepacket.RekeyInitV2 &&
+			kind != servicepacket.RekeyInitV3) {
 		return nil, 0, false, nil
 	}
-	if kind == servicepacket.RekeyInit && (c.v2 != nil || crypto == nil || len(plaindata) != v1PacketLen) {
+	if kind == servicepacket.RekeyInit && (crypto == nil || len(plaindata) != v1PacketLen) {
 		return nil, 0, false, nil
 	}
-	if kind == servicepacket.RekeyInitV2 && (c.v2 == nil || len(plaindata) <= serviceHeaderLen) {
+	if kind == servicepacket.RekeyInitV2 && (len(plaindata) <= serviceHeaderLen) {
+		return nil, 0, false, nil
+	}
+	if kind == servicepacket.RekeyInitV3 && (len(plaindata) <= serviceHeaderLen) {
 		return nil, 0, false, nil
 	}
 
@@ -108,9 +115,13 @@ func (c *ServerRekeyCoordinator) Handle(
 		body, c2s, s2c, err = c.rekeyV1(crypto, plaindata)
 		responseType = servicepacket.RekeyAck
 	case servicepacket.RekeyInitV2:
-		prologue := rekeyV2Prologue(c.controller)
-		body, c2s, s2c, err = c.v2.RespondRekeyV2(prologue[:], plaindata[serviceHeaderLen:])
+		prologue := rekeyPrologue(c.controller, "tungo-rekey-v2")
+		body, c2s, s2c, err = c.rekey.RespondRekey(prologue[:], plaindata[serviceHeaderLen:], noise.NoiseIK)
 		responseType = servicepacket.RekeyAckV2
+	case servicepacket.RekeyInitV3:
+		prologue := rekeyPrologue(c.controller, "tungo-rekey-v3")
+		body, c2s, s2c, err = c.rekey.RespondRekey(prologue[:], plaindata[serviceHeaderLen:], noise.NoiseIKhfs)
+		responseType = servicepacket.RekeyAckV3
 	}
 	if err != nil {
 		return nil, 0, false, err
@@ -172,13 +183,13 @@ func (c *ServerRekeyCoordinator) rekeyV1(
 	return generatedPub, c2s, s2c, nil
 }
 
-func rekeyV2Prologue(controller epochController) [sha256.Size]byte {
+func rekeyPrologue(controller epochController, message string) [sha256.Size]byte {
 	c2s, s2c := controller.CurrentKeys()
 	defer securemem.ZeroBytes(c2s)
 	defer securemem.ZeroBytes(s2c)
 
 	hash := sha256.New()
-	_, _ = hash.Write([]byte("tungo-rekey-v2"))
+	_, _ = hash.Write([]byte(message))
 	_, _ = hash.Write(c2s)
 	_, _ = hash.Write(s2c)
 	var prologue [sha256.Size]byte

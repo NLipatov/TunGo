@@ -118,12 +118,16 @@ func connectionTestHandshake(t *testing.T, s settings.Settings) (clientconfig.Co
 	if err != nil {
 		t.Fatal(err)
 	}
+	cookies, err := noise.NewCookieManager()
+	if err != nil {
+		t.Fatal(err)
+	}
 	configuration := testConfigurationWithSettings(s)
 	configuration.ClientPublicKey = clientPublic
 	configuration.ClientPrivateKey = clientPrivate[:]
 	configuration.X25519PublicKey = serverPublic
 	server := noise.NewIKHandshakeServer(serverPublic, serverPrivate[:],
-		newTestAllowedPeers([]testPeer{{PublicKey: clientPublic, Enabled: true, ClientID: 1}}), nil, nil)
+		newTestAllowedPeers([]testPeer{{PublicKey: clientPublic, Enabled: true, ClientID: 1}}), cookies, noise.NewLoadMonitor(noise.DefaultLoadThreshold))
 	return configuration, server
 }
 
@@ -674,10 +678,10 @@ func TestHandshake_Success(t *testing.T) {
 		make([]byte, settings.DefaultEthernetMTU),
 	)
 	if err != nil || !ok {
-		t.Fatalf("build negotiated rekey init: ok=%v err=%v", ok, err)
+		t.Fatalf("build rekey init: ok=%v err=%v", ok, err)
 	}
-	if kind, parsed := servicepacket.Parse(init); !parsed || kind != servicepacket.RekeyInitV2 {
-		t.Fatalf("unexpected negotiated rekey type: kind=%v parsed=%v", kind, parsed)
+	if kind, parsed := servicepacket.Parse(init); !parsed || kind != servicepacket.RekeyInitV3 {
+		t.Fatalf("unexpected rekey type: kind=%v parsed=%v", kind, parsed)
 	}
 }
 

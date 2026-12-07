@@ -14,6 +14,7 @@ import (
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/chacha20/rekey"
 	"tungo/internal/protocol/keys"
+	"tungo/internal/protocol/noise"
 	tunnelrekey "tungo/internal/protocol/rekey"
 	"tungo/internal/protocol/servicepacket"
 	"tungo/internal/server/session"
@@ -81,10 +82,24 @@ type epochManager struct {
 	epoch uint16
 }
 
-type rekeyV2Responder struct{}
+// rekeyResponder records the Noise pattern chosen by the coordinator.
+type rekeyResponder struct {
+	pattern *noise.HandshakePattern
+}
 
-func (rekeyV2Responder) RespondRekeyV2([]byte, []byte) ([]byte, []byte, []byte, error) {
+func (r rekeyResponder) RespondRekey(_, _ []byte, pattern noise.HandshakePattern) ([]byte, []byte, []byte, error) {
+	*r.pattern = pattern
 	return []byte("noise-msg2"), bytes.Repeat([]byte{3}, 32), bytes.Repeat([]byte{4}, 32), nil
+}
+
+var noiseRekeyCases = []struct {
+	name    string
+	init    servicepacket.HeaderType
+	ack     servicepacket.HeaderType
+	pattern noise.HandshakePattern
+}{
+	{"v2", servicepacket.RekeyInitV2, servicepacket.RekeyAckV2, noise.NoiseIK},
+	{"v3", servicepacket.RekeyInitV3, servicepacket.RekeyAckV3, noise.NoiseIKhfs},
 }
 
 func (m *epochManager) StageEpoch(_, _ []byte) (uint16, error) {
@@ -253,32 +268,40 @@ func TestServer_RekeySendsAckAndActivatesTCP(t *testing.T) {
 	}
 }
 
-func TestServer_RekeyV2SendsNoiseAckAndActivatesTCP(t *testing.T) {
-	init := append(make([]byte, 3), []byte("noise-msg1")...)
-	if err := servicepacket.Encode(servicepacket.RekeyInitV2, init); err != nil {
-		t.Fatal(err)
-	}
-	fsm := rekey.NewStateMachine(&epochManager{}, bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32))
-	coordinator := tunnelrekey.NewServerRekeyCoordinator(fsm, rekeyV2Responder{})
-	writer := newRecordingWriteCloser()
-	sender := startPeerSender(t, writer, &plaintextCrypto{})
-	peer := session.NewPeer(&plaintextCrypto{}, coordinator, netip.Addr{}, netip.AddrPort{}, sender)
-	server := &Server{}
+func TestServer_NoiseRekeySendsAckAndActivatesTCP(t *testing.T) {
+	for _, tc := range noiseRekeyCases {
+		t.Run(tc.name, func(t *testing.T) {
+			init := append(make([]byte, 3), []byte("noise-msg1")...)
+			if err := servicepacket.Encode(tc.init, init); err != nil {
+				t.Fatal(err)
+			}
+			var pattern noise.HandshakePattern
+			fsm := rekey.NewStateMachine(&epochManager{}, bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32))
+			coordinator := tunnelrekey.NewServerRekeyCoordinator(fsm, rekeyResponder{pattern: &pattern})
+			writer := newRecordingWriteCloser()
+			sender := startPeerSender(t, writer, &plaintextCrypto{})
+			peer := session.NewPeer(&plaintextCrypto{}, coordinator, netip.Addr{}, netip.AddrPort{}, sender)
+			server := &Server{}
 
-	handled, err := server.handleService(peer, sender, 0, init)
-	if err != nil || !handled {
-		t.Fatalf("handled=%v err=%v", handled, err)
-	}
-	response := waitPacket(t, writer.packets)[chacha20.TCPEpochPrefixSize:]
-	// Close waits for the writer, so the activation scheduled after the ack has run.
-	if err := sender.Close(); err != nil {
-		t.Fatal(err)
-	}
-	kind, ok := servicepacket.Parse(response)
-	if !ok || kind != servicepacket.RekeyAckV2 || string(response[3:]) != "noise-msg2" {
-		t.Fatalf("unexpected response: kind=%v ok=%v body=%q", kind, ok, response[3:])
-	}
-	if got := fsm.SendEpoch(); got != 1 {
-		t.Fatalf("send epoch=%d, want 1", got)
+			handled, err := server.handleService(peer, sender, 0, init)
+			if err != nil || !handled {
+				t.Fatalf("handled=%v err=%v", handled, err)
+			}
+			response := waitPacket(t, writer.packets)[chacha20.TCPEpochPrefixSize:]
+			// Close waits for the writer, so the activation scheduled after the ack has run.
+			if err := sender.Close(); err != nil {
+				t.Fatal(err)
+			}
+			kind, ok := servicepacket.Parse(response)
+			if !ok || kind != tc.ack || string(response[3:]) != "noise-msg2" {
+				t.Fatalf("unexpected response: kind=%v ok=%v body=%q", kind, ok, response[3:])
+			}
+			if pattern != tc.pattern {
+				t.Fatalf("responder pattern=%d, want %d", pattern, tc.pattern)
+			}
+			if got := fsm.SendEpoch(); got != 1 {
+				t.Fatalf("send epoch=%d, want 1", got)
+			}
+		})
 	}
 }

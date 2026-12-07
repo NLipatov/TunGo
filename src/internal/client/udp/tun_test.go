@@ -14,7 +14,6 @@ import (
 
 	"tungo/internal/client/packetsender"
 	"tungo/internal/protocol/chacha20/rekey"
-	"tungo/internal/protocol/keys"
 	tunnelrekey "tungo/internal/protocol/rekey"
 )
 
@@ -27,15 +26,48 @@ type testRekeyController interface {
 	ObservePeerEpoch(uint16)
 }
 
+// fakeRekeyInitiator stands in for the Noise IKhfs rekey initiator.
+// Each StartRekeyV3 returns a distinct msg1, so a restarted handshake is visible.
+type fakeRekeyInitiator struct {
+	mu       sync.Mutex
+	starts   int
+	finishes int
+}
+
+var (
+	fakeRekeyC2S = bytes.Repeat([]byte{3}, 32)
+	fakeRekeyS2C = bytes.Repeat([]byte{4}, 32)
+)
+
+func (f *fakeRekeyInitiator) StartRekeyV3([]byte) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.starts++
+	return []byte(fmt.Sprintf("noise-msg1-%d", f.starts)), nil
+}
+
+func (f *fakeRekeyInitiator) FinishRekeyV3([]byte) ([]byte, []byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.finishes++
+	return append([]byte(nil), fakeRekeyC2S...), append([]byte(nil), fakeRekeyS2C...), nil
+}
+
+func (f *fakeRekeyInitiator) counts() (starts, finishes int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.starts, f.finishes
+}
+
 func newTestRekeyCoordinator(controller testRekeyController) *tunnelrekey.ClientRekeyCoordinator {
 	return tunnelrekey.NewClientRekeyCoordinator(
-		&keys.DefaultKeyDeriver{}, controller, nil, time.Hour, time.Now(),
+		controller, time.Hour, time.Now(), &fakeRekeyInitiator{},
 	)
 }
 
 func newDueTestRekeyCoordinator(controller testRekeyController) *tunnelrekey.ClientRekeyCoordinator {
 	return tunnelrekey.NewClientRekeyCoordinator(
-		&keys.DefaultKeyDeriver{}, controller, nil, time.Millisecond, time.Now().Add(-time.Second),
+		controller, time.Millisecond, time.Now().Add(-time.Second), &fakeRekeyInitiator{},
 	)
 }
 
@@ -379,7 +411,7 @@ func TestHandleTun_ReadReturnsNAndEOF_OneWriteThenEOF(t *testing.T) {
 	}
 }
 
-func TestHandleTun_ReusesPendingRekeyKey(t *testing.T) {
+func TestHandleTun_RetransmitsPendingRekeyInit(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -387,9 +419,8 @@ func TestHandleTun_ReusesPendingRekeyKey(t *testing.T) {
 	writer := &fakeWriter{}
 	crypto := &tunhandlerTestRakeCrypto{} // passthrough encrypt
 	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
-	coordinator := tunnelrekey.NewClientRekeyCoordinator(
-		&keys.DefaultKeyDeriver{}, ctrl, nil, 5*time.Millisecond, time.Now(),
-	)
+	initiator := &fakeRekeyInitiator{}
+	coordinator := tunnelrekey.NewClientRekeyCoordinator(ctrl, 5*time.Millisecond, time.Now(), initiator)
 
 	h := newTunHandler(ctx, reader, packetsender.New(writer, crypto), coordinator, nil)
 
@@ -409,24 +440,15 @@ func TestHandleTun_ReusesPendingRekeyKey(t *testing.T) {
 	if len(writer.data) < 2 {
 		t.Fatalf("expected at least two rekey inits, got %d", len(writer.data))
 	}
-
-	extractPub := func(pkt []byte) []byte {
-		start := udpPayloadOffset + 3
-		end := start + testRekeyPublicKeyLen
-		if len(pkt) < end {
-			t.Fatalf("rekey packet too short: %d bytes", len(pkt))
-		}
-		buf := make([]byte, testRekeyPublicKeyLen)
-		copy(buf, pkt[start:end])
-		return buf
+	// The server answers only a byte-identical retry while its transaction is open.
+	first := writer.data[0][udpPayloadOffset:]
+	second := writer.data[1][udpPayloadOffset:]
+	if !bytes.Equal(first, second) {
+		t.Fatalf("rekey init retry differs: %q vs %q", first, second)
 	}
-
-	pk1 := extractPub(writer.data[0])
-	pk2 := extractPub(writer.data[1])
-	if !bytes.Equal(pk1, pk2) {
-		t.Fatalf("expected rekey init to reuse pending key, got different public keys")
+	if starts, _ := initiator.counts(); starts != 1 {
+		t.Fatalf("StartRekeyV3 calls=%d, want 1", starts)
 	}
-
 }
 
 func TestHandleTun_RekeyInitSendError_DoesNotFail(t *testing.T) {
@@ -446,7 +468,7 @@ func TestHandleTun_RekeyInitSendError_DoesNotFail(t *testing.T) {
 	ctrl := rekey.NewStateMachine(dummyEpochManager{}, make([]byte, 32), make([]byte, 32))
 	egress := &tunHandlerFailingControlEgress{}
 	coordinator := tunnelrekey.NewClientRekeyCoordinator(
-		&keys.DefaultKeyDeriver{}, ctrl, nil, time.Millisecond, time.Now().Add(-time.Second),
+		ctrl, time.Millisecond, time.Now().Add(-time.Second), &fakeRekeyInitiator{},
 	)
 
 	h := newTunHandler(ctx, reader, egress, coordinator, nil)

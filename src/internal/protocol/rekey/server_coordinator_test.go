@@ -13,6 +13,8 @@ import (
 	"tungo/internal/protocol/noise"
 	"tungo/internal/protocol/servicepacket"
 	transport "tungo/internal/transport/tcp"
+
+	noiselib "github.com/flynn/noise"
 )
 
 type rekeyTestEpochManager struct {
@@ -59,16 +61,6 @@ func buildRekeyInitPacket(t *testing.T, crypto keys.KeyDeriver) ([]byte, [32]byt
 	}
 	copy(pkt[3:], pub)
 	return pkt, priv
-}
-
-func seedPendingClientRekey(t *testing.T, coordinator *ClientRekeyCoordinator) {
-	t.Helper()
-	_, ok, err := coordinator.MaybeBuildRekeyInit(
-		coordinator.rotateAt.Add(time.Second), make([]byte, v1PacketLen),
-	)
-	if err != nil || !ok {
-		t.Fatalf("seed pending client rekey: ok=%v err=%v", ok, err)
-	}
 }
 
 func handleServerRekeyInit(
@@ -141,28 +133,76 @@ func TestServerRekeyCoordinator_Handle_Success(t *testing.T) {
 	}
 }
 
-func TestRekeyV2(t *testing.T) {
-	crypto := &keys.DefaultKeyDeriver{}
-	serverPub, serverPriv, err := crypto.GenerateX25519KeyPair()
+var legacyIKSuite = noiselib.NewCipherSuite(noiselib.DH25519, noiselib.CipherChaChaPoly, noiselib.HashSHA256)
+
+// legacyRekeyV2Client is the client side of a pre-IKhfs session: Noise IK
+// handshake advertising Rekey V2, then Rekey V2 as a Noise IK rehandshake.
+// New clients use IKhfs, so this stands in for old clients the server still supports.
+type legacyRekeyV2Client struct {
+	t         *testing.T
+	clientKP  noiselib.DHKey
+	serverPub []byte
+	pending   *noiselib.HandshakeState
+}
+
+func (c *legacyRekeyV2Client) newState(prologue []byte) *noiselib.HandshakeState {
+	c.t.Helper()
+	hs, err := noiselib.NewHandshakeState(noiselib.Config{
+		CipherSuite:   legacyIKSuite,
+		Pattern:       noiselib.HandshakeIK,
+		Initiator:     true,
+		StaticKeypair: c.clientKP,
+		PeerStatic:    c.serverPub,
+		Prologue:      prologue,
+	})
 	if err != nil {
-		t.Fatal(err)
+		c.t.Fatalf("legacy client state: %v", err)
 	}
-	clientPub, clientPriv, err := crypto.GenerateX25519KeyPair()
+	return hs
+}
+
+func (c *legacyRekeyV2Client) StartRekeyV2(prologue []byte) ([]byte, error) {
+	c.pending = c.newState(prologue)
+	msg1, _, _, err := c.pending.WriteMessage(nil, nil)
+	return msg1, err
+}
+
+func (c *legacyRekeyV2Client) FinishRekeyV2(msg2 []byte) ([]byte, []byte, error) {
+	_, cs1, cs2, err := c.pending.ReadMessage(nil, msg2)
+	c.pending = nil
 	if err != nil {
-		t.Fatal(err)
+		return nil, nil, err
 	}
-	serverHandshake := noise.NewIKHandshakeServer(
-		serverPub[:],
-		serverPriv[:],
-		newTestAllowedPeers([]testPeer{{
-			PublicKey: clientPub[:],
-			Enabled:   true,
-			ClientID:  1,
-		}}),
-		nil,
-		nil,
-	)
-	clientHandshake := noise.NewIKHandshakeClient(clientPub[:], clientPriv[:], serverPub[:])
+	c2s, s2c := legacyTrafficKeys(cs1, cs2)
+	return c2s, s2c, nil
+}
+
+func legacyTrafficKeys(cs1, cs2 *noiselib.CipherState) ([]byte, []byte) {
+	c2s := cs1.UnsafeKey()
+	s2c := cs2.UnsafeKey()
+	return append([]byte(nil), c2s[:]...), append([]byte(nil), s2c[:]...)
+}
+
+// completeLegacyRekeyV2Handshake runs a legacy client handshake against server
+// and returns the client with the initial traffic keys.
+func completeLegacyRekeyV2Handshake(
+	t *testing.T,
+	server *noise.IKHandshake,
+	clientKP noiselib.DHKey,
+	serverPub []byte,
+) (*legacyRekeyV2Client, []byte, []byte) {
+	t.Helper()
+	client := &legacyRekeyV2Client{t: t, clientKP: clientKP, serverPub: serverPub}
+	hs := client.newState(nil)
+	msg1, _, _, err := hs.WriteMessage(nil, []byte{byte(noise.CapabilityRekeyV2)})
+	if err != nil {
+		t.Fatalf("legacy client msg1: %v", err)
+	}
+	// Legacy IK envelope: [pattern][msg1][MAC1][MAC2]. MAC2 is unchecked
+	// while the server is not under load.
+	sealed := append([]byte{byte(noise.NoiseIK)}, msg1...)
+	sealed = append(sealed, noise.ComputeMAC1(msg1, serverPub, noise.NoiseIK)...)
+	sealed = append(sealed, make([]byte, noise.MAC2Size)...)
 
 	clientConn, serverConn := net.Pipe()
 	defer func() { _ = clientConn.Close() }()
@@ -177,37 +217,80 @@ func TestRekeyV2(t *testing.T) {
 	}
 	serverResult := make(chan error, 1)
 	go func() {
-		_, handshakeErr := serverHandshake.ServerSideHandshake(serverTransport)
+		_, handshakeErr := server.ServerSideHandshake(serverTransport)
 		serverResult <- handshakeErr
 	}()
-	if err := clientHandshake.ClientSideHandshake(clientTransport); err != nil {
-		t.Fatal(err)
+	if _, err := clientTransport.Write(sealed); err != nil {
+		t.Fatalf("legacy client send msg1: %v", err)
+	}
+	msg2 := make([]byte, 2048)
+	n, err := clientTransport.Read(msg2)
+	if err != nil {
+		t.Fatalf("legacy client read msg2: %v", err)
 	}
 	if err := <-serverResult; err != nil {
 		t.Fatal(err)
 	}
+	selected, cs1, cs2, err := hs.ReadMessage(nil, msg2[:n])
+	if err != nil {
+		t.Fatalf("legacy client msg2: %v", err)
+	}
+	if !bytes.Equal(selected, []byte{byte(noise.CapabilityRekeyV2)}) {
+		t.Fatalf("server did not select Rekey V2 for legacy client, got %v", selected)
+	}
+	c2s, s2c := legacyTrafficKeys(cs1, cs2)
+	return client, c2s, s2c
+}
 
-	initialC2S := append([]byte(nil), clientHandshake.KeyClientToServer()...)
-	initialS2C := append([]byte(nil), clientHandshake.KeyServerToClient()...)
-	clientEpochs := &rekeyTestEpochManager{}
-	serverEpochs := &rekeyTestEpochManager{}
-	clientController := rekey.NewStateMachine(clientEpochs, initialC2S, initialS2C)
-	serverController := rekey.NewStateMachine(serverEpochs, initialC2S, initialS2C)
-	clientCoordinator := NewClientRekeyCoordinator(
-		crypto,
-		clientController,
-		clientHandshake,
-		time.Millisecond,
-		time.Now().Add(-time.Second),
+func newTestServerHandshake(t *testing.T, serverPub, serverPriv, clientPub []byte) *noise.IKHandshake {
+	t.Helper()
+	cookies, err := noise.NewCookieManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return noise.NewIKHandshakeServer(
+		serverPub,
+		serverPriv,
+		newTestAllowedPeers([]testPeer{{PublicKey: clientPub, Enabled: true, ClientID: 1}}),
+		cookies,
+		noise.NewLoadMonitor(noise.DefaultLoadThreshold),
 	)
+}
+
+func generateTestKeyPair(t *testing.T) ([]byte, []byte) {
+	t.Helper()
+	pub, priv, err := (&keys.DefaultKeyDeriver{}).GenerateX25519KeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pub, priv[:]
+}
+
+// Old IK clients that negotiated Rekey V2 keep rotating keys with V2.
+func TestRekeyV2_LegacyClient(t *testing.T) {
+	crypto := &keys.DefaultKeyDeriver{}
+	serverPub, serverPriv := generateTestKeyPair(t)
+	clientPub, clientPriv := generateTestKeyPair(t)
+	serverHandshake := newTestServerHandshake(t, serverPub, serverPriv, clientPub)
+	legacyClient, initialC2S, initialS2C := completeLegacyRekeyV2Handshake(
+		t,
+		serverHandshake,
+		noiselib.DHKey{Private: clientPriv, Public: clientPub},
+		serverPub,
+	)
+	clientController := rekey.NewStateMachine(&rekeyTestEpochManager{}, initialC2S, initialS2C)
+	serverEpochs := &rekeyTestEpochManager{}
+	serverController := rekey.NewStateMachine(serverEpochs, initialC2S, initialS2C)
 	serverCoordinator := NewServerRekeyCoordinator(serverController, serverHandshake)
 
-	init, ok, err := clientCoordinator.MaybeBuildRekeyInit(time.Now(), make([]byte, 1500))
-	if err != nil || !ok {
-		t.Fatalf("build RekeyInitV2: ok=%v err=%v", ok, err)
+	prologue := rekeyPrologue(clientController, "tungo-rekey-v2")
+	msg1, err := legacyClient.StartRekeyV2(prologue[:])
+	if err != nil {
+		t.Fatal(err)
 	}
-	if kind, parsed := servicepacket.Parse(init); !parsed || kind != servicepacket.RekeyInitV2 {
-		t.Fatalf("unexpected init type: kind=%v parsed=%v", kind, parsed)
+	init := append(make([]byte, serviceHeaderLen), msg1...)
+	if err := servicepacket.Encode(servicepacket.RekeyInitV2, init); err != nil {
+		t.Fatal(err)
 	}
 
 	ack, serverEpoch, ok, err := serverCoordinator.Handle(0, crypto, init)
@@ -221,28 +304,174 @@ func TestRekeyV2(t *testing.T) {
 	if serverEpochs.nextEpoch != 1 {
 		t.Fatalf("repeated init staged %d epochs", serverEpochs.nextEpoch)
 	}
-
 	if kind, parsed := servicepacket.Parse(ack); !parsed || kind != servicepacket.RekeyAckV2 {
 		t.Fatalf("unexpected ack type: kind=%v parsed=%v", kind, parsed)
 	}
+
+	clientC2S, clientS2C, err := legacyClient.FinishRekeyV2(ack[serviceHeaderLen:])
+	if err != nil {
+		t.Fatalf("legacy client finish V2: %v", err)
+	}
+	serverCoordinator.ActivateSendEpoch(serverEpoch)
+	serverC2S, serverS2C := serverController.CurrentKeys()
+	if !bytes.Equal(clientC2S, serverC2S) || !bytes.Equal(clientS2C, serverS2C) {
+		t.Fatal("client and server derived different V2 keys")
+	}
+	if bytes.Equal(serverC2S, initialC2S) || bytes.Equal(serverS2C, initialS2C) {
+		t.Fatal("V2 did not replace the initial traffic keys")
+	}
+}
+
+// completeIKhfsHandshake runs the primary IKhfs handshake and returns both sides.
+func completeIKhfsHandshake(t *testing.T) (client, server *noise.IKHandshake) {
+	t.Helper()
+	serverPub, serverPriv := generateTestKeyPair(t)
+	clientPub, clientPriv := generateTestKeyPair(t)
+	server = newTestServerHandshake(t, serverPub, serverPriv, clientPub)
+	client = noise.NewIKHandshakeClient(clientPub, clientPriv, serverPub)
+
+	clientConn, serverConn := net.Pipe()
+	defer func() { _ = clientConn.Close() }()
+	defer func() { _ = serverConn.Close() }()
+	clientTransport, err := transport.NewFramedConn(clientConn, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverTransport, err := transport.NewFramedConn(serverConn, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverResult := make(chan error, 1)
+	go func() {
+		_, handshakeErr := server.ServerSideHandshake(serverTransport)
+		serverResult <- handshakeErr
+	}()
+	if err := client.ClientSideHandshake(clientTransport); err != nil {
+		t.Fatalf("client IKhfs handshake: %v", err)
+	}
+	if err := <-serverResult; err != nil {
+		t.Fatalf("server IKhfs handshake: %v", err)
+	}
+	return client, server
+}
+
+// New IKhfs clients negotiate nothing in the handshake and rekey with V3.
+func TestRekeyV3_EndToEnd(t *testing.T) {
+	crypto := &keys.DefaultKeyDeriver{}
+	clientHandshake, serverHandshake := completeIKhfsHandshake(t)
+	initialC2S := clientHandshake.KeyClientToServer()
+	initialS2C := clientHandshake.KeyServerToClient()
+
+	clientController := rekey.NewStateMachine(&rekeyTestEpochManager{}, initialC2S, initialS2C)
+	serverEpochs := &rekeyTestEpochManager{}
+	serverController := rekey.NewStateMachine(serverEpochs, serverHandshake.KeyClientToServer(), serverHandshake.KeyServerToClient())
+	clientCoordinator := NewClientRekeyCoordinator(clientController, time.Millisecond, time.Now().Add(-time.Second), clientHandshake)
+	serverCoordinator := NewServerRekeyCoordinator(serverController, serverHandshake)
+
+	init, ok, err := clientCoordinator.MaybeBuildRekeyInit(time.Now(), make([]byte, 1500))
+	if err != nil || !ok {
+		t.Fatalf("build RekeyInitV3: ok=%v err=%v", ok, err)
+	}
+	if kind, parsed := servicepacket.Parse(init); !parsed || kind != servicepacket.RekeyInitV3 {
+		t.Fatalf("unexpected init type: kind=%v parsed=%v", kind, parsed)
+	}
+
+	ack, serverEpoch, ok, err := serverCoordinator.Handle(0, crypto, init)
+	if err != nil || !ok {
+		t.Fatalf("handle RekeyInitV3: ok=%v err=%v", ok, err)
+	}
+	if kind, parsed := servicepacket.Parse(ack); !parsed || kind != servicepacket.RekeyAckV3 {
+		t.Fatalf("unexpected ack type: kind=%v parsed=%v", kind, parsed)
+	}
+	// A duplicated ack must be ignored instead of tearing the session down.
 	if ok, err := clientCoordinator.HandleRekeyAck(0, ack); err != nil || !ok {
-		t.Fatalf("handle RekeyAckV2: ok=%v err=%v", ok, err)
+		t.Fatalf("handle RekeyAckV3: ok=%v err=%v", ok, err)
+	}
+	if ok, err := clientCoordinator.HandleRekeyAck(0, ack); err != nil || ok {
+		t.Fatalf("duplicate RekeyAckV3: ok=%v err=%v", ok, err)
 	}
 	serverCoordinator.ActivateSendEpoch(serverEpoch)
 
 	clientC2S, clientS2C := clientController.CurrentKeys()
 	serverC2S, serverS2C := serverController.CurrentKeys()
 	if !bytes.Equal(clientC2S, serverC2S) || !bytes.Equal(clientS2C, serverS2C) {
-		t.Fatal("client and server installed different V2 keys")
+		t.Fatal("client and server installed different V3 keys")
 	}
 	if bytes.Equal(clientC2S, initialC2S) || bytes.Equal(clientS2C, initialS2C) {
-		t.Fatal("V2 did not replace the initial traffic keys")
+		t.Fatal("V3 did not replace the initial traffic keys")
+	}
+}
+
+// The rekey kind is chosen by the frame type alone: V1 still works when the
+// session has a Noise responder, and V3 when V2 was never negotiated.
+func TestServerRekeyCoordinator_AcceptsAnyKnownKind(t *testing.T) {
+	crypto := &keys.DefaultKeyDeriver{}
+	responder := &patternRecorder{}
+
+	fsm := rekey.NewStateMachine(&rekeyTestEpochManager{}, make([]byte, 32), make([]byte, 32))
+	v1Packet, _ := buildRekeyInitPacket(t, crypto)
+	if _, _, ok, err := NewServerRekeyCoordinator(fsm, responder).Handle(0, crypto, v1Packet); err != nil || !ok {
+		t.Fatalf("V1 with a Noise responder: ok=%v err=%v", ok, err)
+	}
+	if responder.calls != 0 {
+		t.Fatal("V1 must not call the Noise responder")
 	}
 
-	v1Packet, _ := buildRekeyInitPacket(t, crypto)
-	if _, _, ok, err := serverCoordinator.Handle(1, crypto, v1Packet); err != nil || ok {
-		t.Fatalf("negotiated V2 accepted downgrade: ok=%v err=%v", ok, err)
+	for _, tc := range []struct {
+		init    servicepacket.HeaderType
+		ack     servicepacket.HeaderType
+		pattern noise.HandshakePattern
+	}{
+		{servicepacket.RekeyInitV2, servicepacket.RekeyAckV2, noise.NoiseIK},
+		{servicepacket.RekeyInitV3, servicepacket.RekeyAckV3, noise.NoiseIKhfs},
+	} {
+		fsm := rekey.NewStateMachine(&rekeyTestEpochManager{}, make([]byte, 32), make([]byte, 32))
+		init := append(make([]byte, serviceHeaderLen), "noise-msg1"...)
+		if err := servicepacket.Encode(tc.init, init); err != nil {
+			t.Fatal(err)
+		}
+		ack, _, ok, err := NewServerRekeyCoordinator(fsm, responder).Handle(0, crypto, init)
+		if err != nil || !ok {
+			t.Fatalf("%v: ok=%v err=%v", tc.init, ok, err)
+		}
+		if kind, _ := servicepacket.Parse(ack); kind != tc.ack {
+			t.Fatalf("%v: ack type=%v, want %v", tc.init, kind, tc.ack)
+		}
+		if responder.pattern != tc.pattern || string(responder.msg1) != "noise-msg1" {
+			t.Fatalf("%v: responder got pattern=%d msg1=%q", tc.init, responder.pattern, responder.msg1)
+		}
 	}
+}
+
+func TestServerRekeyCoordinator_RejectsEmptyNoiseInit(t *testing.T) {
+	for _, kind := range []servicepacket.HeaderType{servicepacket.RekeyInitV2, servicepacket.RekeyInitV3} {
+		fsm := rekey.NewStateMachine(&rekeyTestEpochManager{}, make([]byte, 32), make([]byte, 32))
+		responder := &patternRecorder{}
+		init := make([]byte, serviceHeaderLen)
+		if err := servicepacket.Encode(kind, init); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, ok, err := NewServerRekeyCoordinator(fsm, responder).Handle(0, &keys.DefaultKeyDeriver{}, init); err != nil || ok {
+			t.Fatalf("%v without msg1: ok=%v err=%v", kind, ok, err)
+		}
+		if responder.calls != 0 {
+			t.Fatalf("%v without msg1 reached the responder", kind)
+		}
+	}
+}
+
+// patternRecorder is a Noise rekey responder that records what it was asked to do.
+type patternRecorder struct {
+	calls   int
+	pattern noise.HandshakePattern
+	msg1    []byte
+}
+
+func (r *patternRecorder) RespondRekey(_, msg1 []byte, pattern noise.HandshakePattern) ([]byte, []byte, []byte, error) {
+	r.calls++
+	r.pattern = pattern
+	r.msg1 = append([]byte(nil), msg1...)
+	return []byte("noise-msg2"), bytes.Repeat([]byte{3}, 32), bytes.Repeat([]byte{4}, 32), nil
 }
 
 func TestServerRekeyCoordinator_RepeatedInitReturnsSameTransaction(t *testing.T) {
@@ -378,123 +607,6 @@ func TestServerRekeyCoordinator_RejectsStaleInitAcrossTransactions(t *testing.T)
 	}
 }
 
-func TestClientRekeyCoordinator_HandleRekeyAck_NilController(t *testing.T) {
-	coordinator := NewClientRekeyCoordinator(&keys.DefaultKeyDeriver{}, nil, nil, time.Hour, time.Now())
-	ok, err := coordinator.HandleRekeyAck(0, nil)
-	if err != nil || ok {
-		t.Fatalf("expected ok=false with nil controller, got ok=%v err=%v", ok, err)
-	}
-}
-
-func TestClientRekeyCoordinator_HandleRekeyAck_NilCrypto(t *testing.T) {
-	rk := &rekeyTestEpochManager{}
-	fsm := rekey.NewStateMachine(rk, []byte("c2s"), []byte("s2c"))
-	coordinator := NewClientRekeyCoordinator(nil, fsm, nil, time.Hour, time.Now())
-	ok, err := coordinator.HandleRekeyAck(0, nil)
-	if err != nil || ok {
-		t.Fatalf("expected ok=false with nil crypto, got ok=%v err=%v", ok, err)
-	}
-}
-
-func TestClientRekeyCoordinator_HandleRekeyAck_ShortPacket(t *testing.T) {
-	rk := &rekeyTestEpochManager{}
-	fsm := rekey.NewStateMachine(rk, []byte("c2s"), []byte("s2c"))
-	coordinator := NewClientRekeyCoordinator(&keys.DefaultKeyDeriver{}, fsm, nil, time.Hour, time.Now())
-	ok, err := coordinator.HandleRekeyAck(0, make([]byte, 10))
-	if err != nil || ok {
-		t.Fatalf("expected ok=false for short packet, got ok=%v err=%v", ok, err)
-	}
-}
-
-func TestClientRekeyCoordinator_HandleRekeyAck_NoPendingKey(t *testing.T) {
-	rk := &rekeyTestEpochManager{}
-	fsm := rekey.NewStateMachine(rk, []byte("c2s"), []byte("s2c"))
-
-	pkt := make([]byte, v1PacketLen)
-	_ = servicepacket.Encode(servicepacket.RekeyAck, pkt)
-
-	coordinator := NewClientRekeyCoordinator(&keys.DefaultKeyDeriver{}, fsm, nil, time.Hour, time.Now())
-	ok, err := coordinator.HandleRekeyAck(0, pkt)
-	if err != nil || ok {
-		t.Fatalf("expected ok=false without pending key, got ok=%v err=%v", ok, err)
-	}
-}
-
-func TestClientRekeyCoordinator_HandleRekeyAck_Success(t *testing.T) {
-	rk := &rekeyTestEpochManager{}
-	crypto := &keys.DefaultKeyDeriver{}
-	fsm := rekey.NewStateMachine(rk, make([]byte, 32), make([]byte, 32))
-
-	coordinator := NewClientRekeyCoordinator(crypto, fsm, nil, time.Hour, time.Now())
-	seedPendingClientRekey(t, coordinator)
-
-	// Build an ack packet with a server public key.
-	serverPub, _, _ := crypto.GenerateX25519KeyPair()
-	pkt := make([]byte, v1PacketLen)
-	_ = servicepacket.Encode(servicepacket.RekeyAck, pkt)
-	copy(pkt[3:], serverPub)
-
-	ok, err := coordinator.HandleRekeyAck(0, pkt)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !ok {
-		t.Fatal("expected ok=true")
-	}
-
-	// Pending key should be cleared.
-	if coordinator.hasPendingPrivateKey {
-		t.Fatal("expected pending key to be cleared after ack")
-	}
-}
-
-func TestClientRekeyCoordinator_RejectsStaleAckAcrossTransactions(t *testing.T) {
-	router := &rekeyTestEpochManager{}
-	crypto := &keys.DefaultKeyDeriver{}
-	fsm := rekey.NewStateMachine(router, make([]byte, 32), make([]byte, 32))
-	coordinator := NewClientRekeyCoordinator(crypto, fsm, nil, time.Hour, time.Now())
-
-	seedPendingClientRekey(t, coordinator)
-	firstAck := buildRekeyAckPacket(t, crypto)
-	if ok, err := coordinator.HandleRekeyAck(0, firstAck); err != nil || !ok {
-		t.Fatalf("first ack: ok=%v err=%v", ok, err)
-	}
-	fsm.ObservePeerEpoch(1)
-
-	seedPendingClientRekey(t, coordinator)
-	if ok, err := coordinator.HandleRekeyAck(0, firstAck); err != nil || ok {
-		t.Fatalf("stale first ack: ok=%v err=%v", ok, err)
-	}
-	if !coordinator.hasPendingPrivateKey {
-		t.Fatal("stale ack cleared the second transaction")
-	}
-	if got := fsm.SendEpoch(); got != 1 {
-		t.Fatalf("stale ack changed send epoch to %d, want 1", got)
-	}
-
-	secondAck := buildRekeyAckPacket(t, crypto)
-	if ok, err := coordinator.HandleRekeyAck(1, secondAck); err != nil || !ok {
-		t.Fatalf("second ack: ok=%v err=%v", ok, err)
-	}
-	if got := fsm.SendEpoch(); got != 2 {
-		t.Fatalf("second ack changed send epoch to %d, want 2", got)
-	}
-}
-
-func buildRekeyAckPacket(t *testing.T, crypto keys.KeyDeriver) []byte {
-	t.Helper()
-	serverPub, _, err := crypto.GenerateX25519KeyPair()
-	if err != nil {
-		t.Fatal(err)
-	}
-	packet := make([]byte, v1PacketLen)
-	if err := servicepacket.Encode(servicepacket.RekeyAck, packet); err != nil {
-		t.Fatal(err)
-	}
-	copy(packet[3:], serverPub)
-	return packet
-}
-
 // mockCrypto is a controllable mock of keys.KeyDeriver for testing error paths.
 type mockCrypto struct {
 	genPub    []byte
@@ -618,86 +730,6 @@ func TestServerRekeyCoordinator_Handle_StartRekeyError(t *testing.T) {
 	_, _, ok, err := handleServerRekeyInit(crypto, controller, pkt)
 	if err == nil {
 		t.Fatal("expected StartRekey error")
-	}
-	if ok {
-		t.Fatal("expected ok=false")
-	}
-}
-
-func TestClientRekeyCoordinator_HandleRekeyAck_StartRekeyError(t *testing.T) {
-	// Use an epoch manager that always fails.
-	rk := &failingEpochManager{}
-	crypto := &keys.DefaultKeyDeriver{}
-	fsm := rekey.NewStateMachine(rk, make([]byte, 32), make([]byte, 32))
-
-	coordinator := NewClientRekeyCoordinator(crypto, fsm, nil, time.Hour, time.Now())
-	seedPendingClientRekey(t, coordinator)
-
-	serverPub, _, _ := crypto.GenerateX25519KeyPair()
-	pkt := make([]byte, v1PacketLen)
-	_ = servicepacket.Encode(servicepacket.RekeyAck, pkt)
-	copy(pkt[3:], serverPub)
-
-	ok, err := coordinator.HandleRekeyAck(0, pkt)
-	if err == nil {
-		t.Fatal("expected StartRekey error from failing epoch manager")
-	}
-	if ok {
-		t.Fatal("expected ok=false")
-	}
-}
-
-// failingEpochManager always returns an error from Rekey.
-type failingEpochManager struct{}
-
-func (*failingEpochManager) StageEpoch(_, _ []byte) (uint16, error) {
-	return 0, errors.New("rekey-fail")
-}
-func (*failingEpochManager) PromoteSendEpoch(uint16)   {}
-func (*failingEpochManager) RetirePreviousEpoch() bool { return true }
-
-func TestClientRekeyCoordinator_HandleRekeyAck_DeriveKeyError_FirstCall(t *testing.T) {
-	deriveErr := errors.New("derive c2s failed")
-	crypto := &mockCrypto{deriveErr: deriveErr, deriveN: 1}
-	rk := &rekeyTestEpochManager{}
-	fsm := rekey.NewStateMachine(rk, make([]byte, 32), make([]byte, 32))
-
-	realCrypto := &keys.DefaultKeyDeriver{}
-	coordinator := NewClientRekeyCoordinator(crypto, fsm, nil, time.Hour, time.Now())
-	seedPendingClientRekey(t, coordinator)
-
-	serverPub, _, _ := realCrypto.GenerateX25519KeyPair()
-	pkt := make([]byte, v1PacketLen)
-	_ = servicepacket.Encode(servicepacket.RekeyAck, pkt)
-	copy(pkt[3:], serverPub)
-
-	ok, err := coordinator.HandleRekeyAck(0, pkt)
-	if !errors.Is(err, deriveErr) {
-		t.Fatalf("expected derive error, got %v", err)
-	}
-	if ok {
-		t.Fatal("expected ok=false")
-	}
-}
-
-func TestClientRekeyCoordinator_HandleRekeyAck_DeriveKeyError_SecondCall(t *testing.T) {
-	deriveErr := errors.New("derive s2c failed")
-	crypto := &mockCrypto{deriveErr: deriveErr, deriveN: 2}
-	rk := &rekeyTestEpochManager{}
-	fsm := rekey.NewStateMachine(rk, make([]byte, 32), make([]byte, 32))
-
-	realCrypto := &keys.DefaultKeyDeriver{}
-	coordinator := NewClientRekeyCoordinator(crypto, fsm, nil, time.Hour, time.Now())
-	seedPendingClientRekey(t, coordinator)
-
-	serverPub, _, _ := realCrypto.GenerateX25519KeyPair()
-	pkt := make([]byte, v1PacketLen)
-	_ = servicepacket.Encode(servicepacket.RekeyAck, pkt)
-	copy(pkt[3:], serverPub)
-
-	ok, err := coordinator.HandleRekeyAck(0, pkt)
-	if !errors.Is(err, deriveErr) {
-		t.Fatalf("expected derive error on second call, got %v", err)
 	}
 	if ok {
 		t.Fatal("expected ok=false")

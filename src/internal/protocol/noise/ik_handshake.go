@@ -18,8 +18,6 @@ type HandshakeTransport interface {
 	RemoteAddr() net.Addr
 }
 
-var cipherSuite = noiselib.NewCipherSuite(noiselib.DH25519, noiselib.CipherChaChaPoly, noiselib.HashSHA256)
-
 // AllowedPeersLookup provides lookup functionality for AllowedPeers.
 type AllowedPeersLookup interface {
 	// Lookup returns peer authz data for the given public key.
@@ -29,10 +27,9 @@ type AllowedPeersLookup interface {
 
 // IKHandshake implements Noise IK handshake with DoS protection.
 type IKHandshake struct {
-	id                     [32]byte
-	clientKey              []byte
-	serverKey              []byte
-	negotiatedCapabilities []Capability
+	id  [32]byte
+	c2s []byte
+	s2c []byte
 
 	// Server-side fields
 	serverPubKey  []byte
@@ -50,24 +47,23 @@ type IKHandshake struct {
 	authenticatedClientPubKey []byte
 	allowedIPs                []netip.Prefix
 
-	// Cookie for retry (client-side)
 	cookie []byte
 
-	// Rekey V2 keeps the initiator state between Init and Ack.
+	// pendingRekey keeps the initiator state between Init and Ack.
 	pendingRekey *noiselib.HandshakeState
 }
 
 type sessionMaterial struct {
-	id        [32]byte
-	clientKey []byte
-	serverKey []byte
+	id  [32]byte
+	c2s []byte
+	s2c []byte
 }
 
-type serverHandshakeOutcome struct {
-	clientID               int
-	clientPubKey           []byte
-	negotiatedCapabilities []Capability
-	material               sessionMaterial
+type respondOutcome struct {
+	clientID     int
+	clientPubKey []byte
+	msg2         []byte
+	material     sessionMaterial
 }
 
 // NewIKHandshakeServer creates a new IK handshake for server-side use.
@@ -99,13 +95,8 @@ func NewIKHandshakeClient(
 }
 
 func (h *IKHandshake) ID() [32]byte              { return h.id }
-func (h *IKHandshake) KeyClientToServer() []byte { return h.clientKey }
-func (h *IKHandshake) KeyServerToClient() []byte { return h.serverKey }
-
-// Supports reports whether capability was negotiated during the handshake.
-func (h *IKHandshake) Supports(capability Capability) bool {
-	return slices.Contains(h.negotiatedCapabilities, capability)
-}
+func (h *IKHandshake) KeyClientToServer() []byte { return h.c2s }
+func (h *IKHandshake) KeyServerToClient() []byte { return h.s2c }
 
 // ClientPubKey returns the authenticated client's static public key.
 func (h *IKHandshake) ClientPubKey() []byte {
@@ -117,98 +108,69 @@ func (h *IKHandshake) AllowedIPs() []netip.Prefix {
 	return h.allowedIPs
 }
 
-// ServerSideHandshake performs Noise IK as responder with DoS protection.
-// Returns the client's ClientID for IP allocation at registration time.
 func (h *IKHandshake) ServerSideHandshake(conn HandshakeTransport) (int, error) {
-	raw, err := readMsg(conn, "noise: read msg1")
+	raw, err := readMsg(conn)
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("noise: read msg1: %w", err)
 	}
-	msg, err := unwrapClientMsg(raw)
+	msg1Envelope, err := unsealMsg1(raw, h.serverPubKey)
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("noise: unseal msg1: %w", err)
 	}
-	if !VerifyMAC1(msg, h.serverPubKey) {
-		return 0, ErrInvalidMAC1
-	}
+	msg1, mac1, mac2, pattern := msg1Envelope.msg1, msg1Envelope.mac1, msg1Envelope.mac2, msg1Envelope.pattern
 	h.loadMonitor.RecordHandshake()
-	if err := h.enforceCookieIfNeeded(conn, msg); err != nil {
+	if err := h.enforceCookieIfNeeded(conn, msg1, mac1, mac2, pattern); err != nil {
 		return 0, err
 	}
-	outcome, err := h.runResponderNoise(conn, msg)
+	outcome, err := respond(noiselib.DHKey{
+		Private: h.serverPrivKey,
+		Public:  h.serverPubKey,
+	},
+		nil,
+		msg1,
+		pattern,
+		func(peerStaticPub, payload []byte) (peerID int, reply []byte, err error) {
+			peerID, enabled, found := h.allowedPeers.Lookup(peerStaticPub)
+			if !found {
+				return 0, nil, ErrUnknownPeer
+			}
+			if !enabled {
+				return 0, nil, ErrPeerDisabled
+			}
+			if slices.Contains(payload, byte(CapabilityRekeyV2)) {
+				reply = []byte{byte(CapabilityRekeyV2)}
+			}
+			return peerID, reply, nil
+		})
 	if err != nil {
 		return 0, err
+	}
+	if _, err := conn.Write(outcome.msg2); err != nil {
+		return 0, fmt.Errorf("noise: send msg2: %w", err)
 	}
 	h.applySessionMaterial(outcome.material)
 	h.authenticatedClientPubKey = append(h.authenticatedClientPubKey[:0], outcome.clientPubKey...)
-	h.negotiatedCapabilities = append(
-		h.negotiatedCapabilities[:0],
-		outcome.negotiatedCapabilities...,
-	)
 	return outcome.clientID, nil
-}
-
-// ClientSideHandshake performs Noise IK as initiator.
-func (h *IKHandshake) ClientSideHandshake(conn net.Conn) error {
-	hs, response, err := h.initiatorAttempt(conn, "noise: send msg1", "noise: read response")
-	if err != nil {
-		return err
-	}
-	if IsCookieReply(response) {
-		cookie, err := DecryptCookieReply(response, hs.LocalEphemeral().Public, h.peerPubKey)
-		zeroizeLocalEphemeral(hs)
-		if err != nil {
-			return fmt.Errorf("noise: decrypt cookie: %w", err)
-		}
-		h.cookie = cookie
-
-		hs, response, err = h.initiatorAttempt(conn, "noise: send msg1 retry", "noise: read msg2")
-		if err != nil {
-			return err
-		}
-		if IsCookieReply(response) {
-			zeroizeLocalEphemeral(hs)
-			return fmt.Errorf("noise: unexpected cookie reply on retry")
-		}
-		material, err := h.completeInitiatorFromMsg2(hs, response, false)
-		zeroizeLocalEphemeral(hs)
-		if err != nil {
-			return err
-		}
-		h.applySessionMaterial(material)
-		return nil
-	}
-
-	material, err := h.completeInitiatorFromMsg2(hs, response, true)
-	zeroizeLocalEphemeral(hs)
-	if err != nil {
-		return err
-	}
-	h.applySessionMaterial(material)
-	return nil
 }
 
 func (h *IKHandshake) enforceCookieIfNeeded(
 	conn HandshakeTransport,
-	msg1WithMAC []byte,
+	msg1, mac1, mac2 []byte,
+	pattern HandshakePattern,
 ) error {
-	if h.loadMonitor.UnderLoad() {
+	if !h.loadMonitor.UnderLoad() {
 		return nil
 	}
-	clientEphemeral := ExtractClientEphemeral(msg1WithMAC)
-	if clientEphemeral == nil {
-		return ErrMsgTooShort
-	}
-
+	clientEphemeral := ExtractClientEphemeral(msg1)
 	clientIP, err := transport.NetipAddrFrom(conn.RemoteAddr())
 	if err != nil {
 		return err
 	}
-	if h.cookieManager.VerifyMAC2ForClient(msg1WithMAC, clientIP) {
+	if h.cookieManager.VerifyMAC2ForClient(msg1, mac1, mac2, clientIP, pattern) {
 		return nil
 	}
 
-	reply, err := h.cookieManager.CreateCookieReply(clientIP, clientEphemeral, h.serverPubKey)
+	reply, err := h.cookieManager.CreateCookieReply(clientIP, clientEphemeral, h.serverPubKey, pattern)
 	if err != nil {
 		return fmt.Errorf("noise: create cookie reply: %w", err)
 	}
@@ -218,150 +180,157 @@ func (h *IKHandshake) enforceCookieIfNeeded(
 	return ErrCookieRequired
 }
 
-func (h *IKHandshake) newResponderState(prologue []byte) (*noiselib.HandshakeState, error) {
-	staticKey := noiselib.DHKey{
-		Private: h.serverPrivKey,
-		Public:  h.serverPubKey,
+func respond(
+	responderStaticPair noiselib.DHKey,
+	prologue, msg1 []byte,
+	handshakePattern HandshakePattern,
+	validatePeer func(peerStaticPub, payload []byte) (
+		peerID int,
+		reply []byte,
+		err error,
+	),
+) (respondOutcome, error) {
+	pattern, suite, err := toPatternSuite(handshakePattern)
+	if err != nil {
+		return respondOutcome{}, err
 	}
-	hs, err := noiselib.NewHandshakeState(noiselib.Config{
-		CipherSuite:   cipherSuite,
-		Pattern:       noiselib.HandshakeIK,
+	state, err := noiselib.NewHandshakeState(noiselib.Config{
+		CipherSuite:   suite,
+		Pattern:       pattern,
 		Initiator:     false,
-		StaticKeypair: staticKey,
+		StaticKeypair: responderStaticPair,
 		Prologue:      prologue,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("noise: server handshake state: %w", err)
+		return respondOutcome{}, fmt.Errorf("noise: handshake state: %w", err)
 	}
-	return hs, nil
-}
-
-func (h *IKHandshake) runResponderNoise(
-	conn HandshakeTransport,
-	msg1WithMAC []byte,
-) (serverHandshakeOutcome, error) {
-	hs, err := h.newResponderState(nil)
+	defer zeroizeLocalEphemeral(state)
+	payload, _, _, err := state.ReadMessage(nil, msg1)
 	if err != nil {
-		return serverHandshakeOutcome{}, err
+		return respondOutcome{}, fmt.Errorf("noise: read msg1: %w", err)
 	}
-	defer zeroizeLocalEphemeral(hs)
-
-	noiseMsg := ExtractNoiseMsg(msg1WithMAC)
-	advertised, _, _, err := hs.ReadMessage(nil, noiseMsg)
+	peerID, reply, err := validatePeer(state.PeerStatic(), payload)
 	if err != nil {
-		return serverHandshakeOutcome{}, fmt.Errorf("noise: read msg1: %w", err)
+		return respondOutcome{}, err
 	}
-
-	clientPubKey := hs.PeerStatic()
-	clientID, enabled, found := h.allowedPeers.Lookup(clientPubKey)
-	if !found {
-		return serverHandshakeOutcome{}, ErrUnknownPeer
-	}
-	if !enabled {
-		return serverHandshakeOutcome{}, ErrPeerDisabled
-	}
-
-	var selected []byte
-	var negotiated []Capability
-	if slices.Contains(advertised, byte(CapabilityRekeyV2)) {
-		selected = []byte{byte(CapabilityRekeyV2)}
-		negotiated = []Capability{CapabilityRekeyV2}
-	}
-	msg2, cs1, cs2, err := hs.WriteMessage(nil, selected)
+	msg2, cs1, cs2, err := state.WriteMessage(nil, reply)
 	if err != nil {
-		return serverHandshakeOutcome{}, fmt.Errorf("noise: write msg2: %w", err)
-	}
-	if _, err := conn.Write(msg2); err != nil {
-		return serverHandshakeOutcome{}, fmt.Errorf("noise: send msg2: %w", err)
+		return respondOutcome{}, fmt.Errorf("noise: write msg2: %w", err)
 	}
 	if cs1 == nil || cs2 == nil {
-		return serverHandshakeOutcome{}, fmt.Errorf("noise: handshake not complete after msg2")
+		return respondOutcome{}, fmt.Errorf("noise: handshake not complete after msg2")
 	}
-
-	return serverHandshakeOutcome{
-		clientID:               clientID,
-		clientPubKey:           clientPubKey,
-		negotiatedCapabilities: negotiated,
-		material:               extractSessionMaterial(cs1, cs2, hs.ChannelBinding()),
+	return respondOutcome{
+		clientID:     peerID,
+		clientPubKey: state.PeerStatic(),
+		msg2:         msg2,
+		material:     extractSessionMaterial(cs1, cs2, state.ChannelBinding()),
 	}, nil
 }
 
-func (h *IKHandshake) newInitiatorState(prologue []byte) (*noiselib.HandshakeState, error) {
-	clientStatic := noiselib.DHKey{
+func (h *IKHandshake) ClientSideHandshake(conn net.Conn) error {
+	handshakePattern := NoiseIKhfs
+	initiatorStaticKeyPair := noiselib.DHKey{
 		Private: h.clientPrivKey,
 		Public:  h.clientPubKey,
 	}
+	msg1, state, err := initiate(
+		initiatorStaticKeyPair,
+		h.peerPubKey,
+		nil, // no prologue
+		handshakePattern,
+	)
+	if err != nil {
+		return err
+	}
+	defer zeroizeLocalEphemeral(state)
+	sealedMsg1 := sealMsg1(msg1, h.peerPubKey, h.cookie, handshakePattern)
+	if _, err := conn.Write(sealedMsg1); err != nil {
+		return fmt.Errorf("noise: send msg1: %w", err)
+	}
+	response, err := readMsg(conn)
+	if err != nil {
+		return fmt.Errorf("noise: read msg2: %w", err)
+	}
+	if IsCookieReply(response) {
+		if h.cookie != nil {
+			return fmt.Errorf("noise: unexpected cookie reply on retry")
+		}
+		cookie, err := DecryptCookieReply(response, state.LocalEphemeral().Public, h.peerPubKey, handshakePattern)
+		if err != nil {
+			return fmt.Errorf("noise: decrypt cookie: %w", err)
+		}
+		h.cookie = cookie
+		zeroizeLocalEphemeral(state)
+		return h.ClientSideHandshake(conn)
+	}
+	_, material, err := finish(state, h.peerPubKey, response)
+	if err != nil {
+		return err
+	}
+	h.applySessionMaterial(material)
+	return nil
+}
 
-	hs, err := noiselib.NewHandshakeState(noiselib.Config{
-		CipherSuite:   cipherSuite,
-		Pattern:       noiselib.HandshakeIK,
+func toPatternSuite(pattern HandshakePattern) (noiselib.HandshakePattern, noiselib.CipherSuite, error) {
+	var none noiselib.HandshakePattern
+	switch pattern {
+	case NoiseIK:
+		suite := noiselib.NewCipherSuite(noiselib.DH25519, noiselib.CipherChaChaPoly, noiselib.HashSHA256)
+		return noiselib.HandshakeIK, suite, nil
+	case NoiseIKhfs:
+		suite := noiselib.NewKEMCipherSuite(noiselib.DH25519, noiselib.KEMMLKEM768, noiselib.CipherChaChaPoly, noiselib.HashSHA256)
+		return noiselib.HandshakeIKhfs, suite, nil
+	default:
+		return none, nil, ErrUnsupportedHandshakePattern
+	}
+}
+
+func initiate(
+	initiatorStaticKeyPair noiselib.DHKey,
+	peerStaticPubKey []byte,
+	prologue []byte,
+	handshakePattern HandshakePattern,
+) (msg1 []byte, state *noiselib.HandshakeState, err error) {
+	pattern, suite, err := toPatternSuite(handshakePattern)
+	if err != nil {
+		return nil, nil, err
+	}
+	state, err = noiselib.NewHandshakeState(noiselib.Config{
+		CipherSuite:   suite,
+		Pattern:       pattern,
 		Initiator:     true,
-		StaticKeypair: clientStatic,
-		PeerStatic:    h.peerPubKey,
+		StaticKeypair: initiatorStaticKeyPair,
+		PeerStatic:    peerStaticPubKey,
 		Prologue:      prologue,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("noise: client handshake state: %w", err)
+		return nil, nil, fmt.Errorf("noise: handshake state: %w", err)
 	}
-	return hs, nil
-}
-
-func (h *IKHandshake) initiatorAttempt(
-	conn net.Conn,
-	sendErrPrefix string,
-	readErrPrefix string,
-) (*noiselib.HandshakeState, []byte, error) {
-	hs, err := h.newInitiatorState(nil)
+	msg1, _, _, err = state.WriteMessage(nil, nil)
 	if err != nil {
-		return nil, nil, err
-	}
-	msg1, _, _, err := hs.WriteMessage(nil, []byte{byte(CapabilityRekeyV2)})
-	if err != nil {
-		zeroizeLocalEphemeral(hs)
+		zeroizeLocalEphemeral(state)
 		return nil, nil, fmt.Errorf("noise: write msg1: %w", err)
 	}
-	msg1WithMAC, err := AppendMACs(msg1, h.peerPubKey, h.cookie)
-	if err != nil {
-		zeroizeLocalEphemeral(hs)
-		return nil, nil, fmt.Errorf("noise: append MACs: %w", err)
-	}
-	msgWithVersion := wrapClientMsg(msg1WithMAC)
-	if _, err := conn.Write(msgWithVersion); err != nil {
-		zeroizeLocalEphemeral(hs)
-		return nil, nil, fmt.Errorf("%s: %w", sendErrPrefix, err)
-	}
-	response, err := readMsg(conn, readErrPrefix)
-	if err != nil {
-		zeroizeLocalEphemeral(hs)
-		return nil, nil, err
-	}
-	return hs, response, nil
+	return msg1, state, nil
 }
 
-func (h *IKHandshake) completeInitiatorFromMsg2(
-	hs *noiselib.HandshakeState,
-	response []byte,
-	verifyServerStatic bool,
-) (sessionMaterial, error) {
-	selected, cs1, cs2, err := hs.ReadMessage(nil, response)
+func finish(
+	state *noiselib.HandshakeState,
+	peerPubKey []byte,
+	msg2 []byte,
+) (payload []byte, material sessionMaterial, err error) {
+	payload, cs1, cs2, err := state.ReadMessage(nil, msg2)
 	if err != nil {
-		return sessionMaterial{}, fmt.Errorf("noise: read msg2: %w", err)
+		return nil, sessionMaterial{}, fmt.Errorf("noise: read msg2: %w", err)
 	}
 	if cs1 == nil || cs2 == nil {
-		return sessionMaterial{}, fmt.Errorf("noise: handshake not complete after msg2")
+		return nil, sessionMaterial{}, fmt.Errorf("noise: handshake not complete after msg2")
 	}
-	if verifyServerStatic && !bytes.Equal(hs.PeerStatic(), h.peerPubKey) {
-		return sessionMaterial{}, fmt.Errorf("noise: server static key mismatch")
+	if !bytes.Equal(state.PeerStatic(), peerPubKey) {
+		return nil, sessionMaterial{}, fmt.Errorf("noise: server static key mismatch")
 	}
-	h.negotiatedCapabilities = h.negotiatedCapabilities[:0]
-	for _, capability := range selected {
-		capability := Capability(capability)
-		if capability != CapabilityRekeyV2 {
-			return sessionMaterial{}, fmt.Errorf("noise: server selected unsupported capability")
-		}
-		h.negotiatedCapabilities = append(h.negotiatedCapabilities, capability)
-	}
-	return extractSessionMaterial(cs1, cs2, hs.ChannelBinding()), nil
+	return payload, extractSessionMaterial(cs1, cs2, state.ChannelBinding()), nil
 }
 
 func extractSessionMaterial(
@@ -372,11 +341,11 @@ func extractSessionMaterial(
 	s2cKey := cs2.UnsafeKey()
 
 	material := sessionMaterial{
-		clientKey: make([]byte, 32),
-		serverKey: make([]byte, 32),
+		c2s: make([]byte, 32),
+		s2c: make([]byte, 32),
 	}
-	copy(material.clientKey, c2sKey[:])
-	copy(material.serverKey, s2cKey[:])
+	copy(material.c2s, c2sKey[:])
+	copy(material.s2c, s2cKey[:])
 	securemem.ZeroBytes(c2sKey[:])
 	securemem.ZeroBytes(s2cKey[:])
 	copy(material.id[:], channelBinding[:32])
@@ -384,29 +353,25 @@ func extractSessionMaterial(
 }
 
 func (h *IKHandshake) applySessionMaterial(material sessionMaterial) {
-	h.clientKey = material.clientKey
-	h.serverKey = material.serverKey
+	h.c2s = material.c2s
+	h.s2c = material.s2c
 	h.id = material.id
 }
 
 func readMsg(
 	conn HandshakeTransport,
-	errPrefix string,
 ) ([]byte, error) {
 	buf := make([]byte, 2048)
 	n, err := conn.Read(buf)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", errPrefix, err)
+		return nil, err
 	}
 	return buf[:n], nil
 }
 
 func zeroizeLocalEphemeral(hs *noiselib.HandshakeState) {
-	if hs == nil {
-		return
-	}
 	localEph := hs.LocalEphemeral()
-	if localEph.Private != nil {
-		securemem.ZeroBytes(localEph.Private)
-	}
+	securemem.ZeroBytes(localEph.Private)
+	localKEMEph := hs.LocalKEMEphemeral()
+	securemem.ZeroBytes(localKEMEph.Private)
 }

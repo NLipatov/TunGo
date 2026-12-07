@@ -23,8 +23,8 @@ var (
 	// ErrPeerDisabled indicates the client is disabled in AllowedPeers.
 	ErrPeerDisabled = errors.New("peer disabled")
 
-	// ErrUnknownHandshakeVersion indicates an unknown handshake version.
-	ErrUnknownHandshakeVersion = errors.New("unknown handshake version")
+	// ErrUnsupportedHandshakePattern indicates an unknown handshake pattern.
+	ErrUnsupportedHandshakePattern = errors.New("unknown handshake pattern")
 
 	// ErrMsgTooShort indicates the message is too short.
 	ErrMsgTooShort = errors.New("message too short")

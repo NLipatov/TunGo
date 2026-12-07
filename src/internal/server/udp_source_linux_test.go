@@ -71,12 +71,16 @@ func TestUDPRepliesUseRequestDestination(t *testing.T) {
 			destination := netip.AddrPortFrom(tc.target, listener.LocalAddr().(*net.UDPAddr).AddrPort().Port())
 			ctx, cancel := context.WithCancel(t.Context())
 			tunReader, tunWriter := io.Pipe()
+			cookies, err := noise.NewCookieManager()
+			if err != nil {
+				t.Fatal(err)
+			}
 			repo := session.NewRepository()
 			srv, err := serverudp.New(ctx, struct {
 				io.Reader
 				io.Writer
 			}{tunReader, io.Discard}, listener, repo, func() *noise.IKHandshake {
-				return noise.NewIKHandshakeServer(serverPub, serverPriv[:], allowed, nil, nil)
+				return noise.NewIKHandshakeServer(serverPub, serverPriv[:], allowed, cookies, noise.NewLoadMonitor(noise.DefaultLoadThreshold))
 			}, netip.MustParsePrefix("10.0.1.0/24"), netip.Prefix{})
 			if err != nil {
 				cancel()
