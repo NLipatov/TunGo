@@ -18,6 +18,7 @@ type Configurations struct {
 	activePath  string
 	activeMu    sync.Mutex
 	activeCache *Configuration
+	memoryOnly  bool
 }
 
 // MaxNameLength is the maximum length of a new configuration name.
@@ -50,6 +51,17 @@ func NewConfigurations(directory string) *Configurations {
 	}
 }
 
+// NewStaticConfigurations does not validate configuration; call Decode first.
+// It never reads or writes configuration files, including during failover.
+func NewStaticConfigurations(configuration Configuration) *Configurations {
+	return &Configurations{activeCache: &configuration, memoryOnly: true}
+}
+
+// Decode parses, defaults, normalizes, and validates a TunGo client configuration.
+func Decode(data []byte) (Configuration, error) {
+	return decode(data)
+}
+
 // Active returns, defaults, normalizes, and validates the active client configuration.
 func (c *Configurations) Active() (*Configuration, error) {
 	c.activeMu.Lock()
@@ -74,6 +86,9 @@ func (c *Configurations) Active() (*Configuration, error) {
 
 // List returns the names of saved alternatives. The active configuration is excluded.
 func (c *Configurations) List() ([]string, error) {
+	if c.memoryOnly {
+		return nil, nil
+	}
 	entries, err := os.ReadDir(filepath.Dir(c.activePath))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -155,6 +170,9 @@ func (c *Configurations) Read(name string) ([]byte, error) {
 }
 
 func (c *Configurations) alternativePath(name string) (string, error) {
+	if c.memoryOnly {
+		return "", errors.New("in-memory configurations are read-only")
+	}
 	if name == "" || name == "." || name == ".." ||
 		strings.ContainsAny(name, "/\\:\x00") {
 		return "", fmt.Errorf("invalid configuration name %q", name)

@@ -101,8 +101,8 @@ func TestRunTunnelRetainsManagerWhenDeferredCleanupFails(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	if err := client.runTunnel(ctx); !errors.Is(err, context.Canceled) {
-		t.Fatalf("runTunnel() error = %v, want the original connection cancellation", err)
+	if err := client.runTunnel(ctx); !errors.Is(err, context.Canceled) || !errors.Is(err, ErrCleanupFailed) {
+		t.Fatalf("runTunnel() error = %v, want cancellation and explicit cleanup failure", err)
 	}
 	if client.tunManager == nil {
 		t.Fatal("failed deferred cleanup discarded the manager")
@@ -260,6 +260,68 @@ func TestClientRunReturnsConfigurationError(t *testing.T) {
 				if !errors.As(err, &syntaxErr) {
 					t.Fatalf("Run() error = %v, want JSON syntax cause", err)
 				}
+			}
+		})
+	}
+}
+
+func TestClientRunDoesNotRetryTerminalTunnelSetupFailure(t *testing.T) {
+	client, err := New(clientconfig.NewStaticConfigurations(clientTestConfiguration()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cause := errors.New("platform refused the tunnel")
+	var attempts int
+	client.SetTunFactory(func(*clientconfig.Configuration) (TunManager, error) {
+		attempts++
+		return nil, errors.Join(ErrTunSetupFailed, cause)
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	err = client.Run(ctx)
+	if !errors.Is(err, ErrTunSetupFailed) || !errors.Is(err, cause) {
+		t.Fatalf("Run() lost the terminal platform error: %v", err)
+	}
+	if ctx.Err() != nil || attempts != 1 {
+		t.Fatalf("terminal platform failure was retried: attempts=%d, context=%v", attempts, ctx.Err())
+	}
+}
+
+func TestClientCancellationPreservesCleanupFailure(t *testing.T) {
+	for _, run := range []struct {
+		name string
+		call func(*Client, context.Context) error
+	}{
+		{"Run", (*Client).Run},
+		{"runSession", (*Client).runSession},
+	} {
+		t.Run(run.name, func(t *testing.T) {
+			client, err := New(clientconfig.NewStaticConfigurations(clientTestConfiguration()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cause := errors.New("platform cleanup failed")
+			tunnel := &clientTestTUN{closeErr: cause}
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			var attempts int
+			client.SetTunFactory(func(configuration *clientconfig.Configuration) (TunManager, error) {
+				attempts++
+				if configuration.ClientID != 1 {
+					t.Errorf("factory received ClientID = %d, want 1", configuration.ClientID)
+				}
+				cancel()
+				return tunnel, nil
+			})
+			err = run.call(client, ctx)
+			if !errors.Is(err, ErrCleanupFailed) || !errors.Is(err, cause) || !errors.Is(err, context.Canceled) {
+				t.Fatalf("%s() lost cancellation or cleanup failure: %v", run.name, err)
+			}
+			if attempts != 1 || tunnel.closeCalls.Load() != 1 {
+				t.Fatalf("unexpected retries: factory=%d, cleanup=%d", attempts, tunnel.closeCalls.Load())
+			}
+			if client.tunManager != tunnel || client.Ready() {
+				t.Fatal("failed cleanup discarded the manager or marked the session ready")
 			}
 		})
 	}

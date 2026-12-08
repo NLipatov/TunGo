@@ -45,6 +45,89 @@ func writeConfiguration(t *testing.T, path string, configuration Configuration) 
 	}
 }
 
+func TestDecodeForStaticConfigurations(t *testing.T) {
+	configuration := validTestConfiguration()
+	configuration.TunnelRoutesV4 = []string{"192.0.2.42/24"}
+	raw, err := json.Marshal(configuration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := Decode(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decoded.UDPSettings.MTU != settings.DefaultMTU ||
+		!slices.Equal(decoded.TunnelRoutesV4, []string{"192.0.2.0/24", "1.1.1.1/32", "8.8.8.8/32"}) {
+		t.Fatal("Decode did not apply defaults and normalize routes")
+	}
+	active, err := decoded.ActiveSettings()
+	if err != nil || !active.IPv4.IsValid() {
+		t.Fatalf("decoded configuration has no derived client address: %v", err)
+	}
+	configurations := NewStaticConfigurations(decoded)
+	got, err := configurations.Active()
+	if err != nil || !reflect.DeepEqual(got, &decoded) {
+		t.Fatalf("Active() did not preserve the decoded configuration: %v", err)
+	}
+	if configurations.activePath != "" {
+		t.Fatal("static configuration acquired a filesystem path")
+	}
+	for _, invalid := range []string{"{", "{}"} {
+		if _, err := Decode([]byte(invalid)); err == nil {
+			t.Fatalf("Decode(%q) accepted invalid input", invalid)
+		}
+	}
+}
+
+func TestStaticConfigurationsDoNotReadOrModifyFiles(t *testing.T) {
+	raw, err := json.Marshal(validTestConfiguration())
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := Decode(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configurations := NewStaticConfigurations(decoded)
+	// Set a file path to catch accidental filesystem access in memory-only mode.
+	configurations.activePath = filepath.Join(t.TempDir(), "client_configuration.json")
+	for _, path := range []string{configurations.activePath, configurations.activePath + ".office"} {
+		if err := os.WriteFile(path, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if listed, err := configurations.List(); err != nil || len(listed) != 0 {
+		t.Fatalf("static source listed failover files: %v, %v", listed, err)
+	}
+	for _, operation := range []struct {
+		name string
+		call func() error
+	}{
+		{"Import", func() error { return configurations.Import("new", string(raw)) }},
+		{"Activate", func() error { return configurations.Activate("office") }},
+		{"Delete", func() error { return configurations.Delete("office") }},
+		{"Read", func() error { _, err := configurations.Read("office"); return err }},
+	} {
+		if err := operation.call(); err == nil || !strings.Contains(err.Error(), "in-memory") {
+			t.Fatalf("%s() did not reject file access: %v", operation.name, err)
+		}
+	}
+	active, err := configurations.Active()
+	if err != nil || !reflect.DeepEqual(active, &decoded) {
+		t.Fatalf("file operations changed the active configuration: %v", err)
+	}
+	entries, err := os.ReadDir(filepath.Dir(configurations.activePath))
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("file operations changed the directory: %v, %v", entries, err)
+	}
+	for _, path := range []string{configurations.activePath, configurations.activePath + ".office"} {
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != string(raw) {
+			t.Fatalf("file operations changed %s: %v", path, err)
+		}
+	}
+}
+
 func TestConfigurationsActiveAppliesDefaultsAndValidates(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "client_configuration.json")
 	writeConfiguration(t, path, validTestConfiguration())
