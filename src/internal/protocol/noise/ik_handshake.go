@@ -10,7 +10,7 @@ import (
 	"tungo/internal/protocol/securemem"
 	transport "tungo/internal/transport"
 
-	noiselib "github.com/flynn/noise"
+	noiselib "github.com/NLipatov/noise"
 )
 
 type HandshakeTransport interface {

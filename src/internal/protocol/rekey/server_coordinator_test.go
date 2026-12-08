@@ -14,7 +14,7 @@ import (
 	"tungo/internal/protocol/servicepacket"
 	transport "tungo/internal/transport/tcp"
 
-	noiselib "github.com/flynn/noise"
+	noiselib "github.com/NLipatov/noise"
 )
 
 type rekeyTestEpochManager struct {

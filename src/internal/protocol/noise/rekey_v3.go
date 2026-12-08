@@ -3,7 +3,7 @@ package noise
 import (
 	"fmt"
 
-	noiselib "github.com/flynn/noise"
+	noiselib "github.com/NLipatov/noise"
 )
 
 func (h *IKHandshake) StartRekeyV3(prologue []byte) (msg1 []byte, err error) {

@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/flynn/noise"
+	"github.com/NLipatov/noise"
 )
 
 var ikCipherSuite = noise.NewCipherSuite(noise.DH25519, noise.CipherChaChaPoly, noise.HashSHA256)
@@ -45,7 +45,7 @@ func (t *queueTransport) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// legacyIKClient is the client side of a pre-IKhfs session on bare flynn/noise:
+// legacyIKClient is the client side of a pre-IKhfs session on bare NLipatov/noise:
 // Noise IK advertising Rekey V2, then Rekey V2 as a Noise IK rehandshake.
 // New clients use IKhfs, so this stands in for old clients the server still supports.
 type legacyIKClient struct {

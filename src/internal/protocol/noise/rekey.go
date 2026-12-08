@@ -3,7 +3,7 @@ package noise
 import (
 	"bytes"
 
-	noiselib "github.com/flynn/noise"
+	noiselib "github.com/NLipatov/noise"
 )
 
 // RespondRekey consumes the initiator's Noise IK or IKhfs message, authenticates the
