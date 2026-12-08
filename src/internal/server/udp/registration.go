@@ -193,22 +193,22 @@ func (r *registrar) registerClient(key registrationKey, queue *registrationQueue
 			break
 		}
 		if errors.Is(handshakeErr, noise.ErrCookieRequired) && attempt == 0 {
-			slog.Warn("UDP cookie sent, awaiting retry", "client", clientAddrPort.Addr().AsSlice())
+			slog.Warn("UDP cookie sent, awaiting retry", "client", clientAddrPort.Addr().Unmap())
 			continue
 		}
-		slog.Warn("UDP host failed registration", "client", clientAddrPort.Addr().AsSlice(), "err", handshakeErr)
+		slog.Warn("UDP host failed registration", "client", clientAddrPort.Addr().Unmap(), "err", handshakeErr)
 		return
 	}
 
 	internalIP, allocErr := addressing.AllocateClientIP(r.interfaceSubnet, clientID)
 	if allocErr != nil {
-		slog.Error("UDP host IP allocation failed", "client", clientAddrPort.Addr().AsSlice(), "err", allocErr)
+		slog.Error("UDP host IP allocation failed", "client", clientAddrPort.Addr().Unmap(), "err", allocErr)
 		return
 	}
 
 	cryptoSession, epochController, err := r.newCrypto(h, true)
 	if err != nil {
-		slog.Error("failed to init UDP crypto session", "client", clientAddrPort.Addr().AsSlice(), "err", err)
+		slog.Error("failed to init UDP crypto session", "client", clientAddrPort.Addr().Unmap(), "err", err)
 		return
 	}
 	var rekeyCoordinator *rekey.ServerRekeyCoordinator
