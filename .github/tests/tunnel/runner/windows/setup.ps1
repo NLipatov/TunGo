@@ -2,9 +2,16 @@ param([ValidateSet('amd64', 'arm64')][string]$Architecture)
 $ErrorActionPreference = 'Stop'
 
 # Use native QEMU binaries on both Windows runner architectures.
-$release = '20260811'
 $directory = if ($Architecture -eq 'arm64') { 'aarch64' } else { 'w64' }
 $prefix = if ($Architecture -eq 'arm64') { 'qemu-arm' } else { 'qemu-w64' }
+# The mirror keeps only recent builds, so take the newest one it lists.
+$listing = (Invoke-WebRequest "https://qemu.weilnetz.de/$directory/").Content
+$release = [regex]::Matches($listing, "$prefix-setup-(\d{8})\.exe") |
+    ForEach-Object { $_.Groups[1].Value } |
+    Sort-Object -Descending |
+    Select-Object -First 1
+if (-not $release) { throw "No QEMU installer found in $directory listing" }
+Write-Host "QEMU installer $release"
 $base = "https://qemu.weilnetz.de/$directory/$prefix-setup-$release"
 $installer = Join-Path $env:RUNNER_TEMP 'qemu-setup.exe'
 Invoke-WebRequest "$base.exe" -OutFile $installer
