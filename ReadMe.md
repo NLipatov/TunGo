@@ -26,3 +26,10 @@
 - UDP, TCP and WebSocket transports
 - **0 allocs/packet** on the dataplane hot path
 - Interactive TUI for Linux, macOS and Windows
+
+## Application API
+
+The Go backend exposes local commands and state events for graphical clients,
+independently of the UI engine. Desktop entry points are `src/cmd/ui-backend/`
+and `src/cmd/desktop-worker/`; Android uses `src/cmd/android-library/`.
+See the [local API contract](docs/LOCAL_API.md) for builds, commands and lifecycle.
