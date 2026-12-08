@@ -76,11 +76,12 @@ func TestUDPRepliesUseRequestDestination(t *testing.T) {
 				t.Fatal(err)
 			}
 			repo := session.NewRepository()
+			replayGuard := noise.NewReplayGuard()
 			srv, err := serverudp.New(ctx, struct {
 				io.Reader
 				io.Writer
 			}{tunReader, io.Discard}, listener, repo, func() *noise.IKHandshake {
-				return noise.NewIKHandshakeServer(serverPub, serverPriv[:], allowed, cookies, noise.NewLoadMonitor(noise.DefaultLoadThreshold))
+				return noise.NewIKHandshakeServer(serverPub, serverPriv[:], allowed, cookies, noise.NewLoadMonitor(noise.DefaultLoadThreshold), replayGuard)
 			}, netip.MustParsePrefix("10.0.1.0/24"), netip.Prefix{})
 			if err != nil {
 				cancel()

@@ -54,7 +54,7 @@ func (f *fakeV3Initiator) StartRekeyV3(prologue []byte) ([]byte, error) {
 		return nil, f.startErr
 	}
 	f.starts++
-	return []byte(fmt.Sprintf("noise-msg1-%d", f.starts)), nil
+	return fmt.Appendf(nil, "noise-msg1-%d", f.starts), nil
 }
 
 func (f *fakeV3Initiator) FinishRekeyV3(msg2 []byte) ([]byte, []byte, error) {

@@ -81,7 +81,7 @@ func TestRunSessionEstablishedTunnelCleanup(t *testing.T) {
 				t.Fatal(err)
 			}
 			handshake := noise.NewIKHandshakeServer(serverPublic, serverPrivate[:],
-				newTestAllowedPeers([]testPeer{{PublicKey: clientPublic, Enabled: true, ClientID: 1}}), cookies, noise.NewLoadMonitor(noise.DefaultLoadThreshold))
+				newTestAllowedPeers([]testPeer{{PublicKey: clientPublic, Enabled: true, ClientID: 1}}), cookies, noise.NewLoadMonitor(noise.DefaultLoadThreshold), noise.NewReplayGuard())
 			type handshakeResult struct {
 				conn *net.TCPConn
 				err  error

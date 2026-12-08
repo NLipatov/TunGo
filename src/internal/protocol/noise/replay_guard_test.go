@@ -83,13 +83,11 @@ func TestReplayGuard_ConcurrentReplayAcceptedOnce(t *testing.T) {
 	var accepted atomic.Int32
 	var wg sync.WaitGroup
 	for range 64 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			if guard.Accept(client, 42) == nil {
 				accepted.Add(1)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 
