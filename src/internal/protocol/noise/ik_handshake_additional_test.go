@@ -2,12 +2,14 @@ package noise
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/NLipatov/noise"
 )
@@ -272,6 +274,7 @@ func TestIKHandshake_Server_ReadError(t *testing.T) {
 		newTestAllowedPeers(nil),
 		mustCookieManager(t),
 		NewLoadMonitor(DefaultLoadThreshold),
+		NewReplayGuard(),
 	)
 	_, err := h.ServerSideHandshake(&queueTransport{readErr: io.ErrUnexpectedEOF})
 	if err == nil || !strings.Contains(err.Error(), "noise: read msg1") {
@@ -300,6 +303,7 @@ func TestIKHandshake_Server_UnderLoadCookieRequiredBranches(t *testing.T) {
 			newTestAllowedPeers(allowedPeers),
 			cm,
 			lm,
+			NewReplayGuard(),
 		)
 
 		tr := &queueTransport{reads: [][]byte{msg}}
@@ -322,6 +326,7 @@ func TestIKHandshake_Server_UnderLoadCookieRequiredBranches(t *testing.T) {
 			newTestAllowedPeers(allowedPeers),
 			cm,
 			lm,
+			NewReplayGuard(),
 		)
 
 		tr := &queueRemoteTransport{
@@ -445,6 +450,7 @@ func TestIKHandshake_Server_ErrorBranches(t *testing.T) {
 			}),
 			cm,
 			lm,
+			NewReplayGuard(),
 		)
 
 		msg := newClientMsg1WithVersion(t, clientKP.Private, clientKP.Public, serverKP.Public)
@@ -474,6 +480,7 @@ func TestIKHandshake_Server_ErrorBranches(t *testing.T) {
 			newTestAllowedPeers(nil),
 			mustCookieManager(t),
 			NewLoadMonitor(DefaultLoadThreshold),
+			NewReplayGuard(),
 		)
 
 		_, err := h.ServerSideHandshake(&queueTransport{reads: [][]byte{msg}})
@@ -493,6 +500,7 @@ func TestIKHandshake_Server_ErrorBranches(t *testing.T) {
 			newTestAllowedPeers(nil),
 			mustCookieManager(t),
 			NewLoadMonitor(DefaultLoadThreshold),
+			NewReplayGuard(),
 		)
 
 		_, err := h.ServerSideHandshake(&queueTransport{reads: [][]byte{msg}})
@@ -514,6 +522,7 @@ func TestIKHandshake_Server_ErrorBranches(t *testing.T) {
 			}),
 			mustCookieManager(t),
 			NewLoadMonitor(DefaultLoadThreshold),
+			NewReplayGuard(),
 		)
 
 		tr := &queueTransport{
@@ -808,8 +817,13 @@ func TestIKHandshake_ClientUsesIKhfsWithoutLegacyRekey(t *testing.T) {
 	if tr.pattern != NoiseIKhfs {
 		t.Fatalf("client must initiate IKhfs, got pattern %d", tr.pattern)
 	}
-	if len(tr.advertised) != 0 {
-		t.Fatalf("IKhfs client must not advertise legacy capabilities, got %v", tr.advertised)
+	// The IKhfs msg1 payload is only the replay-protection timestamp.
+	if len(tr.advertised) != 8 {
+		t.Fatalf("IKhfs msg1 payload must be an 8-byte timestamp, got %v", tr.advertised)
+	}
+	sent := time.Unix(0, int64(binary.BigEndian.Uint64(tr.advertised)))
+	if d := time.Since(sent); d < 0 || d > time.Minute {
+		t.Fatalf("IKhfs msg1 timestamp %v is not the current time", sent)
 	}
 }
 
@@ -847,6 +861,7 @@ func TestIKHandshake_ServerFallsBackForLegacyClient(t *testing.T) {
 		}}),
 		mustCookieManager(t),
 		NewLoadMonitor(DefaultLoadThreshold),
+		NewReplayGuard(),
 	)
 	tr := &queueTransport{reads: [][]byte{
 		newClientMsg1WithVersion(t, clientKP.Private, clientKP.Public, serverKP.Public),
@@ -863,7 +878,7 @@ func TestIKHandshake_ServerFallsBackForLegacyClient(t *testing.T) {
 func TestFinish_ServerStaticMismatch(t *testing.T) {
 	serverKP := testServerStatic(t)
 	clientKP, _ := ikCipherSuite.GenerateKeypair(nil)
-	msg1, state, err := initiate(clientKP, serverKP.Public, nil, NoiseIKhfs)
+	msg1, state, err := initiate(clientKP, serverKP.Public, nil, nil, NoiseIKhfs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -885,7 +900,7 @@ func TestInitiateRespondFinish_DeriveSameKeys(t *testing.T) {
 		serverKP := testServerStatic(t)
 		clientKP, _ := ikCipherSuite.GenerateKeypair(nil)
 		prologue := []byte("session")
-		msg1, state, err := initiate(clientKP, serverKP.Public, prologue, pattern)
+		msg1, state, err := initiate(clientKP, serverKP.Public, prologue, nil, pattern)
 		if err != nil {
 			t.Fatalf("pattern %d: initiate: %v", pattern, err)
 		}
@@ -912,7 +927,7 @@ func TestInitiateRespondFinish_DeriveSameKeys(t *testing.T) {
 func TestRespond_PatternMismatchFails(t *testing.T) {
 	serverKP := testServerStatic(t)
 	clientKP, _ := ikCipherSuite.GenerateKeypair(nil)
-	msg1, state, err := initiate(clientKP, serverKP.Public, nil, NoiseIKhfs)
+	msg1, state, err := initiate(clientKP, serverKP.Public, nil, nil, NoiseIKhfs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -926,7 +941,7 @@ func TestRespond_PatternMismatchFails(t *testing.T) {
 
 func TestInitiate_WriteMsg1Error(t *testing.T) {
 	invalidStatic := noise.DHKey{Private: []byte{2}, Public: []byte{1}}
-	if _, _, err := initiate(invalidStatic, make([]byte, 32), nil, NoiseIK); err == nil ||
+	if _, _, err := initiate(invalidStatic, make([]byte, 32), nil, nil, NoiseIK); err == nil ||
 		!strings.Contains(err.Error(), "write msg1") {
 		t.Fatalf("expected write msg1 error, got %v", err)
 	}
@@ -934,7 +949,7 @@ func TestInitiate_WriteMsg1Error(t *testing.T) {
 
 func TestInitiate_UnsupportedPattern(t *testing.T) {
 	clientKP, _ := ikCipherSuite.GenerateKeypair(nil)
-	if _, _, err := initiate(clientKP, make([]byte, 32), nil, HandshakePattern(0)); !errors.Is(err, ErrUnsupportedHandshakePattern) {
+	if _, _, err := initiate(clientKP, make([]byte, 32), nil, nil, HandshakePattern(0)); !errors.Is(err, ErrUnsupportedHandshakePattern) {
 		t.Fatalf("expected ErrUnsupportedHandshakePattern, got %v", err)
 	}
 }
@@ -952,6 +967,7 @@ func TestIKHandshake_RespondRekeyRejectsDifferentClient(t *testing.T) {
 		}),
 		mustCookieManager(t),
 		NewLoadMonitor(DefaultLoadThreshold),
+		NewReplayGuard(),
 	)
 	completeLegacyRekeyV2Handshake(t, serverHS, clientKP, serverKP)
 
@@ -975,6 +991,7 @@ func TestIKHandshake_RespondRekeyRejectsDisabledClient(t *testing.T) {
 		peers,
 		mustCookieManager(t),
 		NewLoadMonitor(DefaultLoadThreshold),
+		NewReplayGuard(),
 	)
 	clientHS := completeLegacyRekeyV2Handshake(t, serverHS, clientKP, serverKP)
 	peers[string(clientKP.Public)] = testPeer{PublicKey: clientKP.Public, Enabled: false, ClientID: 1}

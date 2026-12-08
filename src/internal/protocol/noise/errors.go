@@ -32,4 +32,12 @@ var (
 	// ErrHandshakeFailed is the uniform external error for any handshake failure.
 	// This error MUST be returned to external clients to prevent information leakage.
 	ErrHandshakeFailed = errors.New("handshake failed")
+
+	// ErrStaleTimestamp indicates a replayed or reordered IKhfs msg1: its
+	// timestamp does not advance the newest one accepted for this client.
+	ErrStaleTimestamp = errors.New("stale timestamp")
+
+	// ErrInvalidTimestamp indicates an IKhfs msg1 payload that is not a
+	// well-formed timestamp.
+	ErrInvalidTimestamp = errors.New("invalid timestamp")
 )

@@ -127,7 +127,7 @@ func connectionTestHandshake(t *testing.T, s settings.Settings) (clientconfig.Co
 	configuration.ClientPrivateKey = clientPrivate[:]
 	configuration.X25519PublicKey = serverPublic
 	server := noise.NewIKHandshakeServer(serverPublic, serverPrivate[:],
-		newTestAllowedPeers([]testPeer{{PublicKey: clientPublic, Enabled: true, ClientID: 1}}), cookies, noise.NewLoadMonitor(noise.DefaultLoadThreshold))
+		newTestAllowedPeers([]testPeer{{PublicKey: clientPublic, Enabled: true, ClientID: 1}}), cookies, noise.NewLoadMonitor(noise.DefaultLoadThreshold), noise.NewReplayGuard())
 	return configuration, server
 }
 

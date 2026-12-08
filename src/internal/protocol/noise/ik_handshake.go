@@ -2,11 +2,13 @@ package noise
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
 	"net/netip"
 	"slices"
+	"time"
 	"tungo/internal/protocol/securemem"
 	transport "tungo/internal/transport"
 
@@ -37,6 +39,7 @@ type IKHandshake struct {
 	allowedPeers  AllowedPeersLookup
 	cookieManager *CookieManager
 	loadMonitor   *LoadMonitor
+	replayGuard   *ReplayGuard
 
 	// Client-side fields
 	clientPubKey  []byte
@@ -72,6 +75,7 @@ func NewIKHandshakeServer(
 	allowedPeers AllowedPeersLookup,
 	cookieManager *CookieManager,
 	loadMonitor *LoadMonitor,
+	replayGuard *ReplayGuard,
 ) *IKHandshake {
 	return &IKHandshake{
 		serverPubKey:  serverPubKey,
@@ -79,6 +83,7 @@ func NewIKHandshakeServer(
 		allowedPeers:  allowedPeers,
 		cookieManager: cookieManager,
 		loadMonitor:   loadMonitor,
+		replayGuard:   replayGuard,
 	}
 }
 
@@ -137,8 +142,23 @@ func (h *IKHandshake) ServerSideHandshake(conn HandshakeTransport) (int, error) 
 			if !enabled {
 				return 0, nil, ErrPeerDisabled
 			}
-			if slices.Contains(payload, byte(CapabilityRekeyV2)) {
-				reply = []byte{byte(CapabilityRekeyV2)}
+			switch pattern {
+			case NoiseIK:
+				if slices.Contains(payload, byte(CapabilityRekeyV2)) {
+					reply = []byte{byte(CapabilityRekeyV2)}
+				}
+			case NoiseIKhfs:
+				// IKhfs msg1 payload: uint64 (8 bytes) big-endian Unix nanoseconds
+				if len(payload) != 8 {
+					return 0, nil, ErrInvalidTimestamp
+				}
+				timestamp := binary.BigEndian.Uint64(payload)
+				if err := h.replayGuard.Accept(
+					peerStaticPub,
+					timestamp,
+				); err != nil {
+					return 0, nil, err
+				}
 			}
 			return peerID, reply, nil
 		})
@@ -238,6 +258,7 @@ func (h *IKHandshake) ClientSideHandshake(conn net.Conn) error {
 		initiatorStaticKeyPair,
 		h.peerPubKey,
 		nil, // no prologue
+		binary.BigEndian.AppendUint64(nil, uint64(time.Now().UnixNano())), // ts in payload
 		handshakePattern,
 	)
 	if err != nil {
@@ -290,6 +311,7 @@ func initiate(
 	initiatorStaticKeyPair noiselib.DHKey,
 	peerStaticPubKey []byte,
 	prologue []byte,
+	payload []byte,
 	handshakePattern HandshakePattern,
 ) (msg1 []byte, state *noiselib.HandshakeState, err error) {
 	pattern, suite, err := toPatternSuite(handshakePattern)
@@ -307,7 +329,7 @@ func initiate(
 	if err != nil {
 		return nil, nil, fmt.Errorf("noise: handshake state: %w", err)
 	}
-	msg1, _, _, err = state.WriteMessage(nil, nil)
+	msg1, _, _, err = state.WriteMessage(nil, payload)
 	if err != nil {
 		zeroizeLocalEphemeral(state)
 		return nil, nil, fmt.Errorf("noise: write msg1: %w", err)

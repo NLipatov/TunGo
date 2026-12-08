@@ -25,6 +25,7 @@ type Server struct {
 	allowedPeers  *allowedPeers
 	cookieManager *noise.CookieManager
 	loadMonitor   *noise.LoadMonitor
+	replayGuard   *noise.ReplayGuard
 
 	repositoriesMu sync.RWMutex
 	repositories   []*session.Repository

@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"testing"
+	"time"
 
 	transport "tungo/internal/transport/tcp"
 )
@@ -73,6 +74,7 @@ func TestIKHandshake_Success(t *testing.T) {
 		newTestAllowedPeers(allowedPeers),
 		cookieManager,
 		loadMonitor,
+		NewReplayGuard(),
 	)
 
 	clientHS := NewIKHandshakeClient(
@@ -148,7 +150,7 @@ func TestIKHandshake_RekeyV2(t *testing.T) {
 		Enabled:   true,
 		ClientID:  1,
 	}})
-	serverHS := NewIKHandshakeServer(serverKP.Public, serverKP.Private, allowedPeers, mustCookieManager(t), NewLoadMonitor(DefaultLoadThreshold))
+	serverHS := NewIKHandshakeServer(serverKP.Public, serverKP.Private, allowedPeers, mustCookieManager(t), NewLoadMonitor(DefaultLoadThreshold), NewReplayGuard())
 	clientHS := completeLegacyRekeyV2Handshake(t, serverHS, clientKP, serverKP)
 
 	prologue := []byte("current session")
@@ -185,6 +187,7 @@ func TestIKHandshake_RekeyV2RejectsWrongPrologue(t *testing.T) {
 		}}),
 		mustCookieManager(t),
 		NewLoadMonitor(DefaultLoadThreshold),
+		NewReplayGuard(),
 	)
 	clientHS := completeLegacyRekeyV2Handshake(t, serverHS, clientKP, serverKP)
 
@@ -208,12 +211,13 @@ func completeIKhfsSession(t *testing.T) (client, server *IKHandshake) {
 		newTestAllowedPeers([]testPeer{{PublicKey: clientKP.Public, Enabled: true, ClientID: 1}}),
 		mustCookieManager(t),
 		NewLoadMonitor(DefaultLoadThreshold),
+		NewReplayGuard(),
 	)
 	client = NewIKHandshakeClient(clientKP.Public, clientKP.Private, serverKP.Public)
 
 	// Run the client side step by step so the real server handles msg1.
 	clientTr := &queueTransport{}
-	msg1, state, err := initiate(clientKP, serverKP.Public, nil, NoiseIKhfs)
+	msg1, state, err := initiate(clientKP, serverKP.Public, nil, testTimestamp(time.Now()), NoiseIKhfs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -315,6 +319,7 @@ func TestIKHandshake_UnknownClient(t *testing.T) {
 		serverKP.Public, serverKP.Private,
 		newTestAllowedPeers(allowedPeers),
 		cookieManager, loadMonitor,
+		NewReplayGuard(),
 	)
 
 	// Client uses unknown key
@@ -367,6 +372,7 @@ func TestIKHandshake_DisabledClient(t *testing.T) {
 		serverKP.Public, serverKP.Private,
 		newTestAllowedPeers(allowedPeers),
 		cookieManager, loadMonitor,
+		NewReplayGuard(),
 	)
 
 	clientHS := NewIKHandshakeClient(
@@ -417,6 +423,7 @@ func TestIKHandshake_KeyMismatch(t *testing.T) {
 		impostorKP.Public, impostorKP.Private,
 		newTestAllowedPeers(allowedPeers),
 		cookieManager, loadMonitor,
+		NewReplayGuard(),
 	)
 
 	// Client expects real server's key
@@ -486,6 +493,7 @@ func TestIKHandshake_FreshEphemeralPerHandshake(t *testing.T) {
 			serverKP.Public, serverKP.Private,
 			newTestAllowedPeers(allowedPeers),
 			cookieManager, loadMonitor,
+			NewReplayGuard(),
 		)
 		clientHS := NewIKHandshakeClient(
 			clientKP.Public, clientKP.Private,
@@ -528,6 +536,7 @@ func TestIKHandshake_InvalidMAC1(t *testing.T) {
 		serverKP.Public, serverKP.Private,
 		newTestAllowedPeers(allowedPeers),
 		cookieManager, NewLoadMonitor(DefaultLoadThreshold),
+		NewReplayGuard(),
 	)
 
 	// Create a transport that sends garbage
@@ -569,6 +578,7 @@ func TestIKHandshake_AllowedIPsInResult(t *testing.T) {
 		serverKP.Public, serverKP.Private,
 		newTestAllowedPeers(allowedPeers),
 		cookieManager, NewLoadMonitor(DefaultLoadThreshold),
+		NewReplayGuard(),
 	)
 
 	clientHS := NewIKHandshakeClient(clientKP.Public, clientKP.Private, serverKP.Public)
@@ -606,6 +616,7 @@ func TestSecurity_HandshakeReplayMsg1(t *testing.T) {
 		serverKP.Public, serverKP.Private,
 		newTestAllowedPeers(allowedPeers),
 		cookieManager, loadMonitor,
+		NewReplayGuard(),
 	)
 	clientHS1 := NewIKHandshakeClient(clientKP.Public, clientKP.Private, serverKP.Public)
 
@@ -626,6 +637,7 @@ func TestSecurity_HandshakeReplayMsg1(t *testing.T) {
 		serverKP.Public, serverKP.Private,
 		newTestAllowedPeers(allowedPeers),
 		cookieManager, loadMonitor,
+		NewReplayGuard(),
 	)
 	clientHS2 := NewIKHandshakeClient(clientKP.Public, clientKP.Private, serverKP.Public)
 
@@ -669,6 +681,7 @@ func TestSecurity_RejectUnknownHandshakeVersions(t *testing.T) {
 			serverKP.Public, serverKP.Private,
 			newTestAllowedPeers(allowedPeers),
 			cookieManager, NewLoadMonitor(DefaultLoadThreshold),
+			NewReplayGuard(),
 		)
 
 		clientConn, serverConn := net.Pipe()
@@ -701,6 +714,7 @@ func TestSecurity_RejectUnknownHandshakeVersions(t *testing.T) {
 			serverKP.Public, serverKP.Private,
 			newTestAllowedPeers(allowedPeers),
 			cookieManager, NewLoadMonitor(DefaultLoadThreshold),
+			NewReplayGuard(),
 		)
 
 		clientConn, serverConn := net.Pipe()
@@ -733,6 +747,7 @@ func TestSecurity_RejectUnknownHandshakeVersions(t *testing.T) {
 			serverKP.Public, serverKP.Private,
 			newTestAllowedPeers(allowedPeers),
 			cookieManager, NewLoadMonitor(DefaultLoadThreshold),
+			NewReplayGuard(),
 		)
 
 		clientConn, serverConn := net.Pipe()
@@ -782,6 +797,7 @@ func TestSecurity_SpoofedSourceIP(t *testing.T) {
 		serverKP.Public, serverKP.Private,
 		newTestAllowedPeers(allowedPeers),
 		cookieManager, NewLoadMonitor(DefaultLoadThreshold),
+		NewReplayGuard(),
 	)
 
 	clientHS := NewIKHandshakeClient(clientKP.Public, clientKP.Private, serverKP.Public)
@@ -887,6 +903,7 @@ func TestIKHandshake_AuthResult_NilBeforeHandshake(t *testing.T) {
 	serverHS := NewIKHandshakeServer(
 		serverKP.Public, serverKP.Private,
 		newTestAllowedPeers(nil), mustCookieManager(t), NewLoadMonitor(DefaultLoadThreshold),
+		NewReplayGuard(),
 	)
 	if serverHS.ClientPubKey() != nil || serverHS.AllowedIPs() != nil {
 		t.Fatal("expected nil authentication result before handshake")
@@ -917,6 +934,7 @@ func TestSecurity_MAC1VerifiedBeforeAllocation(t *testing.T) {
 		serverKP.Public, serverKP.Private,
 		newTestAllowedPeers(allowedPeers),
 		cookieManager, NewLoadMonitor(DefaultLoadThreshold),
+		NewReplayGuard(),
 	)
 
 	// Send a message with invalid MAC1 - should be rejected immediately

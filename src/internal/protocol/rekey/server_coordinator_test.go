@@ -254,6 +254,7 @@ func newTestServerHandshake(t *testing.T, serverPub, serverPriv, clientPub []byt
 		newTestAllowedPeers([]testPeer{{PublicKey: clientPub, Enabled: true, ClientID: 1}}),
 		cookies,
 		noise.NewLoadMonitor(noise.DefaultLoadThreshold),
+		noise.NewReplayGuard(),
 	)
 }
 
