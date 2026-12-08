@@ -1,32 +1,17 @@
-param([ValidateSet('amd64', 'arm64')][string]$Architecture)
+param(
+    [ValidateSet('amd64', 'arm64')][string]$Architecture,
+    [Parameter(Mandatory)][string]$Msys2Location
+)
 $ErrorActionPreference = 'Stop'
 
-# Use native QEMU binaries on both Windows runner architectures.
-$directory = if ($Architecture -eq 'arm64') { 'aarch64' } else { 'w64' }
-$prefix = if ($Architecture -eq 'arm64') { 'qemu-arm' } else { 'qemu-w64' }
-# The mirror keeps only recent builds, so take the newest one it lists.
-$listing = (Invoke-WebRequest "https://qemu.weilnetz.de/$directory/").Content
-$release = [regex]::Matches($listing, "$prefix-setup-(\d{8})\.exe") |
-    ForEach-Object { $_.Groups[1].Value } |
-    Sort-Object -Descending |
-    Select-Object -First 1
-if (-not $release) { throw "No QEMU installer found in $directory listing" }
-Write-Host "QEMU installer $release"
-$base = "https://qemu.weilnetz.de/$directory/$prefix-setup-$release"
-$installer = Join-Path $env:RUNNER_TEMP 'qemu-setup.exe'
-Invoke-WebRequest "$base.exe" -OutFile $installer
-$checksumFile = Join-Path $env:RUNNER_TEMP 'qemu.sha512'
-Invoke-WebRequest "$base.sha512" -OutFile $checksumFile
-$checksum = (Get-Content $checksumFile -Raw).Trim().Split()[0]
-if ((Get-FileHash $installer -Algorithm SHA512).Hash -ne $checksum) {
-    throw 'QEMU installer checksum mismatch'
-}
-$qemuDirectory = Join-Path $env:RUNNER_TEMP 'qemu'
-$process = Start-Process -FilePath $installer -ArgumentList @('/S', "/D=$qemuDirectory") -Wait -PassThru
-if ($process.ExitCode -ne 0) { throw "QEMU installation failed: $($process.ExitCode)" }
+# The workflow installs QEMU from MSYS2: native release builds for both
+# Windows runner architectures. Expose them to the tunnel runner.
+$environment = if ($Architecture -eq 'arm64') { 'clangarm64' } else { 'ucrt64' }
+$qemuDirectory = Join-Path $Msys2Location "$environment/bin"
 if (!(Test-Path "$qemuDirectory/qemu-system-x86_64.exe") -or !(Test-Path "$qemuDirectory/qemu-system-aarch64.exe")) {
-    throw 'QEMU installation is missing a required guest architecture'
+    throw "QEMU in $qemuDirectory is missing a required guest architecture"
 }
+& "$qemuDirectory/qemu-system-x86_64.exe" --version
 $qemuDirectory | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
 # The same signed driver distribution used by the project's Windows releases.
