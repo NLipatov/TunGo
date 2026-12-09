@@ -127,9 +127,19 @@ func TestCookie_Expiry_PreviousBucket(t *testing.T) {
 	cm := cookieManagerWithSecret(secret)
 	clientIP := netip.MustParseAddr("10.0.0.5")
 
-	cookie := computeCookieValue(secret, clientIP, currentCookieBucket()-1)
-	if !acceptsCookie(cm, clientIP, cookie) {
-		t.Fatal("cookie should be valid in previous bucket (transition period)")
+	// The check reads the current bucket again; if the window rolls over in
+	// between, the cookie is two buckets old and correctly rejected, so retry.
+	for {
+		bucket := currentCookieBucket()
+		cookie := computeCookieValue(secret, clientIP, bucket-1)
+		accepted := acceptsCookie(cm, clientIP, cookie)
+		if currentCookieBucket() != bucket {
+			continue
+		}
+		if !accepted {
+			t.Fatal("cookie should be valid in previous bucket (transition period)")
+		}
+		return
 	}
 }
 
