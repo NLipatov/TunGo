@@ -10,6 +10,7 @@ import (
 	"tungo/internal/config/settings"
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/chacha20/rekey"
+	tunnelrekey "tungo/internal/protocol/rekey"
 	"tungo/internal/protocol/servicepacket"
 
 	"golang.org/x/crypto/chacha20poly1305"
@@ -86,11 +87,17 @@ func newTestTransportHandler(
 	ack testRekeyAckHandler,
 	egress sender,
 ) *transportHandler {
-	if epoch == nil && ack == nil {
-		return newTransportHandler(ctx, reader, writer, crypto, nil, egress)
+	if egress == nil {
+		egress = discardEgress{}
 	}
+	// The rekey session is a required dependency; the fake ignores whatever a test leaves unset.
 	return newTransportHandler(ctx, reader, writer, crypto, testTransportRekey{epoch: epoch, ack: ack}, egress)
 }
+
+// discardEgress is a sender for tests that do not inspect outgoing packets.
+type discardEgress struct{}
+
+func (discardEgress) Send([]byte) error { return nil }
 
 type dummyEpochManager struct {
 	epoch uint16
@@ -387,8 +394,9 @@ func TestTransportHandler_HandleRekeyAck_EpochExhausted(t *testing.T) {
 
 		nil)
 
+	// Applying the ack hits epoch exhaustion: the error ends the session as is.
 	err := h.HandleTransport()
-	if !errors.Is(err, errEpochExhausted) {
+	if !errors.Is(err, chacha20.ErrEpochExhausted) {
 		t.Fatalf("want ErrEpochExhausted on epoch exhaustion, got %v", err)
 	}
 }
@@ -454,15 +462,41 @@ func TestTransportHandler_NewTransportHandler_InitializesRecvTime(t *testing.T) 
 	}
 }
 
-func TestTransportHandler_HandleRekeyAck_ErrorDoesNotBubble(t *testing.T) {
+// A failed ack means client and server epochs diverged: the server already
+// staged the epoch, the client cannot install it. The transport ends the
+// session and the client reconnects with a fresh handshake.
+func TestTransportHandler_FailedRekeyFinishEndsSession(t *testing.T) {
+	finishErr := errors.New("finish rekey failed")
 	ctrl := rekey.NewStateMachine(dummyEpochManager{}, make([]byte, 32), make([]byte, 32))
-	h := newTestTransportHandler(context.Background(), rdr(), io.Discard, &TransportHandlerMockCrypto{}, ctrl, nil, nil)
-	impl := h
+	coordinator := tunnelrekey.NewClientRekeyCoordinator(
+		ctrl, time.Millisecond, time.Now().Add(-time.Second), &fakeRekeyInitiator{finishErr: finishErr},
+	)
+	if _, ok, err := coordinator.MaybeBuildRekeyInit(time.Now(), make([]byte, testRekeyPacketLen)); err != nil || !ok {
+		t.Fatalf("seed pending rekey: ok=%v err=%v", ok, err)
+	}
 
-	shortAck := make([]byte, 3)
-	_ = servicepacket.Encode(servicepacket.RekeyAckV3, shortAck)
-	if err := impl.handleRekeyAck(0, shortAck); err != nil {
-		t.Fatalf("expected nil on ack install/apply error, got %v", err)
+	ack := testServicePacket(servicepacket.RekeyAckV3)
+	cipher := make([]byte, chacha20poly1305.Overhead+len(ack))
+	tun := &TransportHandlerMockWriter{}
+	h := newTestTransportHandler(context.Background(),
+		rdr(
+			struct {
+				data []byte
+				err  error
+			}{cipher, nil},
+			struct {
+				data []byte
+				err  error
+			}{cipher, nil},
+		),
+		tun,
+		&TransportHandlerMockCrypto{decOut: ack}, ctrl, coordinator, nil)
+
+	if err := h.HandleTransport(); !errors.Is(err, finishErr) {
+		t.Fatalf("want the failed finish to end the session, got %v", err)
+	}
+	if tun.writes != 0 {
+		t.Fatalf("failed ack must not reach TUN, got %d writes", tun.writes)
 	}
 }
 

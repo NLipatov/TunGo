@@ -92,11 +92,9 @@ func (t *transportHandler) handleDatagram(pkt []byte) (int, error) {
 	}
 	t.readActivity.Reset()
 
-	if t.rekey != nil {
-		// Authentication proves the peer epoch; UDP uses the same event to promote send.
-		t.rekey.ObservePeerEpoch(carrierEpoch)
-		t.rekey.ActivateSendEpoch(carrierEpoch)
-	}
+	// Authentication proves the peer epoch; UDP uses the same event to promote send.
+	t.rekey.ObservePeerEpoch(carrierEpoch)
+	t.rekey.ActivateSendEpoch(carrierEpoch)
 
 	if handled, err := t.handleControlplane(carrierEpoch, decrypted); handled {
 		return 0, err
@@ -131,14 +129,9 @@ func (t *transportHandler) handleControlplane(
 		slog.Warn("received EpochExhausted from server, initiating reconnect")
 		return true, errEpochExhausted
 	case servicepacket.RekeyAckV3:
-		if t.rekey == nil {
-			return true, nil
-		}
 		if _, err := t.rekey.HandleRekeyAck(carrierEpoch, plaintext); err != nil {
 			slog.Error("rekey ack install/apply failed", "err", err)
-			if errors.Is(err, chacha20.ErrEpochExhausted) {
-				return true, errEpochExhausted
-			}
+			return true, err
 		}
 		return true, nil
 	default:
@@ -152,8 +145,7 @@ func (t *transportHandler) checkLiveness() error {
 	if idleFor > settings.PingRestartTimeout {
 		return fmt.Errorf("server unreachable (no data for %s)", settings.PingRestartTimeout)
 	}
-	if t.egress != nil &&
-		idleFor > settings.PingInterval &&
+	if idleFor > settings.PingInterval &&
 		time.Since(t.lastPingSentAt) > settings.PingInterval {
 		t.sendPing()
 	}

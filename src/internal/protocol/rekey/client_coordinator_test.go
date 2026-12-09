@@ -85,18 +85,6 @@ func buildV3Ack(t *testing.T, body string) []byte {
 	return packet
 }
 
-func TestMaybeBuildRekeyInit_NilController(t *testing.T) {
-	initiator := &fakeV3Initiator{}
-	s := NewClientRekeyCoordinator(nil, time.Second, time.Now().Add(-time.Hour), initiator)
-	_, ok, err := s.MaybeBuildRekeyInit(time.Now(), make([]byte, 64))
-	if err != nil || ok {
-		t.Fatalf("expected ok=false with nil controller, got ok=%v err=%v", ok, err)
-	}
-	if initiator.starts != 0 {
-		t.Fatalf("StartRekeyV3 calls=%d, want 0", initiator.starts)
-	}
-}
-
 func TestMaybeBuildRekeyInit_BeforeRotateAt(t *testing.T) {
 	fsm := rekey.NewStateMachine(&initTestEpochManager{}, []byte("c2s"), []byte("s2c"))
 	now := time.Now()

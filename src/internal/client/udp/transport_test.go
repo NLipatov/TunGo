@@ -82,11 +82,17 @@ func newTestTransportHandler(
 	ack testRekeyAckHandler,
 	egress sender,
 ) *transportHandler {
-	if epoch == nil && ack == nil {
-		return newTransportHandler(ctx, reader, writer, crypto, nil, egress)
+	if egress == nil {
+		egress = discardEgress{}
 	}
+	// The rekey session is a required dependency; the fake ignores whatever a test leaves unset.
 	return newTransportHandler(ctx, reader, writer, crypto, testTransportRekey{epoch: epoch, ack: ack}, egress)
 }
+
+// discardEgress is a sender for tests that do not inspect outgoing packets.
+type discardEgress struct{}
+
+func (discardEgress) Send([]byte) error { return nil }
 
 // Service frames are consumed by the control plane (handled=true, so they are
 // never written to TUN); only RekeyAckV3 is applied. An IP packet is not a
@@ -129,6 +135,26 @@ func TestHandleControlplane_ServiceFramesNeverReachTUN(t *testing.T) {
 				t.Fatalf("rekey ack calls=%d, want %d", recorder.calls, tc.ackCalls)
 			}
 		})
+	}
+}
+
+// A failed ack means client and server epochs diverged; the error must end the
+// session (returned to the caller) so the client reconnects.
+func TestHandleControlplane_FailedRekeyFinishEndsSession(t *testing.T) {
+	ctrl := rekey.NewStateMachine(dummyEpochManager{}, make([]byte, 32), make([]byte, 32))
+	initiator := &fakeRekeyInitiator{finishErr: errors.New("finish rekey failed")}
+	coordinator := tunnelrekey.NewClientRekeyCoordinator(ctrl, time.Millisecond, time.Now().Add(-time.Second), initiator)
+	if _, ok, err := coordinator.MaybeBuildRekeyInit(time.Now(), make([]byte, testRekeyPacketLen)); err != nil || !ok {
+		t.Fatalf("seed pending rekey: ok=%v err=%v", ok, err)
+	}
+	handler := newTestTransportHandler(context.Background(), nil, nil, nil, ctrl, coordinator, nil)
+
+	handled, err := handler.handleControlplane(0, buildTestRekeyAck(t))
+	if !handled {
+		t.Fatal("a rekey ack must never reach TUN")
+	}
+	if !errors.Is(err, initiator.finishErr) {
+		t.Fatalf("want the failed finish to end the session, got %v", err)
 	}
 }
 

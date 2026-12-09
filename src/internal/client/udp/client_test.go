@@ -98,8 +98,8 @@ func newBlockingTestClient() (*Client, context.CancelFunc) {
 		&fakeReader{readFunc: blockedRead},
 		&fakeWriter{},
 		&thTestCrypto{},
-		nil,
-		nil,
+		testTransportRekey{},
+		discardEgress{},
 	)
 	return &Client{ctx: ctx, tun: tun, transport: transport}, cancel
 }

@@ -29,9 +29,10 @@ type testRekeyController interface {
 // fakeRekeyInitiator stands in for the Noise IKhfs rekey initiator.
 // Each StartRekeyV3 returns a distinct msg1, so a restarted handshake is visible.
 type fakeRekeyInitiator struct {
-	mu       sync.Mutex
-	starts   int
-	finishes int
+	mu        sync.Mutex
+	starts    int
+	finishes  int
+	finishErr error
 }
 
 var (
@@ -43,13 +44,16 @@ func (f *fakeRekeyInitiator) StartRekeyV3([]byte) ([]byte, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.starts++
-	return []byte(fmt.Sprintf("noise-msg1-%d", f.starts)), nil
+	return fmt.Appendf(nil, "noise-msg1-%d", f.starts), nil
 }
 
 func (f *fakeRekeyInitiator) FinishRekeyV3([]byte) ([]byte, []byte, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.finishes++
+	if f.finishErr != nil {
+		return nil, nil, f.finishErr
+	}
 	return append([]byte(nil), fakeRekeyC2S...), append([]byte(nil), fakeRekeyS2C...), nil
 }
 

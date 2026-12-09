@@ -62,9 +62,6 @@ func (c *ClientRekeyCoordinator) MaybeBuildRekeyInit(
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if c.controller == nil {
-		return nil, false, nil
-	}
 	if now.Before(c.rotateAt) {
 		return nil, false, nil
 	}
@@ -98,6 +95,7 @@ func (c *ClientRekeyCoordinator) MaybeBuildRekeyInit(
 }
 
 // HandleRekeyAck completes the client-side exchange and promotes the new send epoch.
+// A non-nil error means client and server epochs diverged; the session must be re-established.
 func (c *ClientRekeyCoordinator) HandleRekeyAck(
 	carrierEpoch uint16,
 	plaindata []byte,
@@ -124,13 +122,9 @@ func (c *ClientRekeyCoordinator) HandleRekeyAck(
 }
 
 func (c *ClientRekeyCoordinator) ObservePeerEpoch(epoch uint16) {
-	if c != nil && c.controller != nil {
-		c.controller.ObservePeerEpoch(epoch)
-	}
+	c.controller.ObservePeerEpoch(epoch)
 }
 
 func (c *ClientRekeyCoordinator) ActivateSendEpoch(epoch uint16) {
-	if c != nil && c.controller != nil {
-		c.controller.ActivateSendEpoch(epoch)
-	}
+	c.controller.ActivateSendEpoch(epoch)
 }
