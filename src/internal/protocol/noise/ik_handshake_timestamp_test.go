@@ -9,9 +9,9 @@ import (
 	noiselib "github.com/NLipatov/noise"
 )
 
-// testTimestamp encodes t as the IKhfs msg1 payload.
+// testTimestamp encodes t as the IKhfs msg1 payload: Unix milliseconds.
 func testTimestamp(t time.Time) []byte {
-	return binary.BigEndian.AppendUint64(nil, uint64(t.UnixNano()))
+	return binary.BigEndian.AppendUint64(nil, uint64(t.UnixMilli()))
 }
 
 type timestampFixture struct {

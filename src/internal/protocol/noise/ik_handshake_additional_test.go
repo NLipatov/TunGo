@@ -821,7 +821,7 @@ func TestIKHandshake_ClientUsesIKhfsWithoutLegacyRekey(t *testing.T) {
 	if len(tr.advertised) != 8 {
 		t.Fatalf("IKhfs msg1 payload must be an 8-byte timestamp, got %v", tr.advertised)
 	}
-	sent := time.Unix(0, int64(binary.BigEndian.Uint64(tr.advertised)))
+	sent := time.UnixMilli(int64(binary.BigEndian.Uint64(tr.advertised)))
 	if d := time.Since(sent); d < 0 || d > time.Minute {
 		t.Fatalf("IKhfs msg1 timestamp %v is not the current time", sent)
 	}

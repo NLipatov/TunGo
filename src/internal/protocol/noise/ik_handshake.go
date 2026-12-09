@@ -148,7 +148,7 @@ func (h *IKHandshake) ServerSideHandshake(conn HandshakeTransport) (int, error) 
 					reply = []byte{byte(CapabilityRekeyV2)}
 				}
 			case NoiseIKhfs:
-				// IKhfs msg1 payload: uint64 (8 bytes) big-endian Unix nanoseconds
+				// IKhfs msg1 payload: uint64 (8 bytes) big-endian Unix milliseconds
 				if len(payload) != 8 {
 					return 0, nil, ErrInvalidTimestamp
 				}
@@ -258,7 +258,7 @@ func (h *IKHandshake) ClientSideHandshake(conn net.Conn) error {
 		initiatorStaticKeyPair,
 		h.peerPubKey,
 		nil, // no prologue
-		binary.BigEndian.AppendUint64(nil, uint64(time.Now().UnixNano())), // ts in payload
+		binary.BigEndian.AppendUint64(nil, uint64(time.Now().UnixMilli())), // ts in payload
 		handshakePattern,
 	)
 	if err != nil {
