@@ -88,28 +88,45 @@ func newTestTransportHandler(
 	return newTransportHandler(ctx, reader, writer, crypto, testTransportRekey{epoch: epoch, ack: ack}, egress)
 }
 
-func TestHandleControlplane_RekeyAckTypes(t *testing.T) {
+// Service frames are consumed by the control plane (handled=true, so they are
+// never written to TUN); only RekeyAckV3 is applied. An IP packet is not a
+// service frame and is left for the data path.
+func TestHandleControlplane_ServiceFramesNeverReachTUN(t *testing.T) {
+	service := func(kind servicepacket.HeaderType) []byte {
+		packet := make([]byte, 3)
+		if err := servicepacket.Encode(kind, packet); err != nil {
+			t.Fatal(err)
+		}
+		return packet
+	}
+	ipv4 := make([]byte, 20)
+	ipv4[0] = 0x45
+
 	for _, tc := range []struct {
-		name  string
-		kind  servicepacket.HeaderType
-		calls int
+		name     string
+		payload  []byte
+		ackCalls int
+		handled  bool
 	}{
-		{"v3 is handled", servicepacket.RekeyAckV3, 1},
-		{"legacy v1 is ignored", servicepacket.RekeyAck, 0},
-		{"legacy v2 is ignored", servicepacket.RekeyAckV2, 0},
+		{"v3 ack is applied", service(servicepacket.RekeyAckV3), 1, true},
+		{"legacy v1 ack is dropped", service(servicepacket.RekeyAck), 0, true},
+		{"legacy v2 ack is dropped", service(servicepacket.RekeyAckV2), 0, true},
+		{"pong is dropped", service(servicepacket.Pong), 0, true},
+		{"unknown service type is dropped", service(servicepacket.HeaderType(0xEE)), 0, true},
+		{"ip packet is left for TUN", ipv4, 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ack := make([]byte, 3)
-			if err := servicepacket.Encode(tc.kind, ack); err != nil {
-				t.Fatal(err)
-			}
 			recorder := &rekeyAckRecorder{}
 			handler := newTestTransportHandler(context.Background(), nil, nil, nil, nil, recorder, nil)
-			if _, err := handler.handleControlplane(0, ack); err != nil {
+			handled, err := handler.handleControlplane(0, tc.payload)
+			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if recorder.calls != tc.calls {
-				t.Fatalf("rekey ack calls=%d, want %d", recorder.calls, tc.calls)
+			if handled != tc.handled {
+				t.Fatalf("handled=%v, want %v", handled, tc.handled)
+			}
+			if recorder.calls != tc.ackCalls {
+				t.Fatalf("rekey ack calls=%d, want %d", recorder.calls, tc.ackCalls)
 			}
 		})
 	}

@@ -237,22 +237,36 @@ func TestTransportHandler_Happy_ThenEOF(t *testing.T) {
 	}
 }
 
-func TestTransportHandler_RekeyAck_Handled(t *testing.T) {
+func testServicePacket(kind servicepacket.HeaderType) []byte {
+	packet := make([]byte, testRekeyPacketLen)
+	_ = servicepacket.Encode(kind, packet)
+	return packet
+}
+
+// Service frames are consumed by the control plane and never reach TUN; only
+// RekeyAckV3 is applied. A regular IP packet is the control case.
+func TestTransportHandler_ServiceFramesNeverReachTUN(t *testing.T) {
+	ipv4 := make([]byte, 20)
+	ipv4[0] = 0x45
+
 	for _, tc := range []struct {
-		name  string
-		kind  servicepacket.HeaderType
-		calls int
+		name      string
+		payload   []byte
+		ackCalls  int
+		tunWrites int
 	}{
-		{"v3 is handled", servicepacket.RekeyAckV3, 1},
-		{"legacy v1 is ignored", servicepacket.RekeyAck, 0},
-		{"legacy v2 is ignored", servicepacket.RekeyAckV2, 0},
+		{"v3 ack is applied", testServicePacket(servicepacket.RekeyAckV3), 1, 0},
+		{"legacy v1 ack is dropped", testServicePacket(servicepacket.RekeyAck), 0, 0},
+		{"legacy v2 ack is dropped", testServicePacket(servicepacket.RekeyAckV2), 0, 0},
+		{"pong is dropped", testServicePacket(servicepacket.Pong), 0, 0},
+		{"unknown service type is dropped", testServicePacket(servicepacket.HeaderType(0xEE)), 0, 0},
+		{"ip packet goes to TUN", ipv4, 0, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ackPayload := make([]byte, testRekeyPacketLen)
-			_ = servicepacket.Encode(tc.kind, ackPayload)
-			cipher := make([]byte, chacha20poly1305.Overhead+len(ackPayload))
+			cipher := make([]byte, chacha20poly1305.Overhead+len(tc.payload))
 			ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
 			rekeyAck := &TransportHandlerMockRekeyAck{}
+			tun := &TransportHandlerMockWriter{}
 			h := newTestTransportHandler(context.Background(),
 				rdr(
 					struct {
@@ -264,14 +278,17 @@ func TestTransportHandler_RekeyAck_Handled(t *testing.T) {
 						err  error
 					}{nil, io.EOF},
 				),
-				io.Discard,
-				&TransportHandlerMockCrypto{decOut: ackPayload}, ctrl, rekeyAck, nil)
+				tun,
+				&TransportHandlerMockCrypto{decOut: tc.payload}, ctrl, rekeyAck, nil)
 
 			if err := h.HandleTransport(); err != io.EOF {
-				t.Fatalf("want io.EOF after rekey ack, got %v", err)
+				t.Fatalf("want io.EOF, got %v", err)
 			}
-			if rekeyAck.calls != tc.calls {
-				t.Fatalf("rekey ack calls=%d, want %d", rekeyAck.calls, tc.calls)
+			if rekeyAck.calls != tc.ackCalls {
+				t.Fatalf("rekey ack calls=%d, want %d", rekeyAck.calls, tc.ackCalls)
+			}
+			if tun.writes != tc.tunWrites {
+				t.Fatalf("TUN writes=%d, want %d", tun.writes, tc.tunWrites)
 			}
 		})
 	}

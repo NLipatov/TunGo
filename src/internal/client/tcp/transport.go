@@ -100,7 +100,8 @@ func (t *transportHandler) HandleTransport() error {
 						return err
 					}
 					continue
-				case servicepacket.Pong:
+				default:
+					// ignore unknown service_packet packets (including Pong — recv timer already reset above)
 					continue
 				}
 			}
