@@ -57,6 +57,10 @@ func (h *udpRegHandshake) ServerSideHandshake(transport noise.HandshakeTransport
 	return h.clientID, nil
 }
 
+func (*udpRegHandshake) RespondRekey(_, _ []byte, _ noise.HandshakePattern) ([]byte, []byte, []byte, error) {
+	return nil, nil, nil, errors.New("rekey is not used by registration tests")
+}
+
 type udpRegHandshakeFactory struct {
 	handshake *udpRegHandshake
 }

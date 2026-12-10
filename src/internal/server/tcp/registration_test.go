@@ -34,6 +34,10 @@ func (h *tcpRegHandshake) ServerSideHandshake(_ noise.HandshakeTransport) (int, 
 	return h.clientID, nil
 }
 
+func (*tcpRegHandshake) RespondRekey(_, _ []byte, _ noise.HandshakePattern) ([]byte, []byte, []byte, error) {
+	return nil, nil, nil, errors.New("rekey is not used by registration tests")
+}
+
 // tcpRegHandshakeFactory returns a pre-configured handshake.
 type tcpRegHandshakeFactory struct {
 	handshake *tcpRegHandshake

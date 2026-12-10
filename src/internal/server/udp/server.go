@@ -135,7 +135,7 @@ func (s *Server) reapIdlePeers() {
 func (s *Server) handleDatagram(clientAddrPort netip.AddrPort, frame, oob []byte) error {
 	routeID, ok := udpcrypto.ReadRouteID(frame)
 	if !ok {
-		return nil
+		return s.handleNewPeer(clientAddrPort, frame, oob)
 	}
 	peer, found := s.peers.GetByRouteID(routeID)
 	if !found {
@@ -245,10 +245,21 @@ func (s *Server) runTun() error {
 func (s *Server) handleService(peer *session.Peer, carrierEpoch uint16, plaintext []byte) (bool, error) {
 	if kind, ok := servicepacket.Parse(plaintext); ok {
 		switch kind {
-		case servicepacket.RekeyInit, servicepacket.RekeyInitV2:
+		case servicepacket.RekeyInit, servicepacket.RekeyInitV2, servicepacket.RekeyInitV3:
 			return true, s.handleRekey(peer, carrierEpoch, plaintext)
 		case servicepacket.Ping:
 			return true, s.sendService(peer, servicepacket.Pong, nil)
+		case servicepacket.Fragment:
+			assembled, done, err := peer.AssembleFragment(plaintext[servicepacket.HeaderLen:])
+			if err != nil || !done {
+				return true, nil
+			}
+			// Fragments carry only service packets: data packets are never fragmented,
+			// and nested fragmentation is not allowed.
+			if kind, ok := servicepacket.Parse(assembled); !ok || kind == servicepacket.Fragment {
+				return true, nil
+			}
+			return s.handleService(peer, carrierEpoch, assembled)
 		}
 		return true, nil
 	}

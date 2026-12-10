@@ -85,12 +85,21 @@ jobs:
       - name: Install macOS QEMU
         if: runner.os == 'macOS'
         run: brew install qemu jq
-      - name: Install native Windows QEMU, Wintun and OpenSSH
+      # MSYS2 ships native QEMU release builds for both Windows architectures.
+      - name: Install native Windows QEMU
+        id: msys2
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2.34.0
+        with:
+          msystem: ${{ matrix.client.arch == 'arm64' && 'CLANGARM64' || 'UCRT64' }}
+          install: ${{ matrix.client.arch == 'arm64' && 'mingw-w64-clang-aarch64-qemu' || 'mingw-w64-ucrt-x86_64-qemu' }}
+      - name: Install Wintun and OpenSSH
         if: runner.os == 'Windows'
         shell: pwsh
         env:
           CLIENT_ARCH: ${{ matrix.client.arch }}
-        run: .github/tests/tunnel/runner/windows/setup.ps1 -Architecture $env:CLIENT_ARCH
+          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
+        run: .github/tests/tunnel/runner/windows/setup.ps1 -Architecture $env:CLIENT_ARCH -Msys2Location $env:MSYS2_LOCATION
       - name: Build native client
         shell: bash
         env:

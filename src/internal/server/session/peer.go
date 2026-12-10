@@ -9,6 +9,7 @@ import (
 
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/keys"
+	"tungo/internal/transport/udp"
 )
 
 var ErrPeerClosed = errors.New("peer closed")
@@ -46,7 +47,8 @@ type Peer struct {
 	closed       atomic.Bool
 	lastActivity atomic.Int64 // unix seconds
 	roamedAddr   atomic.Pointer[netip.AddrPort]
-	cryptoMu     sync.RWMutex // protects crypto from concurrent zeroize
+	cryptoMu     sync.RWMutex  // protects crypto from concurrent zeroize
+	assembler    udp.Assembler // service-frame fragments; UDP receive loop only
 }
 
 func NewPeer(
@@ -228,4 +230,12 @@ func (p *Peer) updateEgressAddr(addr netip.AddrPort) {
 // After this returns, crypto will be zeroed; callers must not use it.
 func (p *Peer) markClosed() {
 	p.closed.Store(true)
+}
+
+// AssembleFragment adds the body of one Fragment service frame and returns
+// the service packet once all of its fragments have arrived (see
+// udp.Assembler.Assemble). The assembler is not safe for concurrent use: only
+// the UDP receive loop may call it, and other transports never do.
+func (p *Peer) AssembleFragment(fragment []byte) ([]byte, bool, error) {
+	return p.assembler.Assemble(fragment)
 }

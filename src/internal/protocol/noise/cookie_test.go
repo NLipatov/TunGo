@@ -10,6 +10,15 @@ func cookieManagerWithSecret(secret [32]byte) *CookieManager {
 	return &CookieManager{secret: secret}
 }
 
+// acceptsCookie reports whether the server accepts a msg1 whose MAC2 is keyed
+// with cookie. The cookie itself never travels to the server, only MAC2.
+func acceptsCookie(cm *CookieManager, clientIP netip.Addr, cookie []byte) bool {
+	msg1 := testNoiseMsg()
+	mac1 := ComputeMAC1(msg1, testServerPubKey(1), NoiseIK)
+	mac2 := ComputeMAC2(msg1, mac1, cookie, NoiseIK)
+	return cm.VerifyMAC2ForClient(msg1, mac1, mac2, clientIP, NoiseIK)
+}
+
 func TestCookie_ValueComputation(t *testing.T) {
 	var secret [32]byte
 	secret[0] = 1
@@ -50,7 +59,7 @@ func TestCookie_EncryptionDecryption(t *testing.T) {
 	serverPubKey := make([]byte, 32)
 	serverPubKey[0] = 1
 
-	reply, err := cm.CreateCookieReply(clientIP, clientEphemeral, serverPubKey)
+	reply, err := cm.CreateCookieReply(clientIP, clientEphemeral, serverPubKey, NoiseIK)
 	if err != nil {
 		t.Fatalf("failed to create cookie reply: %v", err)
 	}
@@ -60,7 +69,7 @@ func TestCookie_EncryptionDecryption(t *testing.T) {
 	}
 
 	// Decrypt
-	decrypted, err := DecryptCookieReply(reply, clientEphemeral, serverPubKey)
+	decrypted, err := DecryptCookieReply(reply, clientEphemeral, serverPubKey, NoiseIK)
 	if err != nil {
 		t.Fatalf("failed to decrypt cookie reply: %v", err)
 	}
@@ -87,13 +96,13 @@ func TestCookie_BoundToClientEphemeral(t *testing.T) {
 	ephemeral2 := make([]byte, EphemeralSize)
 	ephemeral2[0] = 2
 
-	reply, err := cm.CreateCookieReply(clientIP, ephemeral1, serverPubKey)
+	reply, err := cm.CreateCookieReply(clientIP, ephemeral1, serverPubKey, NoiseIK)
 	if err != nil {
 		t.Fatalf("failed to create cookie reply: %v", err)
 	}
 
 	// Decrypting with wrong ephemeral should fail
-	_, err = DecryptCookieReply(reply, ephemeral2, serverPubKey)
+	_, err = DecryptCookieReply(reply, ephemeral2, serverPubKey, NoiseIK)
 	if err == nil {
 		t.Fatal("decryption should fail with different ephemeral")
 	}
@@ -107,7 +116,7 @@ func TestCookie_Expiry_CurrentBucket(t *testing.T) {
 	clientIP := netip.MustParseAddr("10.0.0.5")
 	cookie := cm.ComputeCookieValue(clientIP)
 
-	if !cm.ValidateCookie(clientIP, cookie) {
+	if !acceptsCookie(cm, clientIP, cookie) {
 		t.Fatal("cookie should be valid in current bucket")
 	}
 }
@@ -115,28 +124,52 @@ func TestCookie_Expiry_CurrentBucket(t *testing.T) {
 func TestCookie_Expiry_PreviousBucket(t *testing.T) {
 	var secret [32]byte
 	secret[0] = 1
-
+	cm := cookieManagerWithSecret(secret)
 	clientIP := netip.MustParseAddr("10.0.0.5")
 
-	const bucket = 1000
-	cookie := computeCookieValue(secret, clientIP, bucket)
-
-	if !validateCookie(secret, clientIP, cookie, bucket+1) {
-		t.Fatal("cookie should be valid in previous bucket (transition period)")
+	// The check reads the current bucket again; if the window rolls over in
+	// between, the cookie is two buckets old and correctly rejected, so retry.
+	for {
+		bucket := currentCookieBucket()
+		cookie := computeCookieValue(secret, clientIP, bucket-1)
+		accepted := acceptsCookie(cm, clientIP, cookie)
+		if currentCookieBucket() != bucket {
+			continue
+		}
+		if !accepted {
+			t.Fatal("cookie should be valid in previous bucket (transition period)")
+		}
+		return
 	}
 }
 
 func TestCookie_Expiry_TooOld(t *testing.T) {
 	var secret [32]byte
 	secret[0] = 1
-
+	cm := cookieManagerWithSecret(secret)
 	clientIP := netip.MustParseAddr("10.0.0.5")
 
-	const bucket = 1000
-	cookie := computeCookieValue(secret, clientIP, bucket)
-
-	if validateCookie(secret, clientIP, cookie, bucket+2) {
+	cookie := computeCookieValue(secret, clientIP, currentCookieBucket()-2)
+	if acceptsCookie(cm, clientIP, cookie) {
 		t.Fatal("cookie should be invalid when too old")
+	}
+}
+
+func TestCookieReply_KeySeparatedByPattern(t *testing.T) {
+	cm, err := NewCookieManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientIP := netip.MustParseAddr("10.0.0.5")
+	ephemeral := make([]byte, EphemeralSize)
+	serverPubKey := testServerPubKey(1)
+
+	reply, err := cm.CreateCookieReply(clientIP, ephemeral, serverPubKey, NoiseIK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecryptCookieReply(reply, ephemeral, serverPubKey, NoiseIKhfs); err == nil {
+		t.Fatal("an IK cookie reply must not decrypt as IKhfs")
 	}
 }
 
@@ -161,7 +194,7 @@ func TestCookie_SecretRotation(t *testing.T) {
 	}
 
 	// Old cookie should not validate with new secret
-	if cm.ValidateCookie(clientIP, cookie1) {
+	if acceptsCookie(cm, clientIP, cookie1) {
 		t.Fatal("old cookie should not validate after secret rotation")
 	}
 }
@@ -180,7 +213,7 @@ func TestCookie_ReplayWithDifferentEphemeral(t *testing.T) {
 	ephemeral1[0] = 1
 
 	// Create cookie reply bound to original ephemeral
-	reply, err := cm.CreateCookieReply(clientIP, ephemeral1, serverPubKey)
+	reply, err := cm.CreateCookieReply(clientIP, ephemeral1, serverPubKey, NoiseIK)
 	if err != nil {
 		t.Fatalf("failed to create cookie reply: %v", err)
 	}
@@ -189,7 +222,7 @@ func TestCookie_ReplayWithDifferentEphemeral(t *testing.T) {
 	attackerEphemeral := make([]byte, EphemeralSize)
 	attackerEphemeral[0] = 99
 
-	_, err = DecryptCookieReply(reply, attackerEphemeral, serverPubKey)
+	_, err = DecryptCookieReply(reply, attackerEphemeral, serverPubKey, NoiseIK)
 	if err == nil {
 		t.Fatal("decryption should fail when ephemeral doesn't match")
 	}
@@ -221,14 +254,14 @@ func TestDecryptCookieReply_InvalidFormat(t *testing.T) {
 
 	// Too short
 	tooShort := make([]byte, CookieNonceSize)
-	_, err := DecryptCookieReply(tooShort, clientEphemeral, serverPubKey)
+	_, err := DecryptCookieReply(tooShort, clientEphemeral, serverPubKey, NoiseIK)
 	if err == nil {
 		t.Fatal("should fail for too short reply")
 	}
 
 	// Corrupted ciphertext
 	corrupted := make([]byte, CookieReplySize)
-	_, err = DecryptCookieReply(corrupted, clientEphemeral, serverPubKey)
+	_, err = DecryptCookieReply(corrupted, clientEphemeral, serverPubKey, NoiseIK)
 	if err == nil {
 		t.Fatal("should fail for corrupted ciphertext")
 	}
@@ -240,13 +273,13 @@ func TestDecryptCookieReply_ExactMinSize(t *testing.T) {
 
 	// Exactly nonce size + overhead: too short for any plaintext content
 	minInvalid := make([]byte, CookieNonceSize+16) // nonce + tag but no ciphertext content
-	_, err := DecryptCookieReply(minInvalid, clientEphemeral, serverPubKey)
+	_, err := DecryptCookieReply(minInvalid, clientEphemeral, serverPubKey, NoiseIK)
 	if err == nil {
 		t.Fatal("should fail for minimum-size invalid reply")
 	}
 }
 
-func TestCookie_ValidateCookie_WrongIP_Fails(t *testing.T) {
+func TestCookie_WrongIP_Fails(t *testing.T) {
 	var secret [32]byte
 	secret[0] = 1
 	cm := cookieManagerWithSecret(secret)
@@ -255,12 +288,12 @@ func TestCookie_ValidateCookie_WrongIP_Fails(t *testing.T) {
 	wrongIP := netip.MustParseAddr("10.0.0.2")
 	cookie := cm.ComputeCookieValue(clientIP)
 
-	if cm.ValidateCookie(wrongIP, cookie) {
+	if acceptsCookie(cm, wrongIP, cookie) {
 		t.Fatal("cookie should not validate for different IP")
 	}
 }
 
-func TestCookie_ValidateCookie_GarbageCookie_Fails(t *testing.T) {
+func TestCookie_GarbageCookie_Fails(t *testing.T) {
 	var secret [32]byte
 	secret[0] = 1
 	cm := cookieManagerWithSecret(secret)
@@ -269,7 +302,7 @@ func TestCookie_ValidateCookie_GarbageCookie_Fails(t *testing.T) {
 	garbage := make([]byte, CookieSize)
 	garbage[0] = 0xff
 
-	if cm.ValidateCookie(clientIP, garbage) {
+	if acceptsCookie(cm, clientIP, garbage) {
 		t.Fatal("garbage cookie should not validate")
 	}
 }
@@ -294,7 +327,7 @@ func TestCookie_IPv6Client(t *testing.T) {
 	if len(cookie) != CookieSize {
 		t.Fatalf("expected %d bytes, got %d", CookieSize, len(cookie))
 	}
-	if !cm.ValidateCookie(clientIP, cookie) {
+	if !acceptsCookie(cm, clientIP, cookie) {
 		t.Fatal("cookie should validate for IPv6 client")
 	}
 }
@@ -345,17 +378,17 @@ func TestCookie_CreateAndValidateRoundTrip(t *testing.T) {
 	pub := make([]byte, 32)
 	pub[0] = 7
 
-	reply, err := cm.CreateCookieReply(clientIP, eph, pub)
+	reply, err := cm.CreateCookieReply(clientIP, eph, pub, NoiseIK)
 	if err != nil {
 		t.Fatalf("create cookie reply: %v", err)
 	}
 
-	cookie, err := DecryptCookieReply(reply, eph, pub)
+	cookie, err := DecryptCookieReply(reply, eph, pub, NoiseIK)
 	if err != nil {
 		t.Fatalf("decrypt cookie reply: %v", err)
 	}
 
-	if !cm.ValidateCookie(clientIP, cookie) {
+	if !acceptsCookie(cm, clientIP, cookie) {
 		t.Fatal("decrypted cookie should validate")
 	}
 }
@@ -373,12 +406,12 @@ func TestDecryptCookieReply_WrongServerPubKey(t *testing.T) {
 	pub2 := make([]byte, 32)
 	pub2[0] = 2
 
-	reply, err := cm.CreateCookieReply(clientIP, eph, pub1)
+	reply, err := cm.CreateCookieReply(clientIP, eph, pub1, NoiseIK)
 	if err != nil {
 		t.Fatalf("create cookie reply: %v", err)
 	}
 
-	if _, err := DecryptCookieReply(reply, eph, pub2); err == nil {
+	if _, err := DecryptCookieReply(reply, eph, pub2, NoiseIK); err == nil {
 		t.Fatal("decryption should fail with wrong server pubkey")
 	}
 }

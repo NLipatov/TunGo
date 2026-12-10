@@ -12,6 +12,7 @@ import (
 const (
 	Prefix    byte = 0xFF
 	VersionV1 byte = 1
+	HeaderLen int  = 3
 )
 
 type HeaderType uint8
@@ -26,12 +27,15 @@ const (
 	EpochExhausted // server → client: cannot rekey, please reconnect
 	RekeyInitV2
 	RekeyAckV2
+	RekeyInitV3
+	RekeyAckV3
+	Fragment
 )
 
 // Parse detects service_packet packets in-place without allocations.
 // Returns (type, ok). Never returns an error on the fast path.
 func Parse(pkt []byte) (HeaderType, bool) {
-	if len(pkt) < 3 {
+	if len(pkt) < HeaderLen {
 		return Unknown, false
 	}
 	if pkt[0] == Prefix && pkt[1] == VersionV1 {
@@ -42,7 +46,7 @@ func Parse(pkt []byte) (HeaderType, bool) {
 
 // Encode writes a v1 service packet header into the first three bytes of dst.
 func Encode(t HeaderType, dst []byte) error {
-	if len(dst) < 3 {
+	if len(dst) < HeaderLen {
 		return io.ErrShortBuffer
 	}
 	dst[0] = Prefix

@@ -1,6 +1,7 @@
 package tcp
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -11,7 +12,6 @@ import (
 	"tungo/internal/client/packetsender"
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/chacha20/rekey"
-	"tungo/internal/protocol/keys"
 	tunnelrekey "tungo/internal/protocol/rekey"
 )
 
@@ -24,15 +24,35 @@ type testRekeyController interface {
 	ObservePeerEpoch(uint16)
 }
 
+// fakeRekeyInitiator stands in for the Noise IKhfs rekey initiator.
+type fakeRekeyInitiator struct {
+	startErr  error
+	finishErr error
+}
+
+func (f *fakeRekeyInitiator) StartRekeyV3([]byte) ([]byte, error) {
+	if f.startErr != nil {
+		return nil, f.startErr
+	}
+	return []byte("noise-msg1"), nil
+}
+
+func (f *fakeRekeyInitiator) FinishRekeyV3([]byte) ([]byte, []byte, error) {
+	if f.finishErr != nil {
+		return nil, nil, f.finishErr
+	}
+	return bytes.Repeat([]byte{3}, 32), bytes.Repeat([]byte{4}, 32), nil
+}
+
 func newTestRekeyCoordinator(controller testRekeyController) *tunnelrekey.ClientRekeyCoordinator {
 	return tunnelrekey.NewClientRekeyCoordinator(
-		&keys.DefaultKeyDeriver{}, controller, nil, time.Hour, time.Now(),
+		controller, time.Hour, time.Now(), &fakeRekeyInitiator{},
 	)
 }
 
 func newDueTestRekeyCoordinator(controller testRekeyController) *tunnelrekey.ClientRekeyCoordinator {
 	return tunnelrekey.NewClientRekeyCoordinator(
-		&keys.DefaultKeyDeriver{}, controller, nil, time.Millisecond, time.Now().Add(-time.Second),
+		controller, time.Millisecond, time.Now().Add(-time.Second), &fakeRekeyInitiator{},
 	)
 }
 
@@ -75,16 +95,6 @@ func (m *TunHandlerMockCrypto) Encrypt(b []byte) ([]byte, error) {
 	return append([]byte(nil), b...), m.err
 }
 func (m *TunHandlerMockCrypto) Decrypt([]byte) ([]byte, uint16, error) { return nil, 0, nil }
-
-type tunHandlerFailingKeyDeriver struct{ err error }
-
-func (d *tunHandlerFailingKeyDeriver) GenerateX25519KeyPair() ([]byte, [32]byte, error) {
-	return nil, [32]byte{}, d.err
-}
-
-func (d *tunHandlerFailingKeyDeriver) DeriveKey(_, _, _ []byte) ([]byte, error) {
-	return nil, nil
-}
 
 // helper
 func rdr(seq ...struct {
@@ -330,11 +340,10 @@ func TestTunHandler_RekeyInitPrepareError_Continues(t *testing.T) {
 
 	th := h
 	th.rekeyInit = tunnelrekey.NewClientRekeyCoordinator(
-		&tunHandlerFailingKeyDeriver{err: errors.New("keygen fail")},
 		ctrl,
-		nil,
 		time.Millisecond,
 		time.Now().Add(-2*time.Second),
+		&fakeRekeyInitiator{startErr: errors.New("start rekey fail")},
 	)
 
 	if err := th.HandleTun(); err != io.EOF {

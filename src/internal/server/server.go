@@ -56,6 +56,7 @@ func New(configFile *serverconfig.File) (*Server, error) {
 		allowedPeers:  newAllowedPeers(conf.AllowedPeers),
 		cookieManager: cookieManager,
 		loadMonitor:   noise.NewLoadMonitor(noise.DefaultLoadThreshold),
+		replayGuard:   noise.NewReplayGuard(),
 	}, nil
 }
 
@@ -193,6 +194,7 @@ func (s *Server) newTCPTunnel(
 				s.allowedPeers,
 				s.cookieManager,
 				s.loadMonitor,
+				s.replayGuard,
 			)
 		},
 		workerSettings.IPv4Subnet, workerSettings.IPv6Subnet,
@@ -235,6 +237,7 @@ func (s *Server) newWSTunnel(
 				s.allowedPeers,
 				s.cookieManager,
 				s.loadMonitor,
+				s.replayGuard,
 			)
 		},
 		workerSettings.IPv4Subnet, workerSettings.IPv6Subnet,
@@ -267,6 +270,7 @@ func (s *Server) newUDPTunnel(
 				s.allowedPeers,
 				s.cookieManager,
 				s.loadMonitor,
+				s.replayGuard,
 			)
 		},
 		workerSettings.IPv4Subnet, workerSettings.IPv6Subnet,

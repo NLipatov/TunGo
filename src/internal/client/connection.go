@@ -21,11 +21,11 @@ import (
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/chacha20/tcp"
 	"tungo/internal/protocol/chacha20/udp"
-	"tungo/internal/protocol/keys"
 	"tungo/internal/protocol/noise"
 	"tungo/internal/protocol/rekey"
 	tcptransport "tungo/internal/transport/tcp"
-	"tungo/internal/transport/ws"
+	udptransport "tungo/internal/transport/udp"
+	wstransport "tungo/internal/transport/ws"
 	"unicode/utf8"
 
 	"github.com/coder/websocket"
@@ -41,11 +41,6 @@ type epochController interface {
 	ActivateSendEpoch(uint16)
 	ObservePeerEpoch(uint16)
 	CurrentKeys() (clientToServer, serverToClient []byte)
-}
-
-type rekeyV2Handshake interface {
-	StartRekeyV2(prologue []byte) ([]byte, error)
-	FinishRekeyV2(msg2 []byte) (c2s, s2c []byte, err error)
 }
 
 func (c *Client) connect(
@@ -95,13 +90,20 @@ func (c *Client) connect(
 				errs = append(errs, err)
 				continue
 			}
-			rwc, crypto, rekey, err := c.handshake(connectCtx, conn, active.Protocol)
+			_, crypto, rekey, err := c.handshake(
+				connectCtx,
+				// IKhfs msg1 (X25519 + ML-KEM-768, ~1.3 KB) exceeds the 1232-byte UDP
+				// payload that crosses any IPv6 path unfragmented, so the handshake sends it
+				// as tagged fragments. Only the handshake uses this wrapper; the session gets
+				// the plain conn.
+				udptransport.NewFragmentedConn(conn),
+				active.Protocol,
+			)
 			if err != nil {
 				errs = append(errs, err)
 				continue
 			}
-			return rwc, crypto, rekey, nil
-
+			return conn, crypto, rekey, nil
 		}
 	case settings.WS, settings.WSS:
 		scheme := "ws"
@@ -235,16 +237,11 @@ func (c *Client) handshake(
 		closeAdapter()
 		return nil, nil, nil, fmt.Errorf("failed to create client crypto: %w", err)
 	}
-	var rehandshake rekeyV2Handshake
-	if handshake.Supports(noise.CapabilityRekeyV2) {
-		rehandshake = handshake
-	}
 	coordinator := rekey.NewClientRekeyCoordinator(
-		&keys.DefaultKeyDeriver{},
 		epochController,
-		rehandshake,
 		settings.DefaultRekeyInterval,
 		time.Now().UTC(),
+		handshake,
 	)
 	return conn, cr, coordinator, nil
 }
@@ -420,7 +417,7 @@ func dialWS(
 	}
 
 	wrapped, wrapErr := tcptransport.NewFramedConn(
-		tcptransport.WithReadDeadline(ws.NewConn(connCtx, conn, nil, remoteAddr), settings.PingRestartTimeout),
+		tcptransport.WithReadDeadline(wstransport.NewConn(connCtx, conn, nil, remoteAddr), settings.PingRestartTimeout),
 		settings.DefaultEthernetMTU+chacha20.TCPOverhead,
 	)
 	if wrapErr != nil {

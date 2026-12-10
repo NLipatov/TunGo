@@ -84,9 +84,7 @@ func (t *transportHandler) HandleTransport() error {
 				slog.Warn("failed to decrypt data", "err", payloadErr)
 				return payloadErr
 			}
-			if t.rekey != nil {
-				t.rekey.ObservePeerEpoch(carrierEpoch)
-			}
+			t.rekey.ObservePeerEpoch(carrierEpoch)
 
 			t.lastRecvNano.Store(time.Now().UnixNano())
 
@@ -95,12 +93,14 @@ func (t *transportHandler) HandleTransport() error {
 				case servicepacket.EpochExhausted:
 					slog.Warn("received EpochExhausted from server, initiating reconnect")
 					return errEpochExhausted
-				case servicepacket.RekeyAck, servicepacket.RekeyAckV2:
-					if err := t.handleRekeyAck(carrierEpoch, payload); err != nil {
+				case servicepacket.RekeyAckV3:
+					if _, err := t.rekey.HandleRekeyAck(carrierEpoch, payload); err != nil {
+						slog.Error("rekey ack install/apply failed", "err", err)
 						return err
 					}
 					continue
-				case servicepacket.Pong:
+				default:
+					// ignore unknown service_packet packets (including Pong — recv timer already reset above)
 					continue
 				}
 			}
@@ -121,7 +121,7 @@ func (t *transportHandler) keepaliveLoop() {
 			return
 		case <-ticker.C:
 			lastRecv := time.Unix(0, t.lastRecvNano.Load())
-			if t.egress != nil && time.Since(lastRecv) > settings.PingInterval {
+			if time.Since(lastRecv) > settings.PingInterval {
 				t.sendPing()
 			}
 		}
@@ -137,18 +137,4 @@ func (t *transportHandler) sendPing() {
 	if err := t.egress.Send(t.pingBuf[:]); err != nil {
 		slog.Warn("keepalive failed to send ping", "err", err)
 	}
-}
-
-func (t *transportHandler) handleRekeyAck(carrierEpoch uint16, payload []byte) error {
-	if t.rekey == nil {
-		return nil
-	}
-	_, err := t.rekey.HandleRekeyAck(carrierEpoch, payload)
-	if err != nil {
-		slog.Error("rekey ack install/apply failed", "err", err)
-		if errors.Is(err, chacha20.ErrEpochExhausted) {
-			return errEpochExhausted
-		}
-	}
-	return nil
 }

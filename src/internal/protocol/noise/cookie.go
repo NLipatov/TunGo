@@ -1,7 +1,6 @@
 package noise
 
 import (
-	"crypto/hmac"
 	"crypto/rand"
 	"encoding/binary"
 	"net/netip"
@@ -72,11 +71,11 @@ func currentCookieBucket() uint64 {
 
 // deriveCookieEncryptionKey derives the key for cookie encryption.
 // key = BLAKE2s(cookie_label || protocol_id || version || server_pubkey || client_ephemeral)
-func deriveCookieEncryptionKey(serverPubKey, clientEphemeral []byte) [32]byte {
+func deriveCookieEncryptionKey(serverPubKey, clientEphemeral []byte, pattern HandshakePattern) [32]byte {
 	h, _ := blake2s.New256(nil)
 	h.Write([]byte(CookieLabel))
 	h.Write([]byte(ProtocolID))
-	h.Write([]byte{byte(ProtocolVersion)})
+	h.Write([]byte{byte(pattern)})
 	h.Write(serverPubKey)
 	h.Write(clientEphemeral)
 	var key [32]byte
@@ -88,10 +87,10 @@ func deriveCookieEncryptionKey(serverPubKey, clientEphemeral []byte) [32]byte {
 // The cookie is encrypted with XChaCha20-Poly1305 using a key derived from
 // the server's public key and client's ephemeral key.
 // Format: nonce (24) || encrypted_cookie (16 + 16 tag)
-func (cm *CookieManager) CreateCookieReply(clientIP netip.Addr, clientEphemeral, serverPubKey []byte) ([]byte, error) {
+func (cm *CookieManager) CreateCookieReply(clientIP netip.Addr, clientEphemeral, serverPubKey []byte, pattern HandshakePattern) ([]byte, error) {
 	cookieValue := cm.ComputeCookieValue(clientIP)
 
-	key := deriveCookieEncryptionKey(serverPubKey, clientEphemeral)
+	key := deriveCookieEncryptionKey(serverPubKey, clientEphemeral, pattern)
 	defer securemem.ZeroBytes(key[:])
 
 	aead, err := chacha20poly1305.NewX(key[:])
@@ -113,7 +112,7 @@ func (cm *CookieManager) CreateCookieReply(clientIP netip.Addr, clientEphemeral,
 
 // DecryptCookieReply decrypts a cookie reply received from the server.
 // Used by the client after receiving a cookie challenge.
-func DecryptCookieReply(reply, clientEphemeral, serverPubKey []byte) ([]byte, error) {
+func DecryptCookieReply(reply, clientEphemeral, serverPubKey []byte, pattern HandshakePattern) ([]byte, error) {
 	if len(reply) < CookieNonceSize+chacha20poly1305.Overhead+1 {
 		return nil, ErrInvalidCookieReply
 	}
@@ -121,7 +120,7 @@ func DecryptCookieReply(reply, clientEphemeral, serverPubKey []byte) ([]byte, er
 	nonce := reply[:CookieNonceSize]
 	ciphertext := reply[CookieNonceSize:]
 
-	key := deriveCookieEncryptionKey(serverPubKey, clientEphemeral)
+	key := deriveCookieEncryptionKey(serverPubKey, clientEphemeral, pattern)
 	defer securemem.ZeroBytes(key[:])
 
 	aead, err := chacha20poly1305.NewX(key[:])
@@ -132,35 +131,23 @@ func DecryptCookieReply(reply, clientEphemeral, serverPubKey []byte) ([]byte, er
 	return aead.Open(nil, nonce, ciphertext, clientEphemeral)
 }
 
-// ValidateCookie checks if a cookie is valid for the given client IP.
-// Checks both current and previous time bucket to handle clock drift.
-func (cm *CookieManager) ValidateCookie(clientIP netip.Addr, cookie []byte) bool {
-	cm.mu.RLock()
-	secret := cm.secret
-	cm.mu.RUnlock()
-	return validateCookie(secret, clientIP, cookie, currentCookieBucket())
-}
-
-func validateCookie(secret [32]byte, clientIP netip.Addr, cookie []byte, bucket uint64) bool {
-	if hmac.Equal(cookie, computeCookieValue(secret, clientIP, bucket)) {
-		return true
-	}
-	return bucket > 0 && hmac.Equal(cookie, computeCookieValue(secret, clientIP, bucket-1))
-}
-
 // VerifyMAC2ForClient checks if msg1WithMAC carries a valid MAC2 for clientIP.
 // Checks both current and previous time bucket to handle boundary transitions.
-func (cm *CookieManager) VerifyMAC2ForClient(msg1WithMAC []byte, clientIP netip.Addr) bool {
+func (cm *CookieManager) VerifyMAC2ForClient(msg1, mac1, mac2 []byte, clientIP netip.Addr, pattern HandshakePattern) bool {
 	cm.mu.RLock()
 	secret := cm.secret
 	cm.mu.RUnlock()
 
 	bucket := currentCookieBucket()
 	cookie := computeCookieValue(secret, clientIP, bucket)
-	if VerifyMAC2(msg1WithMAC, cookie) {
+	if VerifyMAC2(msg1, mac1, mac2, cookie, pattern) {
 		return true
 	}
-	return bucket > 0 && VerifyMAC2(msg1WithMAC, computeCookieValue(secret, clientIP, bucket-1))
+	if bucket > 0 {
+		prevBucketCookie := computeCookieValue(secret, clientIP, bucket-1)
+		return VerifyMAC2(msg1, mac1, mac2, prevBucketCookie, pattern)
+	}
+	return false
 }
 
 // RotateSecret generates a new random secret.

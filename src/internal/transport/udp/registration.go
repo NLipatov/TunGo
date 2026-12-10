@@ -9,6 +9,11 @@ import (
 	"golang.org/x/net/ipv6"
 )
 
+// DatagramKindFragment is the first byte of a handshake datagram carrying
+// one fragment. It tags registration datagrams only (not a Noise pattern);
+// junk datagrams must not start with it.
+const DatagramKindFragment byte = 2
+
 type registrationQueue interface {
 	ReadInto(dst []byte) (int, error)
 	Close()

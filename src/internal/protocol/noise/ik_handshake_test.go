@@ -2,15 +2,26 @@ package noise
 
 import (
 	"bytes"
+	"errors"
 	"net"
 	"net/netip"
 	"testing"
+	"time"
 
 	transport "tungo/internal/transport/tcp"
 )
 
 func closeTestConn(conn net.Conn) {
 	_ = conn.Close()
+}
+
+func mustCookieManager(t *testing.T) *CookieManager {
+	t.Helper()
+	cm, err := NewCookieManager()
+	if err != nil {
+		t.Fatalf("new cookie manager: %v", err)
+	}
+	return cm
 }
 
 func completeTestHandshake(
@@ -34,12 +45,12 @@ func completeTestHandshake(
 
 func TestIKHandshake_Success(t *testing.T) {
 	// Generate server and client keypairs
-	serverKP, err := cipherSuite.GenerateKeypair(nil)
+	serverKP, err := ikCipherSuite.GenerateKeypair(nil)
 	if err != nil {
 		t.Fatalf("generate server keypair: %v", err)
 	}
 
-	clientKP, err := cipherSuite.GenerateKeypair(nil)
+	clientKP, err := ikCipherSuite.GenerateKeypair(nil)
 	if err != nil {
 		t.Fatalf("generate client keypair: %v", err)
 	}
@@ -63,6 +74,7 @@ func TestIKHandshake_Success(t *testing.T) {
 		newTestAllowedPeers(allowedPeers),
 		cookieManager,
 		loadMonitor,
+		NewReplayGuard(),
 	)
 
 	clientHS := NewIKHandshakeClient(
@@ -102,10 +114,10 @@ func TestIKHandshake_Success(t *testing.T) {
 	}
 
 	// Verify keys match
-	if !bytes.Equal(serverHS.clientKey, clientHS.clientKey) {
+	if !bytes.Equal(serverHS.c2s, clientHS.c2s) {
 		t.Fatal("client-to-server key mismatch")
 	}
-	if !bytes.Equal(serverHS.serverKey, clientHS.serverKey) {
+	if !bytes.Equal(serverHS.s2c, clientHS.s2c) {
 		t.Fatal("server-to-client key mismatch")
 	}
 
@@ -122,17 +134,14 @@ func TestIKHandshake_Success(t *testing.T) {
 	if !bytes.Equal(serverHS.ClientPubKey(), clientKP.Public) {
 		t.Fatal("result client pub key mismatch")
 	}
-	if !clientHS.Supports(CapabilityRekeyV2) || !serverHS.Supports(CapabilityRekeyV2) {
-		t.Fatal("Rekey V2 capability was not negotiated")
-	}
 }
 
 func TestIKHandshake_RekeyV2(t *testing.T) {
-	serverKP, err := cipherSuite.GenerateKeypair(nil)
+	serverKP, err := ikCipherSuite.GenerateKeypair(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	clientKP, err := cipherSuite.GenerateKeypair(nil)
+	clientKP, err := ikCipherSuite.GenerateKeypair(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,22 +150,15 @@ func TestIKHandshake_RekeyV2(t *testing.T) {
 		Enabled:   true,
 		ClientID:  1,
 	}})
-	serverHS := NewIKHandshakeServer(serverKP.Public, serverKP.Private, allowedPeers, nil, nil)
-	clientHS := NewIKHandshakeClient(clientKP.Public, clientKP.Private, serverKP.Public)
-
-	clientConn, serverConn := net.Pipe()
-	defer closeTestConn(clientConn)
-	defer closeTestConn(serverConn)
-	clientTransport, _ := transport.NewFramedConn(clientConn, 2048)
-	serverTransport, _ := transport.NewFramedConn(serverConn, 2048)
-	completeTestHandshake(t, serverHS, clientHS, serverTransport, clientTransport)
+	serverHS := NewIKHandshakeServer(serverKP.Public, serverKP.Private, allowedPeers, mustCookieManager(t), NewLoadMonitor(DefaultLoadThreshold), NewReplayGuard())
+	clientHS := completeLegacyRekeyV2Handshake(t, serverHS, clientKP, serverKP)
 
 	prologue := []byte("current session")
 	msg1, err := clientHS.StartRekeyV2(prologue)
 	if err != nil {
 		t.Fatal(err)
 	}
-	msg2, serverC2S, serverS2C, err := serverHS.RespondRekeyV2(prologue, msg1)
+	msg2, serverC2S, serverS2C, err := serverHS.RespondRekey(prologue, msg1, NoiseIK)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,8 +175,8 @@ func TestIKHandshake_RekeyV2(t *testing.T) {
 }
 
 func TestIKHandshake_RekeyV2RejectsWrongPrologue(t *testing.T) {
-	serverKP, _ := cipherSuite.GenerateKeypair(nil)
-	clientKP, _ := cipherSuite.GenerateKeypair(nil)
+	serverKP, _ := ikCipherSuite.GenerateKeypair(nil)
+	clientKP, _ := ikCipherSuite.GenerateKeypair(nil)
 	serverHS := NewIKHandshakeServer(
 		serverKP.Public,
 		serverKP.Private,
@@ -183,31 +185,123 @@ func TestIKHandshake_RekeyV2RejectsWrongPrologue(t *testing.T) {
 			Enabled:   true,
 			ClientID:  1,
 		}}),
-		nil,
-		nil,
+		mustCookieManager(t),
+		NewLoadMonitor(DefaultLoadThreshold),
+		NewReplayGuard(),
 	)
-	clientHS := NewIKHandshakeClient(clientKP.Public, clientKP.Private, serverKP.Public)
-
-	clientConn, serverConn := net.Pipe()
-	defer closeTestConn(clientConn)
-	defer closeTestConn(serverConn)
-	clientTransport, _ := transport.NewFramedConn(clientConn, 2048)
-	serverTransport, _ := transport.NewFramedConn(serverConn, 2048)
-	completeTestHandshake(t, serverHS, clientHS, serverTransport, clientTransport)
+	clientHS := completeLegacyRekeyV2Handshake(t, serverHS, clientKP, serverKP)
 
 	msg1, err := clientHS.StartRekeyV2([]byte("client state"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, err := serverHS.RespondRekeyV2([]byte("server state"), msg1); err == nil {
+	if _, _, _, err := serverHS.RespondRekey([]byte("server state"), msg1, NoiseIK); err == nil {
 		t.Fatal("expected mismatched prologue to reject rekey")
 	}
 }
 
+// completeIKhfsSession runs the primary IKhfs handshake in memory.
+func completeIKhfsSession(t *testing.T) (client, server *IKHandshake) {
+	t.Helper()
+	serverKP, _ := ikCipherSuite.GenerateKeypair(nil)
+	clientKP, _ := ikCipherSuite.GenerateKeypair(nil)
+	server = NewIKHandshakeServer(
+		serverKP.Public,
+		serverKP.Private,
+		newTestAllowedPeers([]testPeer{{PublicKey: clientKP.Public, Enabled: true, ClientID: 1}}),
+		mustCookieManager(t),
+		NewLoadMonitor(DefaultLoadThreshold),
+		NewReplayGuard(),
+	)
+	client = NewIKHandshakeClient(clientKP.Public, clientKP.Private, serverKP.Public)
+
+	// Run the client side step by step so the real server handles msg1.
+	clientTr := &queueTransport{}
+	msg1, state, err := initiate(clientKP, serverKP.Public, nil, testTimestamp(time.Now()), NoiseIKhfs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zeroizeLocalEphemeral(state)
+	clientTr.reads = [][]byte{sealMsg1(msg1, serverKP.Public, nil, NoiseIKhfs)}
+	if _, err := server.ServerSideHandshake(clientTr); err != nil {
+		t.Fatalf("server IKhfs handshake: %v", err)
+	}
+	_, material, err := finish(state, serverKP.Public, clientTr.writes[0])
+	if err != nil {
+		t.Fatalf("client IKhfs finish: %v", err)
+	}
+	client.applySessionMaterial(material)
+	return client, server
+}
+
+func TestIKHandshake_RekeyV3(t *testing.T) {
+	clientHS, serverHS := completeIKhfsSession(t)
+
+	prologue := []byte("current session")
+	msg1, err := clientHS.StartRekeyV3(prologue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg2, serverC2S, serverS2C, err := serverHS.RespondRekey(prologue, msg1, NoiseIKhfs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientC2S, clientS2C, err := clientHS.FinishRekeyV3(msg2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(clientC2S, serverC2S) || !bytes.Equal(clientS2C, serverS2C) {
+		t.Fatal("V3 rekey traffic keys do not match")
+	}
+	if bytes.Equal(clientC2S, clientHS.KeyClientToServer()) || bytes.Equal(clientS2C, clientHS.KeyServerToClient()) {
+		t.Fatal("V3 rekey reused initial traffic keys")
+	}
+
+	// The handshake state is consumed: a duplicated msg2 is an error, not a panic.
+	if _, _, err := clientHS.FinishRekeyV3(msg2); err == nil {
+		t.Fatal("FinishRekeyV3 must fail without a rekey in progress")
+	}
+}
+
+func TestIKHandshake_FinishRekeyV3WithoutStart(t *testing.T) {
+	clientHS, _ := completeIKhfsSession(t)
+	if _, _, err := clientHS.FinishRekeyV3([]byte("msg2")); err == nil {
+		t.Fatal("FinishRekeyV3 must fail without a rekey in progress")
+	}
+}
+
+func TestIKHandshake_RekeyV3RejectsWrongPrologueAndPattern(t *testing.T) {
+	clientHS, serverHS := completeIKhfsSession(t)
+
+	msg1, err := clientHS.StartRekeyV3([]byte("client state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := serverHS.RespondRekey([]byte("server state"), msg1, NoiseIKhfs); err == nil {
+		t.Fatal("expected mismatched prologue to reject rekey")
+	}
+	if _, _, _, err := serverHS.RespondRekey([]byte("client state"), msg1, NoiseIK); err == nil {
+		t.Fatal("an IKhfs rekey msg1 must not be accepted as IK")
+	}
+}
+
+func TestIKHandshake_FailedRekeyV3ClearsPendingState(t *testing.T) {
+	clientHS, _ := completeIKhfsSession(t)
+	if _, err := clientHS.StartRekeyV3(nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := clientHS.FinishRekeyV3([]byte("garbage")); err == nil {
+		t.Fatal("expected garbage msg2 to fail")
+	}
+	if clientHS.pendingRekey != nil {
+		t.Fatal("failed FinishRekeyV3 must clear the pending handshake state")
+	}
+}
+
 func TestIKHandshake_UnknownClient(t *testing.T) {
-	serverKP, _ := cipherSuite.GenerateKeypair(nil)
-	clientKP, _ := cipherSuite.GenerateKeypair(nil)
-	unknownKP, _ := cipherSuite.GenerateKeypair(nil)
+	serverKP, _ := ikCipherSuite.GenerateKeypair(nil)
+	clientKP, _ := ikCipherSuite.GenerateKeypair(nil)
+	unknownKP, _ := ikCipherSuite.GenerateKeypair(nil)
 
 	// Only allow clientKP
 	allowedPeers := []testPeer{
@@ -225,6 +319,7 @@ func TestIKHandshake_UnknownClient(t *testing.T) {
 		serverKP.Public, serverKP.Private,
 		newTestAllowedPeers(allowedPeers),
 		cookieManager, loadMonitor,
+		NewReplayGuard(),
 	)
 
 	// Client uses unknown key
@@ -258,8 +353,8 @@ func TestIKHandshake_UnknownClient(t *testing.T) {
 }
 
 func TestIKHandshake_DisabledClient(t *testing.T) {
-	serverKP, _ := cipherSuite.GenerateKeypair(nil)
-	clientKP, _ := cipherSuite.GenerateKeypair(nil)
+	serverKP, _ := ikCipherSuite.GenerateKeypair(nil)
+	clientKP, _ := ikCipherSuite.GenerateKeypair(nil)
 
 	// Client is disabled
 	allowedPeers := []testPeer{
@@ -277,6 +372,7 @@ func TestIKHandshake_DisabledClient(t *testing.T) {
 		serverKP.Public, serverKP.Private,
 		newTestAllowedPeers(allowedPeers),
 		cookieManager, loadMonitor,
+		NewReplayGuard(),
 	)
 
 	clientHS := NewIKHandshakeClient(
@@ -307,9 +403,9 @@ func TestIKHandshake_DisabledClient(t *testing.T) {
 }
 
 func TestIKHandshake_KeyMismatch(t *testing.T) {
-	serverKP, _ := cipherSuite.GenerateKeypair(nil)
-	impostorKP, _ := cipherSuite.GenerateKeypair(nil)
-	clientKP, _ := cipherSuite.GenerateKeypair(nil)
+	serverKP, _ := ikCipherSuite.GenerateKeypair(nil)
+	impostorKP, _ := ikCipherSuite.GenerateKeypair(nil)
+	clientKP, _ := ikCipherSuite.GenerateKeypair(nil)
 
 	allowedPeers := []testPeer{
 		{
@@ -327,6 +423,7 @@ func TestIKHandshake_KeyMismatch(t *testing.T) {
 		impostorKP.Public, impostorKP.Private,
 		newTestAllowedPeers(allowedPeers),
 		cookieManager, loadMonitor,
+		NewReplayGuard(),
 	)
 
 	// Client expects real server's key
@@ -374,8 +471,8 @@ func TestIKHandshake_KeyMismatch(t *testing.T) {
 }
 
 func TestIKHandshake_FreshEphemeralPerHandshake(t *testing.T) {
-	serverKP, _ := cipherSuite.GenerateKeypair(nil)
-	clientKP, _ := cipherSuite.GenerateKeypair(nil)
+	serverKP, _ := ikCipherSuite.GenerateKeypair(nil)
+	clientKP, _ := ikCipherSuite.GenerateKeypair(nil)
 
 	allowedPeers := []testPeer{
 		{
@@ -396,6 +493,7 @@ func TestIKHandshake_FreshEphemeralPerHandshake(t *testing.T) {
 			serverKP.Public, serverKP.Private,
 			newTestAllowedPeers(allowedPeers),
 			cookieManager, loadMonitor,
+			NewReplayGuard(),
 		)
 		clientHS := NewIKHandshakeClient(
 			clientKP.Public, clientKP.Private,
@@ -412,11 +510,11 @@ func TestIKHandshake_FreshEphemeralPerHandshake(t *testing.T) {
 		closeTestConn(serverConn)
 
 		if i == 0 {
-			sessionKey1 = make([]byte, len(clientHS.clientKey))
-			copy(sessionKey1, clientHS.clientKey)
+			sessionKey1 = make([]byte, len(clientHS.c2s))
+			copy(sessionKey1, clientHS.c2s)
 		} else {
-			sessionKey2 = make([]byte, len(clientHS.clientKey))
-			copy(sessionKey2, clientHS.clientKey)
+			sessionKey2 = make([]byte, len(clientHS.c2s))
+			copy(sessionKey2, clientHS.c2s)
 		}
 	}
 
@@ -425,61 +523,9 @@ func TestIKHandshake_FreshEphemeralPerHandshake(t *testing.T) {
 	}
 }
 
-func TestIKHandshake_MissingClientKey(t *testing.T) {
-	serverPubKey := make([]byte, 32)
-
-	// Client without keys
-	clientHS := NewIKHandshakeClient(nil, nil, serverPubKey)
-
-	// Create a mock transport
-	clientConn, _ := net.Pipe()
-	defer closeTestConn(clientConn)
-	clientAdapter, _ := transport.NewFramedConn(clientConn, 2048)
-
-	err := clientHS.ClientSideHandshake(clientAdapter)
-	if err == nil || err != ErrMissingClientKey {
-		t.Fatalf("expected ErrMissingClientKey, got: %v", err)
-	}
-}
-
-func TestIKHandshake_MissingServerKey(t *testing.T) {
-	clientKP, _ := cipherSuite.GenerateKeypair(nil)
-
-	// Client without server's public key
-	clientHS := NewIKHandshakeClient(clientKP.Public, clientKP.Private, nil)
-
-	clientConn, _ := net.Pipe()
-	defer closeTestConn(clientConn)
-	clientAdapter, _ := transport.NewFramedConn(clientConn, 2048)
-
-	err := clientHS.ClientSideHandshake(clientAdapter)
-	if err == nil || err != ErrMissingServerKey {
-		t.Fatalf("expected ErrMissingServerKey, got: %v", err)
-	}
-}
-
-func TestIKHandshake_ServerMissingAllowedPeers(t *testing.T) {
-	serverKP, _ := cipherSuite.GenerateKeypair(nil)
-
-	serverHS := NewIKHandshakeServer(
-		serverKP.Public, serverKP.Private,
-		nil, // No allowed peers
-		nil, nil,
-	)
-
-	serverConn, _ := net.Pipe()
-	defer closeTestConn(serverConn)
-	serverAdapter, _ := transport.NewFramedConn(serverConn, 2048)
-
-	_, err := serverHS.ServerSideHandshake(serverAdapter)
-	if err == nil || err != ErrMissingAllowedPeers {
-		t.Fatalf("expected ErrMissingAllowedPeers, got: %v", err)
-	}
-}
-
 func TestIKHandshake_InvalidMAC1(t *testing.T) {
-	serverKP, _ := cipherSuite.GenerateKeypair(nil)
-	clientKP, _ := cipherSuite.GenerateKeypair(nil)
+	serverKP, _ := ikCipherSuite.GenerateKeypair(nil)
+	clientKP, _ := ikCipherSuite.GenerateKeypair(nil)
 
 	allowedPeers := []testPeer{
 		{PublicKey: clientKP.Public, Enabled: true, ClientID: 5},
@@ -489,7 +535,8 @@ func TestIKHandshake_InvalidMAC1(t *testing.T) {
 	serverHS := NewIKHandshakeServer(
 		serverKP.Public, serverKP.Private,
 		newTestAllowedPeers(allowedPeers),
-		cookieManager, nil,
+		cookieManager, NewLoadMonitor(DefaultLoadThreshold),
+		NewReplayGuard(),
 	)
 
 	// Create a transport that sends garbage
@@ -502,21 +549,21 @@ func TestIKHandshake_InvalidMAC1(t *testing.T) {
 
 	// Send garbage with valid version byte but invalid MAC1
 	go func() {
-		garbage := make([]byte, MinTotalSizeWithVersion)
-		garbage[0] = ProtocolVersion // Valid version prefix
+		garbage := make([]byte, minSealedMsg1Size)
+		garbage[0] = byte(NoiseIK) // Valid version prefix
 		// Rest is zeros - invalid MAC1
 		_, _ = clientAdapter.Write(garbage)
 	}()
 
 	_, err := serverHS.ServerSideHandshake(serverAdapter)
-	if err == nil || err != ErrInvalidMAC1 {
+	if !errors.Is(err, ErrInvalidMAC1) {
 		t.Fatalf("expected ErrInvalidMAC1, got: %v", err)
 	}
 }
 
 func TestIKHandshake_AllowedIPsInResult(t *testing.T) {
-	serverKP, _ := cipherSuite.GenerateKeypair(nil)
-	clientKP, _ := cipherSuite.GenerateKeypair(nil)
+	serverKP, _ := ikCipherSuite.GenerateKeypair(nil)
+	clientKP, _ := ikCipherSuite.GenerateKeypair(nil)
 
 	allowedPeers := []testPeer{
 		{
@@ -530,7 +577,8 @@ func TestIKHandshake_AllowedIPsInResult(t *testing.T) {
 	serverHS := NewIKHandshakeServer(
 		serverKP.Public, serverKP.Private,
 		newTestAllowedPeers(allowedPeers),
-		cookieManager, nil,
+		cookieManager, NewLoadMonitor(DefaultLoadThreshold),
+		NewReplayGuard(),
 	)
 
 	clientHS := NewIKHandshakeClient(clientKP.Public, clientKP.Private, serverKP.Public)
@@ -553,8 +601,8 @@ func TestIKHandshake_AllowedIPsInResult(t *testing.T) {
 // TestSecurity_HandshakeReplayMsg1 verifies that replaying msg1 produces different session keys.
 // This ensures replay protection via fresh ephemeral keys.
 func TestSecurity_HandshakeReplayMsg1(t *testing.T) {
-	serverKP, _ := cipherSuite.GenerateKeypair(nil)
-	clientKP, _ := cipherSuite.GenerateKeypair(nil)
+	serverKP, _ := ikCipherSuite.GenerateKeypair(nil)
+	clientKP, _ := ikCipherSuite.GenerateKeypair(nil)
 
 	allowedPeers := []testPeer{
 		{PublicKey: clientKP.Public, Enabled: true, ClientID: 5},
@@ -568,6 +616,7 @@ func TestSecurity_HandshakeReplayMsg1(t *testing.T) {
 		serverKP.Public, serverKP.Private,
 		newTestAllowedPeers(allowedPeers),
 		cookieManager, loadMonitor,
+		NewReplayGuard(),
 	)
 	clientHS1 := NewIKHandshakeClient(clientKP.Public, clientKP.Private, serverKP.Public)
 
@@ -580,14 +629,15 @@ func TestSecurity_HandshakeReplayMsg1(t *testing.T) {
 	closeTestConn(clientConn1)
 	closeTestConn(serverConn1)
 
-	sessionKey1 := make([]byte, len(clientHS1.clientKey))
-	copy(sessionKey1, clientHS1.clientKey)
+	sessionKey1 := make([]byte, len(clientHS1.c2s))
+	copy(sessionKey1, clientHS1.c2s)
 
 	// Second handshake with same client keys - must produce different session keys
 	serverHS2 := NewIKHandshakeServer(
 		serverKP.Public, serverKP.Private,
 		newTestAllowedPeers(allowedPeers),
 		cookieManager, loadMonitor,
+		NewReplayGuard(),
 	)
 	clientHS2 := NewIKHandshakeClient(clientKP.Public, clientKP.Private, serverKP.Public)
 
@@ -600,8 +650,8 @@ func TestSecurity_HandshakeReplayMsg1(t *testing.T) {
 	closeTestConn(clientConn2)
 	closeTestConn(serverConn2)
 
-	sessionKey2 := make([]byte, len(clientHS2.clientKey))
-	copy(sessionKey2, clientHS2.clientKey)
+	sessionKey2 := make([]byte, len(clientHS2.c2s))
+	copy(sessionKey2, clientHS2.c2s)
 
 	// Even with same client identity, session keys must differ
 	// This proves fresh ephemerals are used, providing replay protection
@@ -610,15 +660,15 @@ func TestSecurity_HandshakeReplayMsg1(t *testing.T) {
 	}
 
 	// Additionally verify server's keys are also different
-	if bytes.Equal(serverHS1.clientKey, serverHS2.clientKey) {
+	if bytes.Equal(serverHS1.c2s, serverHS2.c2s) {
 		t.Fatal("server-side session keys MUST differ between handshakes")
 	}
 }
 
-// TestSecurity_RejectUnknownProtocolVersions verifies that the IK server rejects unknown protocol versions.
-func TestSecurity_RejectUnknownProtocolVersions(t *testing.T) {
-	serverKP, _ := cipherSuite.GenerateKeypair(nil)
-	clientKP, _ := cipherSuite.GenerateKeypair(nil)
+// TestSecurity_RejectUnknownHandshakeVersions verifies that the IK server rejects unknown handshake versions.
+func TestSecurity_RejectUnknownHandshakeVersions(t *testing.T) {
+	serverKP, _ := ikCipherSuite.GenerateKeypair(nil)
+	clientKP, _ := ikCipherSuite.GenerateKeypair(nil)
 
 	allowedPeers := []testPeer{
 		{PublicKey: clientKP.Public, Enabled: true, ClientID: 5},
@@ -630,7 +680,8 @@ func TestSecurity_RejectUnknownProtocolVersions(t *testing.T) {
 		serverHS := NewIKHandshakeServer(
 			serverKP.Public, serverKP.Private,
 			newTestAllowedPeers(allowedPeers),
-			cookieManager, nil,
+			cookieManager, NewLoadMonitor(DefaultLoadThreshold),
+			NewReplayGuard(),
 		)
 
 		clientConn, serverConn := net.Pipe()
@@ -646,23 +697,24 @@ func TestSecurity_RejectUnknownProtocolVersions(t *testing.T) {
 			srvCh <- err
 		}()
 		go func() {
-			// Send message with version=0 (reserved)
-			msg := make([]byte, MinTotalSizeWithVersion)
-			msg[0] = 0 // Version 0 = reserved
+			// Send message with pattern 0 (reserved)
+			msg := make([]byte, minSealedMsg1Size)
+			msg[0] = 0 // Pattern 0 = reserved
 			_, _ = clientAdapter.Write(msg)
 		}()
 
 		err := <-srvCh
-		if err != ErrUnknownProtocol {
-			t.Fatalf("expected ErrUnknownProtocol, got: %v", err)
+		if !errors.Is(err, ErrUnsupportedHandshakePattern) {
+			t.Fatalf("expected ErrUnsupportedHandshakePattern, got: %v", err)
 		}
 	})
 
-	t.Run("future version rejected", func(t *testing.T) {
+	t.Run("future pattern rejected", func(t *testing.T) {
 		serverHS := NewIKHandshakeServer(
 			serverKP.Public, serverKP.Private,
 			newTestAllowedPeers(allowedPeers),
-			cookieManager, nil,
+			cookieManager, NewLoadMonitor(DefaultLoadThreshold),
+			NewReplayGuard(),
 		)
 
 		clientConn, serverConn := net.Pipe()
@@ -678,15 +730,15 @@ func TestSecurity_RejectUnknownProtocolVersions(t *testing.T) {
 			srvCh <- err
 		}()
 		go func() {
-			// Send message with future version
-			msg := make([]byte, MinTotalSizeWithVersion)
-			msg[0] = 2 // Version 2 = future/reserved
+			// Send message with a future pattern
+			msg := make([]byte, minSealedMsg1Size)
+			msg[0] = 3 // Pattern 3 = reserved for future use
 			_, _ = clientAdapter.Write(msg)
 		}()
 
 		err := <-srvCh
-		if err != ErrUnknownProtocol {
-			t.Fatalf("expected ErrUnknownProtocol, got: %v", err)
+		if !errors.Is(err, ErrUnsupportedHandshakePattern) {
+			t.Fatalf("expected ErrUnsupportedHandshakePattern, got: %v", err)
 		}
 	})
 
@@ -694,7 +746,8 @@ func TestSecurity_RejectUnknownProtocolVersions(t *testing.T) {
 		serverHS := NewIKHandshakeServer(
 			serverKP.Public, serverKP.Private,
 			newTestAllowedPeers(allowedPeers),
-			cookieManager, nil,
+			cookieManager, NewLoadMonitor(DefaultLoadThreshold),
+			NewReplayGuard(),
 		)
 
 		clientConn, serverConn := net.Pipe()
@@ -716,7 +769,7 @@ func TestSecurity_RejectUnknownProtocolVersions(t *testing.T) {
 		}()
 
 		err := <-srvCh
-		if err != ErrMsgTooShort {
+		if !errors.Is(err, ErrMsgTooShort) {
 			t.Fatalf("expected ErrMsgTooShort, got: %v", err)
 		}
 	})
@@ -728,8 +781,8 @@ func TestSecurity_SpoofedSourceIP(t *testing.T) {
 	// This test verifies the IsSourceAllowed function correctly blocks spoofed IPs
 	// The actual enforcement happens in dataplane workers, but the logic is in Session
 
-	serverKP, _ := cipherSuite.GenerateKeypair(nil)
-	clientKP, _ := cipherSuite.GenerateKeypair(nil)
+	serverKP, _ := ikCipherSuite.GenerateKeypair(nil)
+	clientKP, _ := ikCipherSuite.GenerateKeypair(nil)
 
 	allowedPeers := []testPeer{
 		{
@@ -743,7 +796,8 @@ func TestSecurity_SpoofedSourceIP(t *testing.T) {
 	serverHS := NewIKHandshakeServer(
 		serverKP.Public, serverKP.Private,
 		newTestAllowedPeers(allowedPeers),
-		cookieManager, nil,
+		cookieManager, NewLoadMonitor(DefaultLoadThreshold),
+		NewReplayGuard(),
 	)
 
 	clientHS := NewIKHandshakeClient(clientKP.Public, clientKP.Private, serverKP.Public)
@@ -801,8 +855,8 @@ func TestSecurity_CookieBoundToEphemeral(t *testing.T) {
 	}
 
 	// Generate two different client ephemeral keys
-	eph1, _ := cipherSuite.GenerateKeypair(nil)
-	eph2, _ := cipherSuite.GenerateKeypair(nil)
+	eph1, _ := ikCipherSuite.GenerateKeypair(nil)
+	eph2, _ := ikCipherSuite.GenerateKeypair(nil)
 
 	// Create a cookie reply encrypted to eph1
 	secret := [32]byte{}
@@ -812,13 +866,13 @@ func TestSecurity_CookieBoundToEphemeral(t *testing.T) {
 	cm := cookieManagerWithSecret(secret)
 
 	clientIP, _ := netip.ParseAddr("192.168.1.100")
-	cookieReply, err := cm.CreateCookieReply(clientIP, eph1.Public, serverPubKey)
+	cookieReply, err := cm.CreateCookieReply(clientIP, eph1.Public, serverPubKey, NoiseIK)
 	if err != nil {
 		t.Fatalf("failed to create cookie reply: %v", err)
 	}
 
 	// Decrypt with correct ephemeral should succeed
-	cookie1, err := DecryptCookieReply(cookieReply, eph1.Public, serverPubKey)
+	cookie1, err := DecryptCookieReply(cookieReply, eph1.Public, serverPubKey, NoiseIK)
 	if err != nil {
 		t.Fatalf("decryption with correct ephemeral should succeed: %v", err)
 	}
@@ -827,41 +881,29 @@ func TestSecurity_CookieBoundToEphemeral(t *testing.T) {
 	}
 
 	// Decrypt with different ephemeral should fail
-	_, err = DecryptCookieReply(cookieReply, eph2.Public, serverPubKey)
+	_, err = DecryptCookieReply(cookieReply, eph2.Public, serverPubKey, NoiseIK)
 	if err == nil {
 		t.Fatal("decryption with wrong ephemeral MUST fail - cookie should be bound to original ephemeral")
 	}
 
 	// Verify the cookie is valid for the original IP
-	if !cm.ValidateCookie(clientIP, cookie1) {
+	if !acceptsCookie(cm, clientIP, cookie1) {
 		t.Fatal("cookie should be valid for original client IP")
 	}
 
 	// Verify the cookie is invalid for a different IP
 	differentIP, _ := netip.ParseAddr("192.168.1.200")
-	if cm.ValidateCookie(differentIP, cookie1) {
+	if acceptsCookie(cm, differentIP, cookie1) {
 		t.Fatal("cookie should be invalid for different IP")
 	}
 }
 
-func TestIKHandshake_ServerMissingKeys(t *testing.T) {
-	// Server with nil keys
-	serverHS := NewIKHandshakeServer(nil, nil, newTestAllowedPeers(nil), nil, nil)
-	serverConn, _ := net.Pipe()
-	defer closeTestConn(serverConn)
-	serverAdapter, _ := transport.NewFramedConn(serverConn, 2048)
-
-	_, err := serverHS.ServerSideHandshake(serverAdapter)
-	if err != ErrMissingServerKey {
-		t.Fatalf("expected ErrMissingServerKey, got: %v", err)
-	}
-}
-
 func TestIKHandshake_AuthResult_NilBeforeHandshake(t *testing.T) {
-	serverKP, _ := cipherSuite.GenerateKeypair(nil)
+	serverKP, _ := ikCipherSuite.GenerateKeypair(nil)
 	serverHS := NewIKHandshakeServer(
 		serverKP.Public, serverKP.Private,
-		newTestAllowedPeers(nil), nil, nil,
+		newTestAllowedPeers(nil), mustCookieManager(t), NewLoadMonitor(DefaultLoadThreshold),
+		NewReplayGuard(),
 	)
 	if serverHS.ClientPubKey() != nil || serverHS.AllowedIPs() != nil {
 		t.Fatal("expected nil authentication result before handshake")
@@ -869,8 +911,8 @@ func TestIKHandshake_AuthResult_NilBeforeHandshake(t *testing.T) {
 }
 
 func TestIKHandshake_ClientAuthResult_AlwaysNil(t *testing.T) {
-	clientKP, _ := cipherSuite.GenerateKeypair(nil)
-	serverKP, _ := cipherSuite.GenerateKeypair(nil)
+	clientKP, _ := ikCipherSuite.GenerateKeypair(nil)
+	serverKP, _ := ikCipherSuite.GenerateKeypair(nil)
 	clientHS := NewIKHandshakeClient(clientKP.Public, clientKP.Private, serverKP.Public)
 	if clientHS.ClientPubKey() != nil || clientHS.AllowedIPs() != nil {
 		t.Fatal("expected nil authentication result for client handshake")
@@ -880,8 +922,8 @@ func TestIKHandshake_ClientAuthResult_AlwaysNil(t *testing.T) {
 // TestSecurity_MAC1VerifiedBeforeAllocation verifies that MAC1 is checked
 // before any expensive operations or state allocation.
 func TestSecurity_MAC1VerifiedBeforeAllocation(t *testing.T) {
-	serverKP, _ := cipherSuite.GenerateKeypair(nil)
-	clientKP, _ := cipherSuite.GenerateKeypair(nil)
+	serverKP, _ := ikCipherSuite.GenerateKeypair(nil)
+	clientKP, _ := ikCipherSuite.GenerateKeypair(nil)
 
 	allowedPeers := []testPeer{
 		{PublicKey: clientKP.Public, Enabled: true, ClientID: 5},
@@ -891,7 +933,8 @@ func TestSecurity_MAC1VerifiedBeforeAllocation(t *testing.T) {
 	serverHS := NewIKHandshakeServer(
 		serverKP.Public, serverKP.Private,
 		newTestAllowedPeers(allowedPeers),
-		cookieManager, nil,
+		cookieManager, NewLoadMonitor(DefaultLoadThreshold),
+		NewReplayGuard(),
 	)
 
 	// Send a message with invalid MAC1 - should be rejected immediately
@@ -903,8 +946,8 @@ func TestSecurity_MAC1VerifiedBeforeAllocation(t *testing.T) {
 	clientAdapter, _ := transport.NewFramedConn(clientConn, 2048)
 
 	// Construct a fake msg1 with valid version but invalid MAC1
-	fakeMsg := make([]byte, MinTotalSizeWithVersion)
-	fakeMsg[0] = ProtocolVersion // Valid version prefix
+	fakeMsg := make([]byte, minSealedMsg1Size)
+	fakeMsg[0] = byte(NoiseIK) // Valid version prefix
 	// Rest: first 32 bytes are "ephemeral", rest is garbage
 	// MAC1 and MAC2 (last 32 bytes) are zeros - invalid
 
@@ -920,7 +963,7 @@ func TestSecurity_MAC1VerifiedBeforeAllocation(t *testing.T) {
 	}()
 
 	err := <-errCh
-	if err != ErrInvalidMAC1 {
+	if !errors.Is(err, ErrInvalidMAC1) {
 		t.Fatalf("expected ErrInvalidMAC1, got: %v", err)
 	}
 
