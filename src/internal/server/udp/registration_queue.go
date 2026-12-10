@@ -3,18 +3,23 @@ package udp
 import (
 	"io"
 	"sync"
+	transport "tungo/internal/transport/udp"
 )
 
-// registrationQueue is a bounded ring buffer of UDPRegistrationPacket.
-// It is used only for a single client during handshake.
+// registrationQueue is a bounded ring buffer of whole handshake messages for a
+// single client during handshake. Datagrams tagged DatagramKindFragment are
+// assembled before they are queued, so the handshake always reads a whole
+// message; any other datagram is queued as is. Junk and unfinished fragments
+// never take a slot.
 type registrationQueue struct {
-	mu     sync.Mutex
-	cond   *sync.Cond
-	queue  []registrationPacket
-	head   int
-	tail   int
-	count  int
-	closed bool
+	mu        sync.Mutex
+	cond      *sync.Cond
+	queue     []registrationPacket
+	head      int
+	tail      int
+	count     int
+	closed    bool
+	assembler transport.Assembler
 }
 
 func newRegistrationQueue(queueCapacity int) *registrationQueue {
@@ -26,13 +31,24 @@ func newRegistrationQueue(queueCapacity int) *registrationQueue {
 }
 
 // Enqueue copies the packet into the per-client buffer if there is space.
-// If the queue is full, the packet for this client is dropped, but other
-// clients remain unaffected.
+// A fragment is handed to the assembler and only the completed message is
+// queued; malformed fragments are dropped. If the queue is full, the packet
+// for this client is dropped, but other clients remain unaffected.
 func (q *registrationQueue) enqueue(pkt []byte) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.closed {
 		return
+	}
+	if len(pkt) == 0 {
+		return
+	}
+	if pkt[0] == transport.DatagramKindFragment {
+		assembledPkt, done, err := q.assembler.Assemble(pkt[1:])
+		if err != nil || !done {
+			return
+		}
+		pkt = assembledPkt
 	}
 	if q.count == len(q.queue) {
 		// Registration queue overflow for this client.

@@ -135,7 +135,7 @@ func (s *Server) reapIdlePeers() {
 func (s *Server) handleDatagram(clientAddrPort netip.AddrPort, frame, oob []byte) error {
 	routeID, ok := udpcrypto.ReadRouteID(frame)
 	if !ok {
-		return nil
+		return s.handleNewPeer(clientAddrPort, frame, oob)
 	}
 	peer, found := s.peers.GetByRouteID(routeID)
 	if !found {

@@ -27,6 +27,7 @@ import (
 	"tungo/internal/protocol/servicepacket"
 	transportaddr "tungo/internal/transport"
 	transport "tungo/internal/transport/tcp"
+	udptransport "tungo/internal/transport/udp"
 	transportws "tungo/internal/transport/ws"
 )
 
@@ -167,23 +168,45 @@ func connectionTestWSHandler(t *testing.T, ctx context.Context, handle func(net.
 }
 
 // A single peer is sufficient for these local UDP handshake fixtures.
+// Like the server's registration queue, Read assembles datagrams tagged
+// DatagramKindFragment into a whole message and passes others through.
 type connectionTestUDPConn struct {
 	*net.UDPConn
-	peer  *net.UDPAddr
-	first []byte
+	peer      *net.UDPAddr
+	first     []byte
+	assembler udptransport.Assembler
 }
 
 func (c *connectionTestUDPConn) Read(p []byte) (int, error) {
+	for {
+		datagram, err := c.readDatagram()
+		if err != nil {
+			return 0, err
+		}
+		if len(datagram) == 0 || datagram[0] != udptransport.DatagramKindFragment {
+			return copy(p, datagram), nil
+		}
+		msg, done, err := c.assembler.Assemble(datagram[1:])
+		if err != nil || !done {
+			continue
+		}
+		return copy(p, msg), nil
+	}
+}
+
+func (c *connectionTestUDPConn) readDatagram() ([]byte, error) {
 	if c.first != nil {
-		n := copy(p, c.first)
+		datagram := c.first
 		c.first = nil
-		return n, nil
+		return datagram, nil
 	}
-	n, peer, err := c.ReadFromUDP(p)
-	if err == nil {
-		c.peer = peer
+	buf := make([]byte, settings.DefaultEthernetMTU+chacha20.UDPOverhead)
+	n, peer, err := c.ReadFromUDP(buf)
+	if err != nil {
+		return nil, err
 	}
-	return n, err
+	c.peer = peer
+	return buf[:n], nil
 }
 
 func (c *connectionTestUDPConn) RemoteAddr() net.Addr { return c.peer }
@@ -1057,6 +1080,60 @@ func TestConnect_DNSFailureStillTriesExplicitAddress(t *testing.T) {
 				t.Fatal("failed attempts returned session state")
 			}
 		})
+	}
+}
+
+// msg1 travels as tagged fragments, but the session must get the plain conn:
+// tunnel datagrams go out whole, never through the fragmenting handshake conn.
+func TestConnect_UDPSessionDatagramsAreNotFragmented(t *testing.T) {
+	s := connectionTestSettings("127.0.0.1", 0, settings.UDP)
+	configuration, handshake := connectionTestHandshake(t, s)
+	handshakeDatagrams := make(chan int, 1)
+	sessionDatagram := make(chan []byte, 1)
+	port := connectionTestListen(t, settings.UDP, "127.0.0.1", 0, func(conn net.Conn) {
+		udpConn := conn.(*connectionTestUDPConn)
+		fragmented := udpConn.first[0] == udptransport.DatagramKindFragment
+		if _, err := handshake.ServerSideHandshake(udpConn); err != nil {
+			t.Errorf("server handshake: %v", err)
+			return
+		}
+		if !fragmented {
+			t.Error("msg1 was not sent as tagged fragments")
+		}
+		handshakeDatagrams <- 1
+		buf := make([]byte, settings.DefaultEthernetMTU)
+		n, _, err := udpConn.ReadFromUDP(buf) // raw: bypass test assembly
+		if err != nil {
+			t.Errorf("read session datagram: %v", err)
+			return
+		}
+		sessionDatagram <- buf[:n]
+	})
+	configuration.UDPSettings.Port = port
+	client := connectionTestClient(t, configuration)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	conn, _, _, err := client.connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	if _, ok := conn.(*udptransport.FragmentedConn); ok {
+		t.Fatal("connect returned the fragmenting handshake conn as the session transport")
+	}
+	<-handshakeDatagrams
+
+	if _, err := conn.Write([]byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-sessionDatagram:
+		if string(got) != "ping" {
+			t.Fatalf("session datagram = %x, want %x as is", got, "ping")
+		}
+	case <-ctx.Done():
+		t.Fatal("session datagram did not arrive")
 	}
 }
 
