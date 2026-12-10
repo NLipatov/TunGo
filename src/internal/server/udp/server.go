@@ -249,6 +249,17 @@ func (s *Server) handleService(peer *session.Peer, carrierEpoch uint16, plaintex
 			return true, s.handleRekey(peer, carrierEpoch, plaintext)
 		case servicepacket.Ping:
 			return true, s.sendService(peer, servicepacket.Pong, nil)
+		case servicepacket.Fragment:
+			assembled, done, err := peer.AssembleFragment(plaintext[servicepacket.HeaderLen:])
+			if err != nil || !done {
+				return true, nil
+			}
+			// Fragments carry only service packets: data packets are never fragmented,
+			// and nested fragmentation is not allowed.
+			if kind, ok := servicepacket.Parse(assembled); !ok || kind == servicepacket.Fragment {
+				return true, nil
+			}
+			return s.handleService(peer, carrierEpoch, assembled)
 		}
 		return true, nil
 	}
