@@ -405,10 +405,11 @@ func TestHandleTransport_RekeyAckAfterDoubleInit_CompletesOriginalHandshake(t *t
 	}
 	cancel()  // stop tun handler loop
 	<-doneTun // ensure exit
-	if len(writer.data) < 2 {
-		t.Fatalf("expected at least two RekeyInit packets, got %d", len(writer.data))
+	inits := assembleSentServicePackets(t, writer.data)
+	if len(inits) < 2 {
+		t.Fatalf("expected at least two RekeyInit packets, got %d", len(inits))
 	}
-	if !bytes.Equal(writer.data[0][udpPayloadOffset:], writer.data[1][udpPayloadOffset:]) {
+	if !bytes.Equal(inits[0], inits[1]) {
 		t.Fatal("msg1 differs across RekeyInit retries")
 	}
 

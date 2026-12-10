@@ -23,9 +23,9 @@ import (
 	"tungo/internal/protocol/chacha20/udp"
 	"tungo/internal/protocol/noise"
 	"tungo/internal/protocol/rekey"
-	tcpTransport "tungo/internal/transport/tcp"
-	udpTransport "tungo/internal/transport/udp"
-	wsTransport "tungo/internal/transport/ws"
+	tcptransport "tungo/internal/transport/tcp"
+	udptransport "tungo/internal/transport/udp"
+	wstransport "tungo/internal/transport/ws"
 	"unicode/utf8"
 
 	"github.com/coder/websocket"
@@ -96,7 +96,7 @@ func (c *Client) connect(
 				// payload that crosses any IPv6 path unfragmented, so the handshake sends it
 				// as tagged fragments. Only the handshake uses this wrapper; the session gets
 				// the plain conn.
-				udpTransport.NewFragmentedConn(conn),
+				udptransport.NewFragmentedConn(conn),
 				active.Protocol,
 			)
 			if err != nil {
@@ -262,8 +262,8 @@ func dialTCP(
 		_ = tcp.SetKeepAlivePeriod(30 * time.Second)
 	}
 
-	conn = tcpTransport.WithReadDeadline(conn, settings.PingRestartTimeout)
-	return tcpTransport.NewFramedConn(
+	conn = tcptransport.WithReadDeadline(conn, settings.PingRestartTimeout)
+	return tcptransport.NewFramedConn(
 		conn,
 		settings.DefaultEthernetMTU+chacha20.TCPOverhead,
 	)
@@ -416,8 +416,8 @@ func dialWS(
 		return nil, err
 	}
 
-	wrapped, wrapErr := tcpTransport.NewFramedConn(
-		tcpTransport.WithReadDeadline(wsTransport.NewConn(connCtx, conn, nil, remoteAddr), settings.PingRestartTimeout),
+	wrapped, wrapErr := tcptransport.NewFramedConn(
+		tcptransport.WithReadDeadline(wstransport.NewConn(connCtx, conn, nil, remoteAddr), settings.PingRestartTimeout),
 		settings.DefaultEthernetMTU+chacha20.TCPOverhead,
 	)
 	if wrapErr != nil {
