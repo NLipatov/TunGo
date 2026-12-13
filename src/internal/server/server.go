@@ -198,6 +198,7 @@ func (s *Server) newTCPTunnel(
 			)
 		},
 		workerSettings.IPv4Subnet, workerSettings.IPv6Subnet,
+		workerSettings.MTU,
 	)
 	return server, nil
 }
@@ -242,6 +243,7 @@ func (s *Server) newWSTunnel(
 			)
 		},
 		workerSettings.IPv4Subnet, workerSettings.IPv6Subnet,
+		workerSettings.MTU,
 	)
 	return server, nil
 }

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"tungo/internal/config/settings"
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/chacha20/rekey"
 	"tungo/internal/protocol/keys"
@@ -44,9 +45,11 @@ func TestServer_ServeClientReadError(t *testing.T) {
 			server := &Server{
 				ctx:   t.Context(),
 				peers: peers,
+				mtu:   settings.DefaultEthernetMTU,
 				registrar: newRegistrar(
 					hf.NewHandshake, cf.FromHandshake, peers,
 					netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{},
+					settings.DefaultEthernetMTU,
 				),
 			}
 			conn := &tcpRegConn{
@@ -146,7 +149,7 @@ func TestServer_RunTunRoutesPacketDirectlyToPeer(t *testing.T) {
 	peer := session.NewPeer(&plaintextCrypto{}, nil, internal, netip.MustParseAddrPort("192.0.2.1:1"), sender)
 	peers := session.NewRepository()
 	peers.Add(peer)
-	server := &Server{ctx: context.Background(), tun: tun, peers: peers}
+	server := &Server{ctx: context.Background(), tun: tun, peers: peers, mtu: settings.DefaultEthernetMTU}
 
 	if err := server.runTun(); err != io.EOF {
 		t.Fatalf("RunTun error = %v, want EOF", err)
@@ -166,7 +169,7 @@ func TestServer_RunTunRoutesPacketDirectlyToPeer(t *testing.T) {
 func TestServer_RunTunKeepsPeerWhenSendQueueIsFull(t *testing.T) {
 	internal := netip.MustParseAddr("10.0.0.2")
 	tun := &onePacketTun{packet: ipv4Packet(netip.MustParseAddr("1.1.1.1"), internal)}
-	sender := newPeerSender(newRecordingWriteCloser(), &plaintextCrypto{})
+	sender := newPeerSender(newRecordingWriteCloser(), &plaintextCrypto{}, settings.DefaultEthernetMTU)
 	for range cap(sender.dataq) {
 		if err := sender.Send([]byte("x")); err != nil {
 			t.Fatal(err)
@@ -175,7 +178,7 @@ func TestServer_RunTunKeepsPeerWhenSendQueueIsFull(t *testing.T) {
 	peer := session.NewPeer(&plaintextCrypto{}, nil, internal, netip.MustParseAddrPort("192.0.2.1:1"), sender)
 	peers := session.NewRepository()
 	peers.Add(peer)
-	server := &Server{ctx: context.Background(), tun: tun, peers: peers}
+	server := &Server{ctx: context.Background(), tun: tun, peers: peers, mtu: settings.DefaultEthernetMTU}
 
 	if err := server.runTun(); err != io.EOF {
 		t.Fatalf("RunTun error = %v, want EOF", err)
@@ -213,7 +216,7 @@ func TestServer_HandleFrameDecryptsAuthorizesAndWritesTun(t *testing.T) {
 	)
 	tun := &onePacketTun{}
 	server := &Server{tun: tun}
-	sender := newPeerSender(newRecordingWriteCloser(), &plaintextCrypto{})
+	sender := newPeerSender(newRecordingWriteCloser(), &plaintextCrypto{}, settings.DefaultEthernetMTU)
 	frame := make([]byte, chacha20.TCPEpochPrefixSize+16)
 
 	if err := server.handleFrame(peer, sender, frame); err != nil {

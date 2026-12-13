@@ -52,6 +52,7 @@ type registrar struct {
 	sessionManager  tcpRegistrationRepo
 	interfaceSubnet netip.Prefix
 	ipv6Subnet      netip.Prefix
+	mtu             int
 }
 
 type tcpRegistrationRepo interface {
@@ -66,6 +67,7 @@ func newRegistrar(
 	sessionManager tcpRegistrationRepo,
 	interfaceSubnet netip.Prefix,
 	ipv6Subnet netip.Prefix,
+	mtu int,
 ) *registrar {
 	return &registrar{
 		newHandshake:    newHandshake,
@@ -73,6 +75,7 @@ func newRegistrar(
 		sessionManager:  sessionManager,
 		interfaceSubnet: interfaceSubnet,
 		ipv6Subnet:      ipv6Subnet,
+		mtu:             mtu,
 	}
 }
 
@@ -101,7 +104,7 @@ func (r *registrar) registerClient(conn net.Conn) (*session.Peer, *peerSender, i
 	// Wrap with read deadline so the server detects dead clients at the
 	// application level (no data within ServerIdleTimeout → connection closed).
 	deadlineConn := transport.WithReadDeadline(conn, settings.ServerIdleTimeout)
-	framingAdapter, fErr := transport.NewFramedConn(deadlineConn, settings.DefaultEthernetMTU+chacha20.TCPOverhead)
+	framingAdapter, fErr := transport.NewFramedConn(deadlineConn, r.mtu+chacha20.TCPOverhead)
 	if fErr != nil {
 		_ = conn.Close() // Prevent socket leak on framing adapter failure
 		return nil, nil, nil, fErr
@@ -171,7 +174,7 @@ func (r *registrar) registerClient(conn net.Conn) (*session.Peer, *peerSender, i
 		}
 	}
 
-	sender := newPeerSender(deadlineConn, cryptoSession)
+	sender := newPeerSender(deadlineConn, cryptoSession, r.mtu)
 	go sender.processSendQueue()
 	peer := session.NewPeerWithAuth(
 		cryptoSession, rekeyCoordinator, internalIP, tcpAddr.AddrPort(), clientPubKey, allowedIPs, sender,

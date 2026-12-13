@@ -8,9 +8,6 @@ import (
 	"net"
 	"net/netip"
 
-	"golang.org/x/crypto/chacha20poly1305"
-
-	"tungo/internal/config/settings"
 	"tungo/internal/protocol/chacha20"
 	tcpcrypto "tungo/internal/protocol/chacha20/tcp"
 	"tungo/internal/protocol/ip"
@@ -28,6 +25,7 @@ type Server struct {
 	peers     *session.Repository
 	registrar *registrar
 	deriver   keys.DefaultKeyDeriver
+	mtu       int
 }
 
 func New(
@@ -38,10 +36,12 @@ func New(
 	newHandshake func() *noise.IKHandshake,
 	ipv4Subnet netip.Prefix,
 	ipv6Subnet netip.Prefix,
+	mtu int,
 ) *Server {
 	return &Server{
 		ctx: ctx, tun: tun, listener: listener,
 		peers: peers,
+		mtu:   mtu,
 		registrar: newRegistrar(
 			func() handshake { return newHandshake() },
 			func(material chacha20.KeyMaterial, isServer bool) (chacha20.Crypto, epochController, error) {
@@ -50,6 +50,7 @@ func New(
 			peers,
 			ipv4Subnet,
 			ipv6Subnet,
+			mtu,
 		),
 	}
 }
@@ -101,21 +102,20 @@ func (s *Server) serveClient(conn net.Conn) {
 		_ = transport.Close()
 		slog.Info("client disconnected", "peer", peer.ExternalAddrPort())
 	}()
-
-	var frame [settings.DefaultEthernetMTU + chacha20.TCPOverhead]byte
-
+	// A frame is an IP packet of at most MTU bytes plus chacha20.TCPOverhead.
+	buffer := make([]byte, s.mtu+chacha20.TCPOverhead)
 	for {
 		if s.ctx.Err() != nil {
 			return
 		}
-		n, err := transport.Read(frame[:])
+		n, err := transport.Read(buffer)
 		if err != nil {
 			if !errors.Is(err, io.EOF) {
 				slog.Warn("failed to read from client", "err", err)
 			}
 			return
 		}
-		err = s.handleFrame(peer, sender, frame[:n])
+		err = s.handleFrame(peer, sender, buffer[:n])
 		if errors.Is(err, session.ErrPeerClosed) {
 			return
 		}
@@ -126,8 +126,13 @@ func (s *Server) serveClient(conn net.Conn) {
 	}
 }
 
-func (s *Server) handleFrame(peer *session.Peer, sender *peerSender, frame []byte) error {
-	if len(frame) < chacha20.TCPEpochPrefixSize+chacha20poly1305.Overhead || len(frame) > settings.DefaultEthernetMTU+chacha20.TCPOverhead {
+func (s *Server) handleFrame(
+	peer *session.Peer,
+	sender *peerSender,
+	frame []byte,
+) error {
+	if len(frame) < chacha20.TCPOverhead ||
+		len(frame) > s.mtu+chacha20.TCPOverhead {
 		return nil
 	}
 	plaintext, epoch, err := peer.Decrypt(frame)
@@ -149,12 +154,13 @@ func (s *Server) handleFrame(peer *session.Peer, sender *peerSender, frame []byt
 }
 
 func (s *Server) runTun() error {
-	var frame [settings.DefaultEthernetMTU]byte
+	// TUN yields IP packets of at most MTU bytes.
+	buffer := make([]byte, s.mtu)
 	for {
 		if s.ctx.Err() != nil {
 			return nil
 		}
-		n, err := s.tun.Read(frame[:])
+		n, err := s.tun.Read(buffer)
 		if err != nil {
 			if temporary, ok := err.(interface{ Temporary() bool }); ok && temporary.Temporary() {
 				continue
@@ -164,7 +170,7 @@ func (s *Server) runTun() error {
 		if n == 0 {
 			continue
 		}
-		destination, ok := ip.ExtractDestIP(frame[:n])
+		destination, ok := ip.ExtractDestIP(buffer[:n])
 		if !ok {
 			continue
 		}
@@ -172,7 +178,7 @@ func (s *Server) runTun() error {
 		if err != nil {
 			continue
 		}
-		err = peer.Send(frame[:n])
+		err = peer.Send(buffer[:n])
 		switch {
 		case err == nil:
 		case errors.Is(err, session.ErrPeerClosed):
