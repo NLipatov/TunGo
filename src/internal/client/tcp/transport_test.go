@@ -91,7 +91,7 @@ func newTestTransportHandler(
 		egress = discardEgress{}
 	}
 	// The rekey session is a required dependency; the fake ignores whatever a test leaves unset.
-	return newTransportHandler(ctx, reader, writer, crypto, testTransportRekey{epoch: epoch, ack: ack}, egress)
+	return newTransportHandler(ctx, reader, writer, crypto, testTransportRekey{epoch: epoch, ack: ack}, egress, settings.DefaultEthernetMTU)
 }
 
 // discardEgress is a sender for tests that do not inspect outgoing packets.
@@ -613,5 +613,43 @@ func TestTransportHandler_Pong_Consumed(t *testing.T) {
 	// Pong is consumed silently; handler continues to next read which is EOF.
 	if err := h.HandleTransport(); err != io.EOF {
 		t.Fatalf("want io.EOF after Pong, got %v", err)
+	}
+}
+
+// transportDecryptRecorder records the frame sizes passed to Decrypt.
+type transportDecryptRecorder struct {
+	TransportHandlerMockCrypto
+	sizes []int
+}
+
+func (m *transportDecryptRecorder) Decrypt(frame []byte) ([]byte, uint16, error) {
+	m.sizes = append(m.sizes, len(frame))
+	return m.TransportHandlerMockCrypto.Decrypt(frame)
+}
+
+// A full-size frame for the configured MTU reaches Decrypt whole: the read
+// buffer follows the MTU instead of a fixed constant.
+func TestTransportHandler_FullSizeFrameFollowsMTU(t *testing.T) {
+	const mtu = settings.MaximumMTU
+	frame := make([]byte, mtu+chacha20.TCPOverhead)
+	crypto := &transportDecryptRecorder{TransportHandlerMockCrypto: TransportHandlerMockCrypto{decOut: []byte{9}}}
+	h := newTransportHandler(context.Background(),
+		rdr(
+			struct {
+				data []byte
+				err  error
+			}{frame, nil},
+			struct {
+				data []byte
+				err  error
+			}{nil, io.EOF},
+		),
+		&TransportHandlerMockWriter{}, crypto, testTransportRekey{}, discardEgress{}, mtu)
+
+	if err := h.HandleTransport(); err != io.EOF {
+		t.Fatalf("want io.EOF, got %v", err)
+	}
+	if len(crypto.sizes) != 1 || crypto.sizes[0] != len(frame) {
+		t.Fatalf("decrypted frame sizes = %v, want [%d]", crypto.sizes, len(frame))
 	}
 }

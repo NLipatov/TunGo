@@ -233,7 +233,7 @@ func TestWrite_ExceedsFrameCap(t *testing.T) {
 	capv := 10
 	a, _ := NewFramedConn(mock, capv)
 
-	if _, err := a.Write(make([]byte, 11)); !errors.Is(err, ErrFrameCapExceeded) {
+	if _, err := a.Write(make([]byte, 11)); !errors.Is(err, ErrMaxFrameSizeExceeded) {
 		t.Fatalf("expected ErrFrameCapExceeded, got %v", err)
 	}
 }
@@ -244,7 +244,7 @@ func TestWrite_ExceedsU16ByPayloadLen(t *testing.T) {
 	capv := math.MaxUint16
 	a, _ := NewFramedConn(mock, capv)
 
-	if _, err := a.Write(make([]byte, math.MaxUint16+1)); !errors.Is(err, ErrFrameCapExceeded) {
+	if _, err := a.Write(make([]byte, math.MaxUint16+1)); !errors.Is(err, ErrMaxFrameSizeExceeded) {
 		t.Fatalf("expected ErrFrameCapExceeded, got %v", err)
 	}
 }
@@ -349,7 +349,7 @@ func TestRead_ExceedsFrameCap_NoDrain(t *testing.T) {
 	capv := 2
 	a, _ := NewFramedConn(mock, capv)
 
-	if _, err := a.Read(make([]byte, 3)); !errors.Is(err, ErrFrameCapExceeded) {
+	if _, err := a.Read(make([]byte, 3)); !errors.Is(err, ErrMaxFrameSizeExceeded) {
 		t.Fatalf("expected ErrFrameCapExceeded, got %v", err)
 	}
 	// Contract: adapter does NOT drain payload on error; caller must close.

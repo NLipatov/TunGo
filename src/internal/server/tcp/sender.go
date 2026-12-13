@@ -39,7 +39,7 @@ type peerSender struct {
 	closeOnce     sync.Once
 	err           error
 	bufferPool    sync.Pool
-	frameCap      int
+	maxFrameSize  int
 }
 
 func newPeerSender(
@@ -49,18 +49,18 @@ func newPeerSender(
 	},
 	mtu int,
 ) *peerSender {
-	frameCap := mtu + chacha20.TCPOverhead
+	maxFrameSize := mtu + chacha20.TCPOverhead
 	return &peerSender{
-		writeCloser: writeCloser,
-		crypto:      crypto,
-		controlq:    make(chan controlSendTask, 4),
-		dataq:       make(chan dataSendTask, 1024),
-		closing:     make(chan struct{}),
-		done:        make(chan struct{}),
-		frameCap:    frameCap,
+		writeCloser:  writeCloser,
+		crypto:       crypto,
+		controlq:     make(chan controlSendTask, 4),
+		dataq:        make(chan dataSendTask, 1024),
+		closing:      make(chan struct{}),
+		done:         make(chan struct{}),
+		maxFrameSize: maxFrameSize,
 		bufferPool: sync.Pool{
 			New: func() any {
-				buffer := make([]byte, frameCap)
+				buffer := make([]byte, maxFrameSize)
 				return &buffer
 			},
 		},
@@ -68,7 +68,7 @@ func newPeerSender(
 }
 
 func (p *peerSender) Send(plaintext []byte) error {
-	if len(plaintext)+chacha20.TCPOverhead > p.frameCap {
+	if len(plaintext)+chacha20.TCPOverhead > p.maxFrameSize {
 		return io.ErrShortBuffer
 	}
 	select {
@@ -93,7 +93,7 @@ func (p *peerSender) Send(plaintext []byte) error {
 }
 
 func (p *peerSender) SendControl(plaintext []byte, after func()) error {
-	if len(plaintext)+chacha20.TCPOverhead > p.frameCap {
+	if len(plaintext)+chacha20.TCPOverhead > p.maxFrameSize {
 		return io.ErrShortBuffer
 	}
 	select {
@@ -179,7 +179,7 @@ func (p *peerSender) sendBatch(batch []byte, task dataSendTask) error {
 	p.bufferPool.Put(task.data)
 	for err == nil &&
 		!drain &&
-		len(batch)+transport.LengthPrefix+p.frameCap <= cap(batch) {
+		len(batch)+transport.LengthPrefix+p.maxFrameSize <= cap(batch) {
 		select {
 		case task = <-p.dataq:
 			batch, err = p.appendFrame(batch, (*task.data)[:task.n])

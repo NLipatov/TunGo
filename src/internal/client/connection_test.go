@@ -395,7 +395,7 @@ func TestDialTCP_Success(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	adapter, err := dialTCP(ctx, ap.String())
+	adapter, err := dialTCP(ctx, ap.String(), settings.DefaultEthernetMTU)
 	if err != nil {
 		t.Fatalf("dialTCP failed: %v", err)
 	}
@@ -416,7 +416,7 @@ func TestDialTCP_Refused(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 
-	adapter, err := dialTCP(ctx, ap.String())
+	adapter, err := dialTCP(ctx, ap.String(), settings.DefaultEthernetMTU)
 	if err == nil {
 		_ = adapter.Close()
 		t.Fatalf("expected error dialing to closed port")
@@ -448,7 +448,7 @@ func TestDialWS_Success(t *testing.T) {
 	host, port, shutdown := ConnectionFactoryMockWSServer(t)
 	defer shutdown()
 
-	adapter, err := dialWS(context.Background(), context.Background(), "ws", net.JoinHostPort(host, port), "")
+	adapter, err := dialWS(context.Background(), context.Background(), "ws", net.JoinHostPort(host, port), "", settings.DefaultEthernetMTU)
 	if err != nil {
 		t.Fatalf("dialWS failed: %v", err)
 	}
@@ -466,7 +466,7 @@ func TestDialWS_Success_DomainEndpointHasRemoteAddr(t *testing.T) {
 	_, port, shutdown := ConnectionFactoryMockWSServer(t)
 	defer shutdown()
 
-	adapter, err := dialWS(context.Background(), context.Background(), "ws", net.JoinHostPort("localhost", port), "")
+	adapter, err := dialWS(context.Background(), context.Background(), "ws", net.JoinHostPort("localhost", port), "", settings.DefaultEthernetMTU)
 	if err != nil {
 		t.Fatalf("dialWS failed: %v", err)
 	}
@@ -482,7 +482,7 @@ func TestDialWS_Success_DomainEndpointHasRemoteAddr(t *testing.T) {
 func TestDialWS_Error_NoServer(t *testing.T) {
 	t.Parallel()
 	// Use a port with no WS server
-	adapter, err := dialWS(context.Background(), context.Background(), "ws", net.JoinHostPort("127.0.0.1", "1"), "")
+	adapter, err := dialWS(context.Background(), context.Background(), "ws", net.JoinHostPort("127.0.0.1", "1"), "", settings.DefaultEthernetMTU)
 	if err == nil {
 		_ = adapter.Close()
 		t.Fatalf("expected error when no WS server is listening")
@@ -675,7 +675,7 @@ func TestDialErrorBranches(t *testing.T) {
 	defer cancel()
 
 	t.Run("dialTCP error", func(t *testing.T) {
-		_, err := dialTCP(ctx, "127.0.0.1:1")
+		_, err := dialTCP(ctx, "127.0.0.1:1", settings.DefaultEthernetMTU)
 		if err == nil {
 			t.Fatal("expected dialTCP error")
 		}
@@ -693,7 +693,7 @@ func TestDialErrorBranches(t *testing.T) {
 	})
 
 	t.Run("dialWS error", func(t *testing.T) {
-		_, err := dialWS(ctx, context.Background(), "ws", net.JoinHostPort("127.0.0.1", "1"), "")
+		_, err := dialWS(ctx, context.Background(), "ws", net.JoinHostPort("127.0.0.1", "1"), "", settings.DefaultEthernetMTU)
 		if err == nil {
 			t.Fatal("expected dialWS error")
 		}

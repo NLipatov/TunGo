@@ -10,15 +10,13 @@ import (
 	"sync"
 )
 
-const (
-	LengthPrefix = 2
-)
+const LengthPrefix = 2
 
 // framedConn serializes calls to Write. Concurrent reads, or adapters that do
 // not support simultaneous Read and Write, still require external synchronization.
 type framedConn struct {
 	net.Conn
-	frameCap int
+	maxFrameSize int
 
 	writeMu     sync.Mutex
 	writeBuffer []byte
@@ -31,22 +29,22 @@ type framedConn struct {
 
 func NewFramedConn(
 	conn net.Conn,
-	frameCap int,
+	maxFrameSize int,
 ) (*framedConn, error) {
 	if conn == nil {
 		return nil, fmt.Errorf("adapter must not be nil")
 	}
-	if frameCap <= 0 {
+	if maxFrameSize <= 0 {
 		return nil, fmt.Errorf("frame cap must be > 0")
 	}
-	if frameCap > math.MaxUint16 {
-		return nil, fmt.Errorf("frame cap %d exceeds u16 transport cap %d", frameCap, math.MaxUint16)
+	if maxFrameSize > math.MaxUint16 {
+		return nil, fmt.Errorf("max frame size %d exceeds u16 transport cap %d", maxFrameSize, math.MaxUint16)
 	}
 	return &framedConn{
-		Conn:        conn,
-		frameCap:    frameCap,
-		writeBuffer: make([]byte, LengthPrefix+frameCap),
-		bufReader:   bufio.NewReader(conn),
+		Conn:         conn,
+		maxFrameSize: maxFrameSize,
+		writeBuffer:  make([]byte, LengthPrefix+maxFrameSize),
+		bufReader:    bufio.NewReader(conn),
 	}, nil
 }
 
@@ -58,10 +56,9 @@ func (f *framedConn) Write(data []byte) (int, error) {
 	if len(data) == 0 {
 		return 0, ErrZeroLengthFrame
 	}
-	if len(data) > f.frameCap {
-		return 0, ErrFrameCapExceeded
+	if len(data) > f.maxFrameSize {
+		return 0, ErrMaxFrameSizeExceeded
 	}
-
 	f.writeMu.Lock()
 	defer f.writeMu.Unlock()
 
@@ -98,8 +95,8 @@ func (f *framedConn) Read(buffer []byte) (int, error) {
 	if length == 0 {
 		return 0, ErrZeroLengthFrame
 	}
-	if length > f.frameCap {
-		return 0, ErrFrameCapExceeded
+	if length > f.maxFrameSize {
+		return 0, ErrMaxFrameSizeExceeded
 	}
 	if length > len(buffer) {
 		return 0, io.ErrShortBuffer

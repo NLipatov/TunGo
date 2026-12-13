@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"tungo/internal/client/packetsender"
+	"tungo/internal/config/settings"
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/chacha20/rekey"
 	tunnelrekey "tungo/internal/protocol/rekey"
@@ -115,7 +116,7 @@ func TestTunHandler_ContextDone(t *testing.T) {
 	cancel() // canceled before entering the loop
 
 	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
-	h := newTunHandler(ctx, rdr(), mockEgress(io.Discard, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl), nil)
+	h := newTunHandler(ctx, rdr(), mockEgress(io.Discard, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl), nil, settings.DefaultEthernetMTU)
 	if err := h.HandleTun(); err != nil {
 		t.Fatalf("want nil, got %v", err)
 	}
@@ -130,7 +131,7 @@ func TestTunHandler_EOF(t *testing.T) {
 		}{nil, io.EOF}),
 		mockEgress(io.Discard, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl),
 
-		nil)
+		nil, settings.DefaultEthernetMTU)
 
 	if err := h.HandleTun(); err != io.EOF {
 		t.Fatalf("want io.EOF, got %v", err)
@@ -147,7 +148,7 @@ func TestTunHandler_ReadError(t *testing.T) {
 		}{nil, readErr}),
 		mockEgress(io.Discard, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl),
 
-		nil)
+		nil, settings.DefaultEthernetMTU)
 
 	if err := h.HandleTun(); !errors.Is(err, readErr) {
 		t.Fatalf("want read error, got %v", err)
@@ -166,7 +167,7 @@ func TestTunHandler_EncryptError(t *testing.T) {
 		),
 		mockEgress(io.Discard, &TunHandlerMockCrypto{err: encErr}), newTestRekeyCoordinator(ctrl),
 
-		nil)
+		nil, settings.DefaultEthernetMTU)
 
 	if err := h.HandleTun(); !errors.Is(err, encErr) {
 		t.Fatalf("want encrypt error, got %v", err)
@@ -184,7 +185,7 @@ func TestTunHandler_WriteError(t *testing.T) {
 		}{[]byte{9, 9}, nil}),
 		mockEgress(w, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl),
 
-		nil)
+		nil, settings.DefaultEthernetMTU)
 
 	if err := h.HandleTun(); !errors.Is(err, wErr) {
 		t.Fatalf("want write error, got %v", err)
@@ -211,7 +212,7 @@ func TestTunHandler_HappyPath_SinglePacket_ThenEOF(t *testing.T) {
 		),
 		mockEgress(w, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl),
 
-		nil)
+		nil, settings.DefaultEthernetMTU)
 
 	if err := h.HandleTun(); err != io.EOF {
 		t.Fatalf("want io.EOF, got %v", err)
@@ -235,7 +236,7 @@ func TestTunHandler_ReadError_WhenContextCanceled_ReturnsNil(t *testing.T) {
 		}{nil, readErr}),
 		mockEgress(io.Discard, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl),
 
-		nil)
+		nil, settings.DefaultEthernetMTU)
 
 	// When ctx is canceled, the read error path should return nil.
 	if err := h.HandleTun(); err != nil {
@@ -259,7 +260,7 @@ func TestTunHandler_RekeyInitSentAfterPayload(t *testing.T) {
 		),
 		mockEgress(w, &TunHandlerMockCrypto{}), newDueTestRekeyCoordinator(ctrl),
 
-		nil)
+		nil, settings.DefaultEthernetMTU)
 
 	th := h
 
@@ -288,7 +289,7 @@ func TestTunHandler_RekeyInitSendError_Continues(t *testing.T) {
 		),
 		mockEgress(io.Discard, &TunHandlerMockCrypto{}), newDueTestRekeyCoordinator(ctrl),
 
-		nil)
+		nil, settings.DefaultEthernetMTU)
 
 	th := h
 
@@ -336,7 +337,7 @@ func TestTunHandler_RekeyInitPrepareError_Continues(t *testing.T) {
 		),
 		mockEgress(mockW, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl),
 
-		nil)
+		nil, settings.DefaultEthernetMTU)
 
 	th := h
 	th.rekeyInit = tunnelrekey.NewClientRekeyCoordinator(
@@ -372,7 +373,7 @@ func TestTunHandler_ZeroLengthPayload_ThenEOF(t *testing.T) {
 		),
 		mockEgress(w, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl),
 
-		nil)
+		nil, settings.DefaultEthernetMTU)
 
 	if err := h.HandleTun(); err != io.EOF {
 		t.Fatalf("want io.EOF, got %v", err)
@@ -409,7 +410,7 @@ func TestTunHandler_ReadError_ContextCanceledDuringRead(t *testing.T) {
 		&tunBlockingReader{ctx: ctx},
 		mockEgress(io.Discard, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl),
 
-		nil)
+		nil, settings.DefaultEthernetMTU)
 
 	done := make(chan error, 1)
 	go func() { done <- h.HandleTun() }()
@@ -452,12 +453,37 @@ func TestTunHandler_SourceFilter_DropsNonVPN(t *testing.T) {
 		),
 		mockEgress(w, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl),
 
-		allowed)
+		allowed, settings.DefaultEthernetMTU)
 
 	if err := h.HandleTun(); err != io.EOF {
 		t.Fatalf("want io.EOF, got %v", err)
 	}
 	if w.writes != 1 {
 		t.Fatalf("writes=%d, want 1 (LAN packet should be dropped)", w.writes)
+	}
+}
+
+// tunReadSizeRecorder records the size of the buffer HandleTun reads into.
+type tunReadSizeRecorder struct{ sizes []int }
+
+func (r *tunReadSizeRecorder) Read(p []byte) (int, error) {
+	r.sizes = append(r.sizes, len(p))
+	return 0, io.EOF
+}
+
+// The TUN read buffer follows the configured MTU, not a fixed constant.
+func TestTunHandler_ReadBufferFollowsMTU(t *testing.T) {
+	for _, mtu := range []int{settings.DefaultMTU, settings.DefaultEthernetMTU, settings.MaximumMTU} {
+		reader := &tunReadSizeRecorder{}
+		ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
+		h := newTunHandler(context.Background(), reader,
+			mockEgress(io.Discard, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl), nil, mtu)
+
+		if err := h.HandleTun(); err != io.EOF {
+			t.Fatalf("mtu %d: want io.EOF, got %v", mtu, err)
+		}
+		if len(reader.sizes) != 1 || reader.sizes[0] != mtu {
+			t.Fatalf("mtu %d: read buffer sizes = %v, want [%d]", mtu, reader.sizes, mtu)
+		}
 	}
 }

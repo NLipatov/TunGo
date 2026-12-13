@@ -32,10 +32,11 @@ func New(
 	crypto chacha20.Crypto,
 	rekey rekeySession,
 	allowedSources map[netip.Addr]struct{},
+	mtu int,
 ) *Client {
 	outbound := packetsender.New(transport, crypto)
-	tunHandler := newTunHandler(ctx, tun, outbound, rekey, allowedSources)
-	transportHandler := newTransportHandler(ctx, transport, tun, crypto, rekey, outbound)
+	tunHandler := newTunHandler(ctx, tun, outbound, rekey, allowedSources, mtu)
+	transportHandler := newTransportHandler(ctx, transport, tun, crypto, rekey, outbound, mtu)
 
 	return &Client{
 		ctx:       ctx,

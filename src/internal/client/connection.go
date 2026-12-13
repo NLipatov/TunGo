@@ -62,7 +62,7 @@ func (c *Client) connect(
 			connectCtx, cancel := context.WithDeadline(ctx, deadline)
 			defer cancel()
 			endpoint := net.JoinHostPort(host, strconv.Itoa(active.TCPSettings.Port))
-			conn, err := dialTCP(connectCtx, endpoint)
+			conn, err := dialTCP(connectCtx, endpoint, active.TCPSettings.MTU)
 			if err != nil {
 				errs = append(errs, fmt.Errorf("unable to establish a TCP connection: %w", err))
 				continue
@@ -125,7 +125,14 @@ func (c *Client) connect(
 			connectCtx, cancel := context.WithDeadline(ctx, deadline)
 			defer cancel()
 			endpoint := net.JoinHostPort(host, strconv.Itoa(active.WSSettings.Port))
-			conn, err := dialWS(connectCtx, ctx, scheme, endpoint, active.WSSettings.Server.Domain)
+			conn, err := dialWS(
+				connectCtx,
+				ctx,
+				scheme,
+				endpoint,
+				active.WSSettings.Server.Domain,
+				active.WSSettings.MTU,
+			)
 			if err != nil {
 				errs = append(errs, err)
 				continue
@@ -250,6 +257,7 @@ func (c *Client) handshake(
 func dialTCP(
 	ctx context.Context,
 	endpoint string,
+	mtu int,
 ) (net.Conn, error) {
 	dialer := &net.Dialer{}
 	conn, err := dialer.DialContext(ctx, "tcp", endpoint)
@@ -266,7 +274,7 @@ func dialTCP(
 	conn = tcptransport.WithReadDeadline(conn, settings.PingRestartTimeout)
 	return tcptransport.NewFramedConn(
 		conn,
-		settings.DefaultEthernetMTU+chacha20.TCPOverhead,
+		mtu+chacha20.TCPOverhead,
 	)
 }
 
@@ -285,6 +293,7 @@ func dialUDP(
 func dialWS(
 	establishCtx, connCtx context.Context,
 	scheme, endpoint, serverName string,
+	mtu int,
 ) (net.Conn, error) {
 	webSocketURL := fmt.Sprintf("%s://%s/ws", scheme, endpoint)
 	identityEndpoint := endpoint
@@ -419,7 +428,7 @@ func dialWS(
 
 	wrapped, wrapErr := tcptransport.NewFramedConn(
 		tcptransport.WithReadDeadline(wstransport.NewConn(connCtx, conn, nil, remoteAddr), settings.PingRestartTimeout),
-		settings.DefaultEthernetMTU+chacha20.TCPOverhead,
+		mtu+chacha20.TCPOverhead,
 	)
 	if wrapErr != nil {
 		_ = conn.Close(websocket.StatusInternalError, "adapter wrap failed")

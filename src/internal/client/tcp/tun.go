@@ -7,7 +7,6 @@ import (
 	"net/netip"
 	"time"
 
-	"tungo/internal/config/settings"
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/ip"
 )
@@ -17,12 +16,12 @@ type rekeyInitiator interface {
 }
 
 type tunHandler struct {
-	ctx              context.Context
-	reader           io.Reader // abstraction over TUN device
-	egress           sender
-	rekeyInit        rekeyInitiator
-	allowedSources   map[netip.Addr]struct{}
-	controlPacketBuf [settings.DefaultEthernetMTU + chacha20.TCPOverhead]byte
+	ctx            context.Context
+	reader         io.Reader // abstraction over TUN device
+	egress         sender
+	rekeyInit      rekeyInitiator
+	allowedSources map[netip.Addr]struct{}
+	mtu            int
 }
 
 func newTunHandler(ctx context.Context,
@@ -30,6 +29,7 @@ func newTunHandler(ctx context.Context,
 	egress sender,
 	rekeyInit rekeyInitiator,
 	allowedSources map[netip.Addr]struct{},
+	mtu int,
 ) *tunHandler {
 	return &tunHandler{
 		ctx:            ctx,
@@ -37,14 +37,14 @@ func newTunHandler(ctx context.Context,
 		egress:         egress,
 		rekeyInit:      rekeyInit,
 		allowedSources: allowedSources,
+		mtu:            mtu,
 	}
 }
 
 func (t *tunHandler) HandleTun() error {
 	// Buffer layout: [2B epoch reserved][plaintext up to MTU][16B AEAD tag capacity]
-	var buffer [settings.DefaultEthernetMTU + chacha20.TCPOverhead]byte
-	payload := buffer[chacha20.TCPEpochPrefixSize : settings.DefaultEthernetMTU+chacha20.TCPEpochPrefixSize]
-
+	buffer := make([]byte, t.mtu+chacha20.TCPOverhead)
+	payload := buffer[chacha20.TCPEpochPrefixSize : t.mtu+chacha20.TCPEpochPrefixSize]
 	for {
 		select {
 		case <-t.ctx.Done():
@@ -69,19 +69,15 @@ func (t *tunHandler) HandleTun() error {
 				return err
 			}
 
-			if t.rekeyInit != nil {
-				now := time.Now().UTC()
-				dst := t.controlPacketBuf[chacha20.TCPEpochPrefixSize : chacha20.TCPEpochPrefixSize+settings.DefaultEthernetMTU]
-				servicePayload, ok, err := t.rekeyInit.MaybeBuildRekeyInit(now, dst)
-				if err != nil {
-					slog.Warn("failed to prepare rekey init", "err", err)
-					continue
-				}
-				if ok {
-					spWithPrefix := t.controlPacketBuf[:chacha20.TCPEpochPrefixSize+len(servicePayload)]
-					if err := t.egress.Send(spWithPrefix); err != nil {
-						slog.Warn("failed to send rekey init", "err", err)
-					}
+			servicePayload, ok, err := t.rekeyInit.MaybeBuildRekeyInit(time.Now().UTC(), payload)
+			if err != nil {
+				slog.Warn("failed to prepare rekey init", "err", err)
+				continue
+			}
+			if ok {
+				spWithPrefix := buffer[:chacha20.TCPEpochPrefixSize+len(servicePayload)]
+				if err := t.egress.Send(spWithPrefix); err != nil {
+					slog.Warn("failed to send rekey init", "err", err)
 				}
 			}
 		}
