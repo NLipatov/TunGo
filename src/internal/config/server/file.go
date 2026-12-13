@@ -13,15 +13,18 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-
 	"tungo/internal/config/internal/configpath"
+	"tungo/internal/protocol"
 
+	noiselib "github.com/flynn/noise"
 	"golang.org/x/crypto/curve25519"
 )
 
 const (
 	publicKeyEnvVar              = "X25519_PUBLIC_KEY"
 	privateKeyEnvVar             = "X25519_PRIVATE_KEY"
+	publicMLKEM1024KeyEnvVar     = "MLKEM1024_PUBLIC_KEY"
+	privateMLKEM1024KeyEnvVar    = "MLKEM1024_PRIVATE_KEY"
 	tempConfigurationFilePattern = ".server_configuration-*.json"
 )
 
@@ -50,7 +53,14 @@ func (f *File) Prepare() error {
 	if err := f.createDefaultIfNotExist(); err != nil {
 		return err
 	}
-	return f.ensureKeys()
+	var errs []error
+	if err := f.ensureKeys(); err != nil {
+		errs = append(errs, err)
+	}
+	if err := f.ensureMLKEMKeys(); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
 }
 
 // createDefaultIfNotExist writes the default configuration when no file exists.
@@ -252,6 +262,57 @@ func (f *File) ensureKeys() error {
 	return nil
 }
 
+func (f *File) ensureMLKEMKeys() error {
+	configuration, err := f.Read()
+	if err != nil {
+		return err
+	}
+	if len(configuration.MLKEMPublicKey) != 0 || len(configuration.MLKEMPrivateKey) != 0 {
+		return validateMLKEM1024KeyPair(configuration.MLKEMPublicKey, configuration.MLKEMPrivateKey)
+	}
+	keypair, source, err := configuredOrGeneratedMLKEMKeys()
+	if err != nil {
+		return err
+	}
+	defer clear(keypair.Public)
+	defer clear(keypair.Private)
+	if err := validateMLKEM1024KeyPair(keypair.Public, keypair.Private); err != nil {
+		return err
+	}
+	configuration.MLKEMPublicKey = append([]byte(nil), keypair.Public...)
+	configuration.MLKEMPrivateKey = append([]byte(nil), keypair.Private...)
+	if err := f.replace(*configuration); err != nil {
+		return err
+	}
+	slog.Info("server ML-KEM 1024 key pair saved", "source", source)
+	return nil
+}
+
+func configuredOrGeneratedMLKEMKeys() (noiselib.DHKey, string, error) {
+	publicValue := os.Getenv(publicMLKEM1024KeyEnvVar)
+	privateValue := os.Getenv(privateMLKEM1024KeyEnvVar)
+	if publicValue != "" && privateValue != "" {
+		public, publicErr := base64.StdEncoding.DecodeString(publicValue)
+		private, privateErr := base64.StdEncoding.DecodeString(privateValue)
+		if publicErr == nil &&
+			privateErr == nil &&
+			len(public) == protocol.MLKEM1024PublicKeyLength &&
+			len(private) == protocol.MLKEM1024PrivateKeyLength {
+			return noiselib.DHKey{
+				Public:  public,
+				Private: private,
+			}, "environment", nil
+		}
+		clear(public)
+		clear(private)
+	}
+	keypair, err := noiselib.MLKEM1024.GenerateKeypair()
+	if err != nil {
+		return noiselib.DHKey{}, "", err
+	}
+	return keypair, "generated", nil
+}
+
 // configuredOrGeneratedKeys returns configured X25519 keys when both environment values decode
 // to 32-byte keys; otherwise, it generates a valid key pair. It also reports the key source.
 func configuredOrGeneratedKeys() ([]byte, []byte, string, error) {
@@ -292,6 +353,18 @@ func validateX25519KeyPair(public, private []byte) error {
 	return nil
 }
 
+func validateMLKEM1024KeyPair(public, private []byte) error {
+	keypair, err := noiselib.MLKEM1024.KeypairFromPrivate(private)
+	if err != nil {
+		return fmt.Errorf("invalid server ML-KEM-1024 private key: %w", err)
+	}
+	defer clear(keypair.Private)
+	if !bytes.Equal(public, keypair.Public) {
+		return fmt.Errorf("server ML-KEM-1024 public key does not match private key")
+	}
+	return nil
+}
+
 // Peers returns copies of the allowed peers. Without a configuration file there are no peers yet.
 func (f *File) Peers() ([]AllowedPeer, error) {
 	configuration, err := f.Read()
@@ -301,16 +374,7 @@ func (f *File) Peers() ([]AllowedPeer, error) {
 	if err != nil {
 		return nil, err
 	}
-	peers := make([]AllowedPeer, len(configuration.AllowedPeers))
-	for i, peer := range configuration.AllowedPeers {
-		peers[i] = AllowedPeer{
-			Name:      peer.Name,
-			PublicKey: append([]byte(nil), peer.PublicKey...),
-			Enabled:   peer.Enabled,
-			ClientID:  peer.ClientID,
-		}
-	}
-	return peers, nil
+	return configuration.AllowedPeers, nil
 }
 
 func (f *File) SetPeerEnabled(clientID int, enabled bool) error {

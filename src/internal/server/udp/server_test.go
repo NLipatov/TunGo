@@ -66,7 +66,7 @@ var noiseRekeyCases = []struct {
 	pattern noise.HandshakePattern
 }{
 	{"v2", servicepacket.RekeyInitV2, servicepacket.RekeyAckV2, noise.NoiseIK},
-	{"v3", servicepacket.RekeyInitV3, servicepacket.RekeyAckV3, noise.NoiseIKhfs},
+	{"v3", servicepacket.RekeyInitV3, servicepacket.RekeyAckV3, noise.NoiseIKnossPSK},
 }
 
 func (m *epochManager) StageEpoch(_, _ []byte) (uint16, error) {

@@ -1,9 +1,11 @@
 package server
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/netip"
 	"os"
@@ -13,8 +15,9 @@ import (
 	"tungo/internal/config/client"
 	"tungo/internal/config/internal/splits"
 	"tungo/internal/config/settings"
-	"tungo/internal/protocol/keys"
 	"tungo/internal/transport/host"
+
+	noiselib "github.com/flynn/noise"
 )
 
 const (
@@ -45,13 +48,13 @@ func (f *File) GenerateClient() (GeneratedClient, error) {
 	if serverHost.IPv6 != "" {
 		ipv6SubnetsAdded = ensureIPv6Subnets(serverConfiguration)
 	}
-
 	clientID := serverConfiguration.ClientCounter + 1
-	publicKey, privateKey, err := (&keys.DefaultKeyDeriver{}).GenerateX25519KeyPair()
+	clientMLKEMKeyPair, err := noiselib.MLKEM1024.GenerateKeypair()
 	if err != nil {
 		return GeneratedClient{}, fmt.Errorf("failed to generate client keypair: %w", err)
 	}
-	defer clear(privateKey[:])
+	defer clear(clientMLKEMKeyPair.Public)
+	defer clear(clientMLKEMKeyPair.Private)
 
 	tcpSettings, err := deriveClientSettings(serverConfiguration.TCPSettings, serverHost, settings.TCP)
 	if err != nil {
@@ -65,17 +68,23 @@ func (f *File) GenerateClient() (GeneratedClient, error) {
 	if err != nil {
 		return GeneratedClient{}, fmt.Errorf("failed to derive ws settings: %w", err)
 	}
+	presharedKey := make([]byte, 32)
+	if _, err = io.ReadFull(rand.Reader, presharedKey); err != nil {
+		return GeneratedClient{}, fmt.Errorf("failed to generate psk: %w", err)
+	}
+	defer clear(presharedKey)
 	configuration := client.Configuration{
-		ClientID:         clientID,
-		TCPSettings:      tcpSettings,
-		UDPSettings:      udpSettings,
-		WSSettings:       wsSettings,
-		X25519PublicKey:  append([]byte(nil), serverConfiguration.X25519PublicKey...),
-		Protocol:         defaultProtocol(serverConfiguration),
-		ClientPublicKey:  append([]byte(nil), publicKey...),
-		ClientPrivateKey: append([]byte(nil), privateKey[:]...),
-		TunnelRoutesV4:   splits.FullTunnelV4(),
-		TunnelRoutesV6:   splits.FullTunnelV6(),
+		ClientID:              clientID,
+		TCPSettings:           tcpSettings,
+		UDPSettings:           udpSettings,
+		WSSettings:            wsSettings,
+		ClientMLKEMPublicKey:  clientMLKEMKeyPair.Public,
+		ClientMLKEMPrivateKey: clientMLKEMKeyPair.Private,
+		ServerMLKEMPublicKey:  serverConfiguration.MLKEMPublicKey,
+		PresharedKey:          append([]byte(nil), presharedKey...),
+		Protocol:              defaultProtocol(serverConfiguration),
+		TunnelRoutesV4:        splits.FullTunnelV4(),
+		TunnelRoutesV6:        splits.FullTunnelV6(),
 	}
 	data, err := json.MarshalIndent(configuration, "", "  ")
 	if err != nil {
@@ -91,10 +100,11 @@ func (f *File) GenerateClient() (GeneratedClient, error) {
 
 	serverConfiguration.ClientCounter = clientID
 	serverConfiguration.AllowedPeers = append(serverConfiguration.AllowedPeers, AllowedPeer{
-		Name:      fmt.Sprintf("client-%d", clientID),
-		PublicKey: append([]byte(nil), publicKey...),
-		Enabled:   true,
-		ClientID:  clientID,
+		ClientID:       clientID,
+		Name:           fmt.Sprintf("client-%d", clientID),
+		MLKEMPublicKey: append([]byte(nil), clientMLKEMKeyPair.Public...),
+		PresharedKey:   append([]byte(nil), presharedKey...),
+		Enabled:        true,
 	})
 	if err := f.replace(*serverConfiguration); err != nil {
 		registrationErr := fmt.Errorf("failed to register client: %w", err)

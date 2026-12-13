@@ -8,13 +8,15 @@ import (
 	"testing"
 	"time"
 
+	serverconfig "tungo/internal/config/server"
+	"tungo/internal/protocol"
 	"tungo/internal/protocol/chacha20/rekey"
 	"tungo/internal/protocol/keys"
 	"tungo/internal/protocol/noise"
 	"tungo/internal/protocol/servicepacket"
 	transport "tungo/internal/transport/tcp"
 
-	noiselib "github.com/NLipatov/noise"
+	noiselib "github.com/flynn/noise"
 )
 
 type rekeyTestEpochManager struct {
@@ -22,9 +24,10 @@ type rekeyTestEpochManager struct {
 }
 
 type testPeer struct {
-	PublicKey []byte
-	Enabled   bool
-	ClientID  int
+	PublicKey    []byte
+	PresharedKey []byte
+	Enabled      bool
+	ClientID     int
 }
 
 type testPeers map[string]testPeer
@@ -37,9 +40,19 @@ func newTestAllowedPeers(peers []testPeer) testPeers {
 	return lookup
 }
 
-func (p testPeers) Lookup(publicKey []byte) (int, bool, bool) {
+// Lookup mirrors the server lookup: the key length tells the peer kind.
+func (p testPeers) Lookup(publicKey []byte) (serverconfig.AllowedPeer, bool) {
 	peer, found := p[string(publicKey)]
-	return peer.ClientID, peer.Enabled, found
+	if !found {
+		return serverconfig.AllowedPeer{}, false
+	}
+	allowed := serverconfig.AllowedPeer{PresharedKey: peer.PresharedKey, Enabled: peer.Enabled, ClientID: peer.ClientID}
+	if len(peer.PublicKey) == protocol.MLKEM1024PublicKeyLength {
+		allowed.MLKEMPublicKey = peer.PublicKey
+	} else {
+		allowed.X25519PublicKey = peer.PublicKey
+	}
+	return allowed, true
 }
 
 func (r *rekeyTestEpochManager) StageEpoch(_, _ []byte) (uint16, error) {
@@ -135,9 +148,9 @@ func TestServerRekeyCoordinator_Handle_Success(t *testing.T) {
 
 var legacyIKSuite = noiselib.NewCipherSuite(noiselib.DH25519, noiselib.CipherChaChaPoly, noiselib.HashSHA256)
 
-// legacyRekeyV2Client is the client side of a pre-IKhfs session: Noise IK
+// legacyRekeyV2Client is the client side of a pre-ML-KEM session: Noise IK
 // handshake advertising Rekey V2, then Rekey V2 as a Noise IK rehandshake.
-// New clients use IKhfs, so this stands in for old clients the server still supports.
+// New clients use IKnoss+psk2, so this stands in for old clients the server still supports.
 type legacyRekeyV2Client struct {
 	t         *testing.T
 	clientKP  noiselib.DHKey
@@ -207,11 +220,11 @@ func completeLegacyRekeyV2Handshake(
 	clientConn, serverConn := net.Pipe()
 	defer func() { _ = clientConn.Close() }()
 	defer func() { _ = serverConn.Close() }()
-	clientTransport, err := transport.NewFramedConn(clientConn, 2048)
+	clientTransport, err := transport.NewFramedConn(clientConn, 8192)
 	if err != nil {
 		t.Fatal(err)
 	}
-	serverTransport, err := transport.NewFramedConn(serverConn, 2048)
+	serverTransport, err := transport.NewFramedConn(serverConn, 8192)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -242,20 +255,32 @@ func completeLegacyRekeyV2Handshake(
 	return client, c2s, s2c
 }
 
-func newTestServerHandshake(t *testing.T, serverPub, serverPriv, clientPub []byte) *noise.IKHandshake {
+// newTestServerHandshake returns a server holding the given X25519 pair and
+// ML-KEM pair, which accepts peer.
+func newTestServerHandshake(t *testing.T, x25519, mlkem noiselib.DHKey, peer testPeer) *noise.IKHandshake {
 	t.Helper()
 	cookies, err := noise.NewCookieManager()
 	if err != nil {
 		t.Fatal(err)
 	}
 	return noise.NewIKHandshakeServer(
-		serverPub,
-		serverPriv,
-		newTestAllowedPeers([]testPeer{{PublicKey: clientPub, Enabled: true, ClientID: 1}}),
+		mlkem.Public,
+		mlkem.Private,
+		x25519.Public,
+		x25519.Private,
+		newTestAllowedPeers([]testPeer{peer}),
 		cookies,
 		noise.NewLoadMonitor(noise.DefaultLoadThreshold),
-		noise.NewReplayGuard(),
 	)
+}
+
+func generateTestMLKEMKeyPair(t *testing.T) noiselib.DHKey {
+	t.Helper()
+	kp, err := noiselib.MLKEM1024.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return kp
 }
 
 func generateTestKeyPair(t *testing.T) ([]byte, []byte) {
@@ -272,7 +297,11 @@ func TestRekeyV2_LegacyClient(t *testing.T) {
 	crypto := &keys.DefaultKeyDeriver{}
 	serverPub, serverPriv := generateTestKeyPair(t)
 	clientPub, clientPriv := generateTestKeyPair(t)
-	serverHandshake := newTestServerHandshake(t, serverPub, serverPriv, clientPub)
+	serverHandshake := newTestServerHandshake(t,
+		noiselib.DHKey{Private: serverPriv, Public: serverPub},
+		generateTestMLKEMKeyPair(t),
+		testPeer{PublicKey: clientPub, Enabled: true, ClientID: 1},
+	)
 	legacyClient, initialC2S, initialS2C := completeLegacyRekeyV2Handshake(
 		t,
 		serverHandshake,
@@ -323,22 +352,28 @@ func TestRekeyV2_LegacyClient(t *testing.T) {
 	}
 }
 
-// completeIKhfsHandshake runs the primary IKhfs handshake and returns both sides.
-func completeIKhfsHandshake(t *testing.T) (client, server *noise.IKHandshake) {
+// completeKEMHandshake runs the primary IKnoss+psk2 handshake and returns both sides.
+func completeKEMHandshake(t *testing.T) (client, server *noise.IKHandshake) {
 	t.Helper()
 	serverPub, serverPriv := generateTestKeyPair(t)
-	clientPub, clientPriv := generateTestKeyPair(t)
-	server = newTestServerHandshake(t, serverPub, serverPriv, clientPub)
-	client = noise.NewIKHandshakeClient(clientPub, clientPriv, serverPub)
+	serverMLKEM := generateTestMLKEMKeyPair(t)
+	clientMLKEM := generateTestMLKEMKeyPair(t)
+	psk := bytes.Repeat([]byte{7}, protocol.PresharedKeyLength)
+	server = newTestServerHandshake(t,
+		noiselib.DHKey{Private: serverPriv, Public: serverPub},
+		serverMLKEM,
+		testPeer{PublicKey: clientMLKEM.Public, PresharedKey: psk, Enabled: true, ClientID: 1},
+	)
+	client = noise.NewIKHandshakeClient(clientMLKEM.Public, clientMLKEM.Private, psk, serverMLKEM.Public)
 
 	clientConn, serverConn := net.Pipe()
 	defer func() { _ = clientConn.Close() }()
 	defer func() { _ = serverConn.Close() }()
-	clientTransport, err := transport.NewFramedConn(clientConn, 2048)
+	clientTransport, err := transport.NewFramedConn(clientConn, 8192)
 	if err != nil {
 		t.Fatal(err)
 	}
-	serverTransport, err := transport.NewFramedConn(serverConn, 2048)
+	serverTransport, err := transport.NewFramedConn(serverConn, 8192)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -348,18 +383,18 @@ func completeIKhfsHandshake(t *testing.T) (client, server *noise.IKHandshake) {
 		serverResult <- handshakeErr
 	}()
 	if err := client.ClientSideHandshake(clientTransport); err != nil {
-		t.Fatalf("client IKhfs handshake: %v", err)
+		t.Fatalf("client KEM handshake: %v", err)
 	}
 	if err := <-serverResult; err != nil {
-		t.Fatalf("server IKhfs handshake: %v", err)
+		t.Fatalf("server KEM handshake: %v", err)
 	}
 	return client, server
 }
 
-// New IKhfs clients negotiate nothing in the handshake and rekey with V3.
+// New KEM clients negotiate nothing in the handshake and rekey with V3.
 func TestRekeyV3_EndToEnd(t *testing.T) {
 	crypto := &keys.DefaultKeyDeriver{}
-	clientHandshake, serverHandshake := completeIKhfsHandshake(t)
+	clientHandshake, serverHandshake := completeKEMHandshake(t)
 	initialC2S := clientHandshake.KeyClientToServer()
 	initialS2C := clientHandshake.KeyServerToClient()
 
@@ -369,7 +404,8 @@ func TestRekeyV3_EndToEnd(t *testing.T) {
 	clientCoordinator := NewClientRekeyCoordinator(clientController, time.Millisecond, time.Now().Add(-time.Second), clientHandshake)
 	serverCoordinator := NewServerRekeyCoordinator(serverController, serverHandshake)
 
-	init, ok, err := clientCoordinator.MaybeBuildRekeyInit(time.Now(), make([]byte, 1500))
+	// An ML-KEM RekeyInitV3 is ~4.7 KB, larger than one MTU.
+	init, ok, err := clientCoordinator.MaybeBuildRekeyInit(time.Now(), make([]byte, 8192))
 	if err != nil || !ok {
 		t.Fatalf("build RekeyInitV3: ok=%v err=%v", ok, err)
 	}
@@ -424,7 +460,7 @@ func TestServerRekeyCoordinator_AcceptsAnyKnownKind(t *testing.T) {
 		pattern noise.HandshakePattern
 	}{
 		{servicepacket.RekeyInitV2, servicepacket.RekeyAckV2, noise.NoiseIK},
-		{servicepacket.RekeyInitV3, servicepacket.RekeyAckV3, noise.NoiseIKhfs},
+		{servicepacket.RekeyInitV3, servicepacket.RekeyAckV3, noise.NoiseIKnossPSK},
 	} {
 		fsm := rekey.NewStateMachine(&rekeyTestEpochManager{}, make([]byte, 32), make([]byte, 32))
 		init := append(make([]byte, serviceHeaderLen), "noise-msg1"...)

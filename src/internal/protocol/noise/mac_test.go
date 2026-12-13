@@ -150,15 +150,15 @@ func TestMACs_DomainSeparatedByPattern(t *testing.T) {
 	cookie[0] = 7
 
 	ikMAC1 := ComputeMAC1(msg1, serverPubKey, NoiseIK)
-	if bytes.Equal(ikMAC1, ComputeMAC1(msg1, serverPubKey, NoiseIKhfs)) {
+	if bytes.Equal(ikMAC1, ComputeMAC1(msg1, serverPubKey, NoiseIKnossPSK)) {
 		t.Fatal("MAC1 must differ between handshake patterns")
 	}
-	if VerifyMAC1(msg1, ikMAC1, serverPubKey, NoiseIKhfs) {
-		t.Fatal("an IK MAC1 must not verify as IKhfs")
+	if VerifyMAC1(msg1, ikMAC1, serverPubKey, NoiseIKnossPSK) {
+		t.Fatal("an IK MAC1 must not verify as IKnoss+psk2")
 	}
 
 	ikMAC2 := ComputeMAC2(msg1, ikMAC1, cookie, NoiseIK)
-	if VerifyMAC2(msg1, ikMAC1, ikMAC2, cookie, NoiseIKhfs) {
-		t.Fatal("an IK MAC2 must not verify as IKhfs")
+	if VerifyMAC2(msg1, ikMAC1, ikMAC2, cookie, NoiseIKnossPSK) {
+		t.Fatal("an IK MAC2 must not verify as IKnoss+psk2")
 	}
 }

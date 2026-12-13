@@ -32,7 +32,7 @@ func (*failingEpochManager) StageEpoch(_, _ []byte) (uint16, error) {
 func (*failingEpochManager) PromoteSendEpoch(uint16)   {}
 func (*failingEpochManager) RetirePreviousEpoch() bool { return true }
 
-// fakeV3Initiator stands in for the Noise IKhfs initiator. Every StartRekeyV3
+// fakeV3Initiator stands in for the Noise IKnoss+psk2 initiator. Every StartRekeyV3
 // returns a distinct msg1, so a restarted handshake is visible to the test.
 type fakeV3Initiator struct {
 	startErr  error

@@ -12,12 +12,15 @@ import (
 	"time"
 
 	serverconfig "tungo/internal/config/server"
+	"tungo/internal/protocol"
 	udpcrypto "tungo/internal/protocol/chacha20/udp"
 	"tungo/internal/protocol/keys"
 	"tungo/internal/protocol/noise"
 	"tungo/internal/protocol/servicepacket"
 	"tungo/internal/server/session"
 	serverudp "tungo/internal/server/udp"
+
+	noiselib "github.com/flynn/noise"
 )
 
 // Loopback clients address secondary local IPs so that a wildcard socket's
@@ -31,11 +34,16 @@ func TestUDPRepliesUseRequestDestination(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	clientPub, clientPriv, err := deriver.GenerateX25519KeyPair()
+	serverMLKEM, err := noiselib.MLKEM1024.GenerateKeypair()
 	if err != nil {
 		t.Fatal(err)
 	}
-	allowed := newAllowedPeers([]serverconfig.AllowedPeer{{PublicKey: clientPub, Enabled: true, ClientID: 1}})
+	clientMLKEM, err := noiselib.MLKEM1024.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	psk := bytes.Repeat([]byte{7}, protocol.PresharedKeyLength)
+	allowed := newAllowedPeers([]serverconfig.AllowedPeer{{MLKEMPublicKey: clientMLKEM.Public, PresharedKey: psk, Enabled: true, ClientID: 1}})
 	for _, tc := range []struct {
 		name, network, bind string
 		target              netip.Addr
@@ -76,12 +84,11 @@ func TestUDPRepliesUseRequestDestination(t *testing.T) {
 				t.Fatal(err)
 			}
 			repo := session.NewRepository()
-			replayGuard := noise.NewReplayGuard()
 			srv, err := serverudp.New(ctx, struct {
 				io.Reader
 				io.Writer
 			}{tunReader, io.Discard}, listener, repo, func() *noise.IKHandshake {
-				return noise.NewIKHandshakeServer(serverPub, serverPriv[:], allowed, cookies, noise.NewLoadMonitor(noise.DefaultLoadThreshold), replayGuard)
+				return noise.NewIKHandshakeServer(serverMLKEM.Public, serverMLKEM.Private, serverPub, serverPriv[:], allowed, cookies, noise.NewLoadMonitor(noise.DefaultLoadThreshold))
 			}, netip.MustParsePrefix("10.0.1.0/24"), netip.Prefix{})
 			if err != nil {
 				cancel()
@@ -119,7 +126,7 @@ func TestUDPRepliesUseRequestDestination(t *testing.T) {
 				return conn
 			}
 			client := dial()
-			handshake := noise.NewIKHandshakeClient(clientPub, clientPriv[:], serverPub)
+			handshake := noise.NewIKHandshakeClient(clientMLKEM.Public, clientMLKEM.Private, psk, serverMLKEM.Public)
 			if err := handshake.ClientSideHandshake(client); err != nil {
 				t.Fatalf("handshake with %s: %v", destination, err)
 			}

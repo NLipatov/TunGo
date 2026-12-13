@@ -4,15 +4,11 @@ import (
 	"sync/atomic"
 
 	serverconfig "tungo/internal/config/server"
+	"tungo/internal/protocol"
 )
 
 type allowedPeers struct {
-	peers atomic.Pointer[map[string]allowedPeer]
-}
-
-type allowedPeer struct {
-	enabled  bool
-	clientID int
+	peers atomic.Pointer[map[string]serverconfig.AllowedPeer]
 }
 
 func newAllowedPeers(peers []serverconfig.AllowedPeer) *allowedPeers {
@@ -21,25 +17,26 @@ func newAllowedPeers(peers []serverconfig.AllowedPeer) *allowedPeers {
 	return lookup
 }
 
-func (a *allowedPeers) Lookup(publicKey []byte) (int, bool, bool) {
+func (a *allowedPeers) Lookup(pubKey []byte) (serverconfig.AllowedPeer, bool) {
 	peers := a.peers.Load()
 	if peers == nil {
-		return 0, false, false
+		return serverconfig.AllowedPeer{}, false
 	}
-	peer, ok := (*peers)[string(publicKey)]
+	peer, ok := (*peers)[string(pubKey)]
 	if !ok {
-		return 0, false, false
+		return serverconfig.AllowedPeer{}, false
 	}
-	return peer.clientID, peer.enabled, true
+	return peer, true
 }
 
 func (a *allowedPeers) Update(peers []serverconfig.AllowedPeer) {
-	byPublicKey := make(map[string]allowedPeer, len(peers))
+	m := make(map[string]serverconfig.AllowedPeer, len(peers))
 	for _, peer := range peers {
-		byPublicKey[string(peer.PublicKey)] = allowedPeer{
-			enabled:  peer.Enabled,
-			clientID: peer.ClientID,
+		if len(peer.MLKEMPublicKey) == protocol.MLKEM1024PublicKeyLength {
+			m[string(peer.MLKEMPublicKey)] = peer
+		} else if len(peer.X25519PublicKey) == protocol.X25519PublicKeyLength {
+			m[string(peer.X25519PublicKey)] = peer
 		}
 	}
-	a.peers.Store(&byPublicKey)
+	a.peers.Store(&m)
 }

@@ -17,7 +17,7 @@ import (
 const (
 	FragmentHeaderSize       = 3 // id, cur, total
 	MaxFragments             = 16
-	MaxFragmentedMessageSize = 1536
+	MaxFragmentedMessageSize = 1024 * 5 // 5KB
 )
 
 var (

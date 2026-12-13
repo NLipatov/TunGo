@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-var supportedPatterns = []HandshakePattern{NoiseIK, NoiseIKhfs}
+var supportedPatterns = []HandshakePattern{NoiseIK, NoiseIKnossPSK}
 
 func TestSealMsg1_Layout(t *testing.T) {
 	serverPub := testServerPubKey(1)
@@ -42,10 +42,10 @@ func TestSealMsg1_Layout(t *testing.T) {
 func TestSealMsg1_WithoutCookie_MAC2Random(t *testing.T) {
 	serverPub := testServerPubKey(1)
 	msg1 := testNoiseMsg()
-	mac1 := ComputeMAC1(msg1, serverPub, NoiseIKhfs)
+	mac1 := ComputeMAC1(msg1, serverPub, NoiseIKnossPSK)
 
-	first := sealMsg1(msg1, serverPub, nil, NoiseIKhfs)
-	second := sealMsg1(msg1, serverPub, nil, NoiseIKhfs)
+	first := sealMsg1(msg1, serverPub, nil, NoiseIKnossPSK)
+	second := sealMsg1(msg1, serverPub, nil, NoiseIKnossPSK)
 	firstMAC2 := first[len(first)-MAC2Size:]
 	secondMAC2 := second[len(second)-MAC2Size:]
 
@@ -55,7 +55,7 @@ func TestSealMsg1_WithoutCookie_MAC2Random(t *testing.T) {
 	if bytes.Equal(firstMAC2, secondMAC2) {
 		t.Fatal("MAC2 without a cookie must be random per message")
 	}
-	if bytes.Equal(firstMAC2, ComputeMAC2(msg1, mac1, nil, NoiseIKhfs)) {
+	if bytes.Equal(firstMAC2, ComputeMAC2(msg1, mac1, nil, NoiseIKnossPSK)) {
 		t.Fatal("MAC2 without a cookie must not be computed from an empty cookie")
 	}
 }
@@ -67,7 +67,7 @@ func TestUnsealMsg1_RoundTrip(t *testing.T) {
 
 	for _, pattern := range supportedPatterns {
 		msg1 := testNoiseMsg()
-		env, err := unsealMsg1(sealMsg1(msg1, serverPub, cookie, pattern), serverPub)
+		env, err := unsealMsg1(sealMsg1(msg1, serverPub, cookie, pattern), serverPub, pattern)
 		if err != nil {
 			t.Fatalf("pattern %d: unexpected error: %v", pattern, err)
 		}
@@ -89,43 +89,32 @@ func TestUnsealMsg1_InvalidMAC1(t *testing.T) {
 
 	t.Run("wrong server key", func(t *testing.T) {
 		sealed := sealMsg1(msg1, serverPub, nil, NoiseIK)
-		if _, err := unsealMsg1(sealed, testServerPubKey(2)); err != ErrInvalidMAC1 {
+		if _, err := unsealMsg1(sealed, testServerPubKey(2), NoiseIK); err != ErrInvalidMAC1 {
 			t.Fatalf("expected ErrInvalidMAC1, got %v", err)
 		}
 	})
 	t.Run("corrupted msg1", func(t *testing.T) {
 		sealed := sealMsg1(msg1, serverPub, nil, NoiseIK)
 		sealed[patternSize]++
-		if _, err := unsealMsg1(sealed, serverPub); err != ErrInvalidMAC1 {
+		if _, err := unsealMsg1(sealed, serverPub, NoiseIK); err != ErrInvalidMAC1 {
 			t.Fatalf("expected ErrInvalidMAC1, got %v", err)
 		}
 	})
-	t.Run("pattern byte swapped", func(t *testing.T) {
+	t.Run("pattern relabeled", func(t *testing.T) {
 		// The pattern is bound into the MAC1 key, so relabeling breaks MAC1.
 		sealed := sealMsg1(msg1, serverPub, nil, NoiseIK)
-		sealed[0] = byte(NoiseIKhfs)
-		if _, err := unsealMsg1(sealed, serverPub); err != ErrInvalidMAC1 {
+		sealed[0] = byte(NoiseIKnossPSK)
+		if _, err := unsealMsg1(sealed, serverPub, NoiseIKnossPSK); err != ErrInvalidMAC1 {
 			t.Fatalf("expected ErrInvalidMAC1, got %v", err)
 		}
 	})
-}
-
-func TestUnsealMsg1_UnsupportedPattern(t *testing.T) {
-	for _, pattern := range []byte{0, 3, 99, 255} {
-		msg := make([]byte, minSealedMsg1Size)
-		msg[0] = pattern
-
-		if _, err := unsealMsg1(msg, testServerPubKey(1)); err != ErrUnsupportedHandshakePattern {
-			t.Fatalf("pattern %d: expected ErrUnsupportedHandshakePattern, got %v", pattern, err)
-		}
-	}
 }
 
 func TestUnsealMsg1_TooShort(t *testing.T) {
 	msg := make([]byte, minSealedMsg1Size-1)
 	msg[0] = byte(NoiseIK)
 
-	if _, err := unsealMsg1(msg, testServerPubKey(1)); err != ErrMsgTooShort {
+	if _, err := unsealMsg1(msg, testServerPubKey(1), NoiseIK); err != ErrMsgTooShort {
 		t.Fatalf("expected ErrMsgTooShort, got %v", err)
 	}
 }

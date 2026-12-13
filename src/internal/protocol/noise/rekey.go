@@ -4,13 +4,15 @@ import (
 	"bytes"
 	"fmt"
 
-	noiselib "github.com/NLipatov/noise"
+	serverconfig "tungo/internal/config/server"
+
+	noiselib "github.com/flynn/noise"
 )
 
 // StartRekeyV3 writes the IKhfs msg1 of an in-tunnel rehandshake bound to
 // prologue and keeps the initiator state until FinishRekeyV3.
 func (h *IKHandshake) StartRekeyV3(prologue []byte) (msg1 []byte, err error) {
-	pattern := NoiseIKhfs
+	pattern := NoiseIKnossPSK
 	msg1, state, err := initiate(noiselib.DHKey{
 		Private: h.clientPrivKey,
 		Public:  h.clientPubKey,
@@ -18,6 +20,7 @@ func (h *IKHandshake) StartRekeyV3(prologue []byte) (msg1 []byte, err error) {
 		h.peerPubKey,
 		prologue,
 		nil, // ts is only sent in the initial handshake; the tunnel AEAD already rejects rekey replays
+		h.psk,
 		pattern,
 	)
 	if err != nil {
@@ -35,26 +38,30 @@ func (h *IKHandshake) RespondRekey(prologue, msg1 []byte, pattern HandshakePatte
 	s2c []byte,
 	err error,
 ) {
+	serverPubKey, serverPrivKey, err := h.staticKeyPair(pattern)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	outcome, err := respond(
 		noiselib.DHKey{
-			Private: h.serverPrivKey,
-			Public:  h.serverPubKey,
+			Public:  serverPubKey,
+			Private: serverPrivKey,
 		},
 		prologue,
 		msg1,
 		pattern,
-		func(peerStaticPub, payload []byte) (peerID int, reply []byte, err error) {
-			peerID, enabled, found := h.allowedPeers.Lookup(peerStaticPub)
+		func(peerStaticPub, payload []byte) (peer serverconfig.AllowedPeer, reply []byte, err error) {
+			peer, found := h.allowedPeers.Lookup(peerStaticPub)
 			if !found {
-				return 0, nil, ErrUnknownPeer
+				return serverconfig.AllowedPeer{}, nil, ErrUnknownPeer
 			}
-			if !enabled {
-				return 0, nil, ErrPeerDisabled
+			if !peer.Enabled {
+				return serverconfig.AllowedPeer{}, nil, ErrPeerDisabled
 			}
 			if !bytes.Equal(peerStaticPub, h.authenticatedClientPubKey) {
-				return 0, nil, ErrUnknownPeer
+				return serverconfig.AllowedPeer{}, nil, ErrUnknownPeer
 			}
-			return peerID, nil, nil
+			return peer, nil, nil
 		},
 	)
 	if err != nil {

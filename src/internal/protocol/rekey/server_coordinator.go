@@ -120,7 +120,7 @@ func (c *ServerRekeyCoordinator) Handle(
 		responseType = servicepacket.RekeyAckV2
 	case servicepacket.RekeyInitV3:
 		prologue := rekeyPrologue(c.controller, "tungo-rekey-v3")
-		body, c2s, s2c, err = c.rekey.RespondRekey(prologue[:], plaindata[serviceHeaderLen:], noise.NoiseIKhfs)
+		body, c2s, s2c, err = c.rekey.RespondRekey(prologue[:], plaindata[serviceHeaderLen:], noise.NoiseIKnossPSK)
 		responseType = servicepacket.RekeyAckV3
 	}
 	if err != nil {

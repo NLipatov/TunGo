@@ -33,11 +33,11 @@ var (
 	// This error MUST be returned to external clients to prevent information leakage.
 	ErrHandshakeFailed = errors.New("handshake failed")
 
-	// ErrStaleTimestamp indicates a replayed or reordered IKhfs msg1: its
-	// timestamp does not advance the newest one accepted for this client.
-	ErrStaleTimestamp = errors.New("stale timestamp")
+	// ErrMissingPSK indicates an initiator of a psk2 pattern without a preshared
+	// key. Pass 32 zero bytes when the client has no PSK configured.
+	ErrMissingPSK = errors.New("missing PSK")
 
-	// ErrInvalidTimestamp indicates an IKhfs msg1 payload that is not a
-	// well-formed timestamp.
-	ErrInvalidTimestamp = errors.New("invalid timestamp")
+	// ErrUnexpectedPSK indicates a preshared key or its placement for a pattern
+	// without psk, e.g. IK; it would silently turn the handshake into IKpsk.
+	ErrUnexpectedPSK = errors.New("unexpected PSK")
 )

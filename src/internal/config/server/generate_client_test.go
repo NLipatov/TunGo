@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/netip"
 	"os"
@@ -12,6 +13,9 @@ import (
 
 	clientconfig "tungo/internal/config/client"
 	"tungo/internal/config/settings"
+	"tungo/internal/protocol"
+
+	noiselib "github.com/flynn/noise"
 )
 
 func TestFileGenerateClient(t *testing.T) {
@@ -63,6 +67,28 @@ func TestFileGenerateClient(t *testing.T) {
 	}
 	if updated.ClientCounter != 1 || len(updated.AllowedPeers) != 1 || updated.AllowedPeers[0].ClientID != 1 {
 		t.Fatalf("server registration not persisted: %+v", updated)
+	}
+
+	// The client gets an ML-KEM identity and a PSK; the server registers the
+	// same public key and PSK and hands out its own ML-KEM public key.
+	peer := updated.AllowedPeers[0]
+	if len(peer.X25519PublicKey) != 0 {
+		t.Fatal("a new client must not be registered as an IK peer")
+	}
+	keypair, err := noiselib.MLKEM1024.KeypairFromPrivate(clientConfiguration.ClientMLKEMPrivateKey)
+	if err != nil {
+		t.Fatalf("client ML-KEM private key: %v", err)
+	}
+	if !bytes.Equal(keypair.Public, clientConfiguration.ClientMLKEMPublicKey) ||
+		!bytes.Equal(peer.MLKEMPublicKey, clientConfiguration.ClientMLKEMPublicKey) {
+		t.Fatal("client ML-KEM public key does not match its private key or the registered peer")
+	}
+	if len(clientConfiguration.PresharedKey) != protocol.PresharedKeyLength ||
+		!bytes.Equal(peer.PresharedKey, clientConfiguration.PresharedKey) {
+		t.Fatal("client and registered peer must share one 32-byte PSK")
+	}
+	if !bytes.Equal(clientConfiguration.ServerMLKEMPublicKey, updated.MLKEMPublicKey) {
+		t.Fatal("client must get the server ML-KEM public key")
 	}
 }
 

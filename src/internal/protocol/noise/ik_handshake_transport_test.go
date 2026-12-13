@@ -26,7 +26,7 @@ func TestIKHandshake_CookieBoundToTransportAddress(t *testing.T) {
 		t.Run(endpoint, func(t *testing.T) {
 			peer := netip.MustParseAddrPort(endpoint)
 			raw := &cookieCaptureConn{peer: net.TCPAddrFromAddrPort(peer)}
-			framed, err := tcptransport.NewFramedConn(tcptransport.WithReadDeadline(raw, time.Second), 2048)
+			framed, err := tcptransport.NewFramedConn(tcptransport.WithReadDeadline(raw, time.Second), testFrameCap)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -75,15 +75,15 @@ func checkTransportCookie(t *testing.T, conn HandshakeTransport, wantIP netip.Ad
 	}
 	load := NewLoadMonitor(1)
 	load.handshakesPerSecond.Store(2)
-	handshake := &IKHandshake{serverPubKey: bytes.Repeat([]byte{1}, 32), cookieManager: manager, loadMonitor: load}
-	env, err := unsealMsg1(sealMsg1(testNoiseMsg(), handshake.serverPubKey, nil, NoiseIK), handshake.serverPubKey)
+	handshake := &IKHandshake{serverX25519PubKey: bytes.Repeat([]byte{1}, 32), cookieManager: manager, loadMonitor: load}
+	env, err := unsealMsg1(sealMsg1(testNoiseMsg(), handshake.serverX25519PubKey, nil, NoiseIK), handshake.serverX25519PubKey, NoiseIK)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := handshake.enforceCookieIfNeeded(conn, env.msg1, env.mac1, env.mac2, env.pattern); !errors.Is(err, ErrCookieRequired) {
 		t.Fatalf("cookie challenge result = %v", err)
 	}
-	cookie, err := DecryptCookieReply(readReply(), ExtractClientEphemeral(env.msg1), handshake.serverPubKey, NoiseIK)
+	cookie, err := DecryptCookieReply(readReply(), ExtractClientEphemeral(env.msg1), handshake.serverX25519PubKey, NoiseIK)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +93,7 @@ func checkTransportCookie(t *testing.T, conn HandshakeTransport, wantIP netip.Ad
 	if acceptsCookie(manager, netip.MustParseAddr("203.0.113.99"), cookie) {
 		t.Fatal("cookie accepted for unrelated IP")
 	}
-	retry, err := unsealMsg1(sealMsg1(testNoiseMsg(), handshake.serverPubKey, cookie, NoiseIK), handshake.serverPubKey)
+	retry, err := unsealMsg1(sealMsg1(testNoiseMsg(), handshake.serverX25519PubKey, cookie, NoiseIK), handshake.serverX25519PubKey, NoiseIK)
 	if err != nil {
 		t.Fatal(err)
 	}

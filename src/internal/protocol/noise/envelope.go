@@ -42,22 +42,16 @@ func sealMsg1(msg1, serverPub, cookie []byte, pattern HandshakePattern) []byte {
 	return payload
 }
 
-func unsealMsg1(sealedMsg1, serverPub []byte) (msg1Envelope, error) {
+func unsealMsg1(sealedMsg1, serverPublicKey []byte, pattern HandshakePattern) (msg1Envelope, error) {
 	if len(sealedMsg1) < minSealedMsg1Size {
 		return msg1Envelope{}, ErrMsgTooShort
-	}
-	pattern := HandshakePattern(sealedMsg1[0])
-	switch pattern {
-	case NoiseIK, NoiseIKhfs:
-	default:
-		return msg1Envelope{}, ErrUnsupportedHandshakePattern
 	}
 	// cut off the pattern header
 	sealedMsg1 = sealedMsg1[patternSize:]
 	msg1Len := len(sealedMsg1) - MAC1Size - MAC2Size
 	msg1 := sealedMsg1[:msg1Len]
 	mac1 := sealedMsg1[msg1Len : msg1Len+MAC1Size]
-	if !VerifyMAC1(msg1, mac1, serverPub, pattern) {
+	if !VerifyMAC1(msg1, mac1, serverPublicKey, pattern) {
 		return msg1Envelope{}, ErrInvalidMAC1
 	}
 	mac2 := sealedMsg1[msg1Len+MAC1Size : msg1Len+MAC1Size+MAC2Size]

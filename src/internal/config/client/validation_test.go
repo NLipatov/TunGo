@@ -1,10 +1,12 @@
 package client
 
 import (
+	"encoding/json"
 	"net/netip"
 	"strings"
 	"testing"
 	"tungo/internal/config/settings"
+	"tungo/internal/protocol"
 )
 
 func TestValidate_AllowsIPv6OnlyActiveSettings(t *testing.T) {
@@ -46,11 +48,12 @@ func TestValidate_FailsWhenNoIPv4AndNoIPv6Subnet(t *testing.T) {
 func validClientConfiguration(t *testing.T) Configuration {
 	t.Helper()
 	return Configuration{
-		ClientID:         1,
-		ClientPublicKey:  make([]byte, 32),
-		ClientPrivateKey: make([]byte, 32),
-		X25519PublicKey:  make([]byte, 32),
-		Protocol:         settings.UDP,
+		ClientID:              1,
+		ServerMLKEMPublicKey:  make([]byte, protocol.MLKEM1024PublicKeyLength),
+		ClientMLKEMPublicKey:  make([]byte, protocol.MLKEM1024PublicKeyLength),
+		ClientMLKEMPrivateKey: make([]byte, protocol.MLKEM1024PrivateKeyLength),
+		PresharedKey:          make([]byte, protocol.PresharedKeyLength),
+		Protocol:              settings.UDP,
 		UDPSettings: settings.Settings{
 			Network: settings.Network{
 				TunName:    "udp0",
@@ -216,33 +219,39 @@ func mustHostForValidate(t *testing.T, raw string) settings.Host {
 	return settings.Host{IPv6: ip.String()}
 }
 
-func TestValidate_FailsOnBadClientPublicKeyLength(t *testing.T) {
-	cfg := validClientConfiguration(t)
-	cfg.ClientPublicKey = make([]byte, 16) // too short
+func TestValidate_FailsOnBadKeyLengths(t *testing.T) {
+	for _, tc := range []struct {
+		field  string
+		mutate func(*Configuration)
+	}{
+		{"ClientMLKEMPublicKey", func(c *Configuration) { c.ClientMLKEMPublicKey = make([]byte, 32) }},
+		{"ClientMLKEMPrivateKey", func(c *Configuration) { c.ClientMLKEMPrivateKey = make([]byte, 32) }},
+		{"ServerMLKEMPublicKey", func(c *Configuration) { c.ServerMLKEMPublicKey = nil }},
+		{"PresharedKey", func(c *Configuration) { c.PresharedKey = make([]byte, 16) }},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			cfg := validClientConfiguration(t)
+			tc.mutate(&cfg)
 
-	err := validate(cfg)
-	if err == nil || !strings.Contains(err.Error(), "invalid ClientPublicKey length") {
-		t.Fatalf("expected ClientPublicKey length error, got %v", err)
+			err := validate(cfg)
+			if err == nil || !strings.Contains(err.Error(), "invalid "+tc.field+" length") {
+				t.Fatalf("expected %s length error, got %v", tc.field, err)
+			}
+		})
 	}
 }
 
-func TestValidate_FailsOnBadClientPrivateKeyLength(t *testing.T) {
-	cfg := validClientConfiguration(t)
-	cfg.ClientPrivateKey = make([]byte, 64) // too long
-
-	err := validate(cfg)
-	if err == nil || !strings.Contains(err.Error(), "invalid ClientPrivateKey length") {
-		t.Fatalf("expected ClientPrivateKey length error, got %v", err)
+// A configuration generated for the IK handshake has none of the ML-KEM keys
+// and must be rejected instead of falling back to IK.
+func TestValidate_RejectsLegacyX25519Configuration(t *testing.T) {
+	var cfg Configuration
+	if err := json.Unmarshal([]byte(`{"ClientID":1,"X25519PublicKey":"`+
+		strings.Repeat("A", 43)+`=","ClientPublicKey":"`+strings.Repeat("A", 43)+
+		`=","ClientPrivateKey":"`+strings.Repeat("A", 43)+`="}`), &cfg); err != nil {
+		t.Fatal(err)
 	}
-}
-
-func TestValidate_FailsOnBadX25519PublicKeyLength(t *testing.T) {
-	cfg := validClientConfiguration(t)
-	cfg.X25519PublicKey = make([]byte, 0) // empty
-
-	err := validate(cfg)
-	if err == nil || !strings.Contains(err.Error(), "invalid X25519PublicKey") {
-		t.Fatalf("expected X25519PublicKey length error, got %v", err)
+	if err := validate(cfg); err == nil {
+		t.Fatal("a legacy X25519 configuration must not pass validation")
 	}
 }
 

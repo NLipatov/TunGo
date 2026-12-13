@@ -9,6 +9,6 @@ package noise
 type HandshakePattern byte
 
 const (
-	NoiseIK    HandshakePattern = 1
-	NoiseIKhfs HandshakePattern = 2
+	NoiseIK        HandshakePattern = 1
+	NoiseIKnossPSK HandshakePattern = 2
 )

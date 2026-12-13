@@ -57,14 +57,14 @@ func TestConfigWatcherRevokesRemovedAndDisabledPeers(t *testing.T) {
 	disabledKey := make([]byte, 32)
 	disabledKey[0] = 2
 	file := newWatcherFile(t, []serverconfig.AllowedPeer{
-		{PublicKey: enabledKey, Enabled: true, ClientID: 1},
-		{PublicKey: disabledKey, Enabled: false, ClientID: 2},
+		{X25519PublicKey: enabledKey, Enabled: true, ClientID: 1},
+		{X25519PublicKey: disabledKey, Enabled: false, ClientID: 2},
 	})
 	runtime := &recordingPeerRuntime{}
 	watcher := newConfigWatcher(file, runtime, time.Hour)
 	previous := watcher.loadCurrentState()
 
-	setWatcherPeers(t, file, []serverconfig.AllowedPeer{{PublicKey: disabledKey, Enabled: false, ClientID: 2}})
+	setWatcherPeers(t, file, []serverconfig.AllowedPeer{{X25519PublicKey: disabledKey, Enabled: false, ClientID: 2}})
 	current := watcher.checkAndRevoke(previous)
 	if len(runtime.keys) != 1 || runtime.keys[0][0] != 1 {
 		t.Fatalf("revoked keys = %v", runtime.keys)
@@ -77,12 +77,12 @@ func TestConfigWatcherRevokesRemovedAndDisabledPeers(t *testing.T) {
 func TestConfigWatcherRevokesChangedClientID(t *testing.T) {
 	key := make([]byte, 32)
 	file := newWatcherFile(t, []serverconfig.AllowedPeer{
-		{PublicKey: key, Enabled: true, ClientID: 1},
+		{X25519PublicKey: key, Enabled: true, ClientID: 1},
 	})
 	runtime := &recordingPeerRuntime{}
 	watcher := newConfigWatcher(file, runtime, time.Hour)
 	previous := watcher.loadCurrentState()
-	setWatcherPeers(t, file, []serverconfig.AllowedPeer{{PublicKey: key, Enabled: true, ClientID: 2}})
+	setWatcherPeers(t, file, []serverconfig.AllowedPeer{{X25519PublicKey: key, Enabled: true, ClientID: 2}})
 	watcher.checkAndRevoke(previous)
 	if len(runtime.keys) != 1 {
 		t.Fatalf("revocations = %d, want 1", len(runtime.keys))
@@ -103,12 +103,12 @@ func (r revocationChannelRuntime) Update([]serverconfig.AllowedPeer) {}
 func TestConfigWatcherIgnoresConfigurationMovedAway(t *testing.T) {
 	key := make([]byte, 32)
 	key[0] = 1
-	file := newWatcherFile(t, []serverconfig.AllowedPeer{{PublicKey: key, Enabled: true, ClientID: 1}})
+	file := newWatcherFile(t, []serverconfig.AllowedPeer{{X25519PublicKey: key, Enabled: true, ClientID: 1}})
 	configuration, err := file.Read()
 	if err != nil {
 		t.Fatal(err)
 	}
-	configuration.AllowedPeers = []serverconfig.AllowedPeer{{PublicKey: key, Enabled: false, ClientID: 1}}
+	configuration.AllowedPeers = []serverconfig.AllowedPeer{{X25519PublicKey: key, Enabled: false, ClientID: 1}}
 	disabled, err := json.Marshal(configuration)
 	if err != nil {
 		t.Fatal(err)

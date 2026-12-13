@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"errors"
 	"io"
@@ -17,12 +18,14 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	noiselib "github.com/flynn/noise"
 	"golang.org/x/net/dns/dnsmessage"
 
 	clientconfig "tungo/internal/config/client"
+	serverconfig "tungo/internal/config/server"
 	"tungo/internal/config/settings"
+	"tungo/internal/protocol"
 	"tungo/internal/protocol/chacha20"
-	"tungo/internal/protocol/keys"
 	"tungo/internal/protocol/noise"
 	"tungo/internal/protocol/servicepacket"
 	transportaddr "tungo/internal/transport"
@@ -34,9 +37,10 @@ import (
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 type testPeer struct {
-	PublicKey []byte
-	Enabled   bool
-	ClientID  int
+	PublicKey    []byte
+	PresharedKey []byte
+	Enabled      bool
+	ClientID     int
 }
 
 type testPeers map[string]testPeer
@@ -49,9 +53,57 @@ func newTestAllowedPeers(peers []testPeer) testPeers {
 	return lookup
 }
 
-func (p testPeers) Lookup(publicKey []byte) (int, bool, bool) {
+// Lookup returns peers as ML-KEM peers, the only kind a new client can be.
+func (p testPeers) Lookup(publicKey []byte) (serverconfig.AllowedPeer, bool) {
 	peer, found := p[string(publicKey)]
-	return peer.ClientID, peer.Enabled, found
+	if !found {
+		return serverconfig.AllowedPeer{}, false
+	}
+	return serverconfig.AllowedPeer{
+		MLKEMPublicKey: peer.PublicKey,
+		PresharedKey:   peer.PresharedKey,
+		Enabled:        peer.Enabled,
+		ClientID:       peer.ClientID,
+	}, true
+}
+
+// testKEMIdentity sets fresh ML-KEM client keys, a PSK and the server ML-KEM
+// public key on configuration, and returns a server handshake that accepts them.
+func testKEMIdentity(t *testing.T, configuration *clientconfig.Configuration) *noise.IKHandshake {
+	t.Helper()
+	serverX25519, err := noiselib.NewCipherSuite(noiselib.DH25519, noiselib.CipherChaChaPoly, noiselib.HashSHA256).GenerateKeypair(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverMLKEM, err := noiselib.MLKEM1024.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientMLKEM, err := noiselib.MLKEM1024.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	psk := make([]byte, protocol.PresharedKeyLength)
+	if _, err := rand.Read(psk); err != nil {
+		t.Fatal(err)
+	}
+	configuration.ServerMLKEMPublicKey = serverMLKEM.Public
+	configuration.ClientMLKEMPublicKey = clientMLKEM.Public
+	configuration.ClientMLKEMPrivateKey = clientMLKEM.Private
+	configuration.PresharedKey = psk
+	cookies, err := noise.NewCookieManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return noise.NewIKHandshakeServer(
+		serverMLKEM.Public,
+		serverMLKEM.Private,
+		serverX25519.Public,
+		serverX25519.Private,
+		newTestAllowedPeers([]testPeer{{PublicKey: clientMLKEM.Public, PresharedKey: psk, Enabled: true, ClientID: 1}}),
+		cookies,
+		noise.NewLoadMonitor(noise.DefaultLoadThreshold),
+	)
 }
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -110,25 +162,8 @@ func connectionTestClient(t *testing.T, configuration clientconfig.Configuration
 
 func connectionTestHandshake(t *testing.T, s settings.Settings) (clientconfig.Configuration, *noise.IKHandshake) {
 	t.Helper()
-	deriver := &keys.DefaultKeyDeriver{}
-	serverPublic, serverPrivate, err := deriver.GenerateX25519KeyPair()
-	if err != nil {
-		t.Fatal(err)
-	}
-	clientPublic, clientPrivate, err := deriver.GenerateX25519KeyPair()
-	if err != nil {
-		t.Fatal(err)
-	}
-	cookies, err := noise.NewCookieManager()
-	if err != nil {
-		t.Fatal(err)
-	}
 	configuration := testConfigurationWithSettings(s)
-	configuration.ClientPublicKey = clientPublic
-	configuration.ClientPrivateKey = clientPrivate[:]
-	configuration.X25519PublicKey = serverPublic
-	server := noise.NewIKHandshakeServer(serverPublic, serverPrivate[:],
-		newTestAllowedPeers([]testPeer{{PublicKey: clientPublic, Enabled: true, ClientID: 1}}), cookies, noise.NewLoadMonitor(noise.DefaultLoadThreshold), noise.NewReplayGuard())
+	server := testKEMIdentity(t, &configuration)
 	return configuration, server
 }
 
@@ -610,7 +645,13 @@ func TestHandshake_CancelClosesAdapter(t *testing.T) {
 		errCh <- err
 	}()
 
-	<-transport.readStarted
+	select {
+	case <-transport.readStarted:
+	case err := <-errCh:
+		t.Fatalf("handshake ended before reading msg2: %v", err)
+	case <-time.After(time.Second):
+		t.Fatal("handshake did not start reading msg2")
+	}
 	cancel()
 
 	select {
@@ -667,11 +708,11 @@ func TestHandshake_Success(t *testing.T) {
 	defer func() { _ = clientConn.Close() }()
 	defer func() { _ = serverConn.Close() }()
 
-	clientAdapter, err := transport.NewFramedConn(clientConn, 2048)
+	clientAdapter, err := transport.NewFramedConn(clientConn, 8192)
 	if err != nil {
 		t.Fatalf("client framing adapter failed: %v", err)
 	}
-	serverAdapter, err := transport.NewFramedConn(serverConn, 2048)
+	serverAdapter, err := transport.NewFramedConn(serverConn, 8192)
 	if err != nil {
 		t.Fatalf("server framing adapter failed: %v", err)
 	}

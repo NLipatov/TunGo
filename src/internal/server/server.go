@@ -56,7 +56,6 @@ func New(configFile *serverconfig.File) (*Server, error) {
 		allowedPeers:  newAllowedPeers(conf.AllowedPeers),
 		cookieManager: cookieManager,
 		loadMonitor:   noise.NewLoadMonitor(noise.DefaultLoadThreshold),
-		replayGuard:   noise.NewReplayGuard(),
 	}, nil
 }
 
@@ -189,12 +188,13 @@ func (s *Server) newTCPTunnel(
 		ctx, tun, listener, sessionManager,
 		func() *noise.IKHandshake {
 			return noise.NewIKHandshakeServer(
+				s.configuration.MLKEMPublicKey,
+				s.configuration.MLKEMPrivateKey,
 				s.configuration.X25519PublicKey,
 				s.configuration.X25519PrivateKey,
 				s.allowedPeers,
 				s.cookieManager,
 				s.loadMonitor,
-				s.replayGuard,
 			)
 		},
 		workerSettings.IPv4Subnet, workerSettings.IPv6Subnet,
@@ -232,12 +232,13 @@ func (s *Server) newWSTunnel(
 		ctx, tun, wsListener, sessionManager,
 		func() *noise.IKHandshake {
 			return noise.NewIKHandshakeServer(
+				s.configuration.MLKEMPublicKey,
+				s.configuration.MLKEMPrivateKey,
 				s.configuration.X25519PublicKey,
 				s.configuration.X25519PrivateKey,
 				s.allowedPeers,
 				s.cookieManager,
 				s.loadMonitor,
-				s.replayGuard,
 			)
 		},
 		workerSettings.IPv4Subnet, workerSettings.IPv6Subnet,
@@ -265,12 +266,13 @@ func (s *Server) newUDPTunnel(
 		ctx, tun, conn, sessionManager,
 		func() *noise.IKHandshake {
 			return noise.NewIKHandshakeServer(
+				s.configuration.MLKEMPublicKey,
+				s.configuration.MLKEMPrivateKey,
 				s.configuration.X25519PublicKey,
 				s.configuration.X25519PrivateKey,
 				s.allowedPeers,
 				s.cookieManager,
 				s.loadMonitor,
-				s.replayGuard,
 			)
 		},
 		workerSettings.IPv4Subnet, workerSettings.IPv6Subnet,

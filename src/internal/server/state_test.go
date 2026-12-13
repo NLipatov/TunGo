@@ -1,23 +1,25 @@
 package server
 
 import (
+	"bytes"
 	"net/netip"
 	"testing"
 
 	serverconfig "tungo/internal/config/server"
+	"tungo/internal/protocol"
 	"tungo/internal/server/session"
 )
 
 func TestServerUpdateReplacesAllowedPeers(t *testing.T) {
-	publicKey := []byte("peer")
+	publicKey := bytes.Repeat([]byte{1}, protocol.X25519PublicKeyLength)
 	r := Server{
 		allowedPeers: newAllowedPeers(nil),
 	}
-	r.Update([]serverconfig.AllowedPeer{{PublicKey: publicKey, ClientID: 7, Enabled: true}})
+	r.Update([]serverconfig.AllowedPeer{{X25519PublicKey: publicKey, ClientID: 7, Enabled: true}})
 
-	clientID, enabled, found := r.allowedPeers.Lookup(publicKey)
-	if !found || !enabled || clientID != 7 {
-		t.Fatalf("Lookup() = (%d, %v, %v), want (7, true, true)", clientID, enabled, found)
+	peer, found := r.allowedPeers.Lookup(publicKey)
+	if !found || !peer.Enabled || peer.ClientID != 7 {
+		t.Fatalf("Lookup() = (%+v, %v), want ClientID 7, enabled, found", peer, found)
 	}
 }
 

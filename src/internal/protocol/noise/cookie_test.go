@@ -168,8 +168,8 @@ func TestCookieReply_KeySeparatedByPattern(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := DecryptCookieReply(reply, ephemeral, serverPubKey, NoiseIKhfs); err == nil {
-		t.Fatal("an IK cookie reply must not decrypt as IKhfs")
+	if _, err := DecryptCookieReply(reply, ephemeral, serverPubKey, NoiseIKnossPSK); err == nil {
+		t.Fatal("an IK cookie reply must not decrypt as IKnoss+psk2")
 	}
 }
 

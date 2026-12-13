@@ -196,9 +196,10 @@ func (c *Client) handshake(
 		return nil, nil, nil, err
 	}
 	handshake := noise.NewIKHandshakeClient(
-		configuration.ClientPublicKey,
-		configuration.ClientPrivateKey,
-		configuration.X25519PublicKey,
+		configuration.ClientMLKEMPublicKey,
+		configuration.ClientMLKEMPrivateKey,
+		configuration.ServerMLKEMPublicKey,
+		configuration.PresharedKey,
 	)
 
 	var closeOnce sync.Once

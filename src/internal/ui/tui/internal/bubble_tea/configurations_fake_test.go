@@ -91,7 +91,7 @@ func (c testServerConfigurations) Peers() ([]serverconfig.AllowedPeer, error) {
 	peers := make([]serverconfig.AllowedPeer, len(c.peers))
 	for i := range c.peers {
 		peers[i] = c.peers[i]
-		peers[i].PublicKey = append([]byte(nil), c.peers[i].PublicKey...)
+		peers[i].X25519PublicKey = append([]byte(nil), c.peers[i].X25519PublicKey...)
 	}
 	return peers, nil
 }

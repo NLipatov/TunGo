@@ -21,6 +21,8 @@ type Configuration struct {
 	Host             string `json:"Host"`
 	X25519PublicKey  []byte `json:"X25519PublicKey"`
 	X25519PrivateKey []byte `json:"X25519PrivateKey"`
+	MLKEMPublicKey   []byte `json:"MLKEMPublicKey"`
+	MLKEMPrivateKey  []byte `json:"MLKEMPrivateKey"`
 	ClientCounter    int    `json:"ClientCounter"`
 	EnableTCP        bool   `json:"EnableTCP"`
 	EnableUDP        bool   `json:"EnableUDP"`
@@ -38,9 +40,15 @@ type AllowedPeer struct {
 	// Optional; does not participate in cryptographic authentication.
 	Name string `json:"Name,omitempty"`
 
-	// PublicKey is the client's X25519 static public key (32 bytes).
+	// X25519PublicKey is the client's X25519 static public key (32 bytes).
 	// This is the cryptographic identity.
-	PublicKey []byte `json:"PublicKey"`
+	X25519PublicKey []byte `json:"PublicKey"`
+
+	// MLKEMPublicKey is the client's ML-KEM static public key (32 bytes).
+	// This is the cryptographic identity.
+	MLKEMPublicKey []byte `json:"MLKEMPublicKey"`
+
+	PresharedKey []byte `json:"PresharedKey"`
 
 	// Enabled controls whether this client can connect.
 	// Setting to false revokes access immediately.
