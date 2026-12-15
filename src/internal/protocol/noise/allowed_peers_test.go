@@ -2,6 +2,7 @@ package noise
 
 import (
 	"crypto/rand"
+	"io"
 	"testing"
 
 	serverconfig "tungo/internal/config/server"
@@ -112,5 +113,10 @@ func newTestServer(t *testing.T, keys testServerKeys, cm *CookieManager, lm *Loa
 		newTestAllowedPeers(peers),
 		cm,
 		lm,
+		passthroughWriter,
 	)
 }
+
+// passthroughWriter stands in for the transport's fragment writer: these tests
+// exchange whole messages, so KEM replies are written as they are.
+func passthroughWriter(w io.Writer) io.Writer { return w }

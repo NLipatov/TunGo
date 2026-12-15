@@ -86,7 +86,7 @@ func newTestTransportHandler(
 		egress = discardEgress{}
 	}
 	// The rekey session is a required dependency; the fake ignores whatever a test leaves unset.
-	return newTransportHandler(ctx, reader, writer, crypto, testTransportRekey{epoch: epoch, ack: ack}, egress)
+	return newTransportHandler(ctx, reader, writer, crypto, testTransportRekey{epoch: epoch, ack: ack}, egress, settings.DefaultMTU)
 }
 
 // discardEgress is a sender for tests that do not inspect outgoing packets.
@@ -391,7 +391,7 @@ func TestHandleTransport_RekeyAckAfterDoubleInit_CompletesOriginalHandshake(t *t
 	crypto := &tunhandlerTestRakeCrypto{} // passthrough
 	initiator := &fakeRekeyInitiator{}
 	coordinator := tunnelrekey.NewClientRekeyCoordinator(ctrl, 5*time.Millisecond, time.Now(), initiator)
-	tunHandler := newTunHandler(ctx, reader, packetsender.New(writer, crypto), coordinator, nil)
+	tunHandler := newTunHandler(ctx, reader, packetsender.New(writer, crypto), coordinator, nil, settings.DefaultMTU)
 
 	doneTun := make(chan struct{})
 	go func() {

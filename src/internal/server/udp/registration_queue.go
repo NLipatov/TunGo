@@ -3,7 +3,7 @@ package udp
 import (
 	"io"
 	"sync"
-	transport "tungo/internal/transport/udp"
+	"tungo/internal/transport/fragment"
 )
 
 // registrationQueue is a bounded ring buffer of whole handshake messages for a
@@ -19,7 +19,7 @@ type registrationQueue struct {
 	tail      int
 	count     int
 	closed    bool
-	assembler transport.Assembler
+	assembler fragment.Assembler
 }
 
 func newRegistrationQueue(queueCapacity int) *registrationQueue {
@@ -43,7 +43,7 @@ func (q *registrationQueue) enqueue(pkt []byte) {
 	if len(pkt) == 0 {
 		return
 	}
-	if pkt[0] == transport.DatagramKindFragment {
+	if pkt[0] == fragment.Marker {
 		assembledPkt, done, err := q.assembler.Assemble(pkt[1:])
 		if err != nil || !done {
 			return

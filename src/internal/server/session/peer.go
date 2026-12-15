@@ -9,7 +9,7 @@ import (
 
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/keys"
-	"tungo/internal/transport/udp"
+	"tungo/internal/transport/fragment"
 )
 
 var ErrPeerClosed = errors.New("peer closed")
@@ -47,8 +47,8 @@ type Peer struct {
 	closed       atomic.Bool
 	lastActivity atomic.Int64 // unix seconds
 	roamedAddr   atomic.Pointer[netip.AddrPort]
-	cryptoMu     sync.RWMutex  // protects crypto from concurrent zeroize
-	assembler    udp.Assembler // service-frame fragments; UDP receive loop only
+	cryptoMu     sync.RWMutex       // protects crypto from concurrent zeroize
+	assembler    fragment.Assembler // service-frame fragments; UDP receive loop only
 }
 
 func NewPeer(

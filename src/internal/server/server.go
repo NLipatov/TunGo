@@ -18,6 +18,9 @@ import (
 	"tungo/internal/server/tcp"
 	"tungo/internal/server/udp"
 	"tungo/internal/trafficstats"
+	"tungo/internal/transport/fragment"
+	tcptransport "tungo/internal/transport/tcp"
+	udptransport "tungo/internal/transport/udp"
 	"tungo/internal/transport/ws"
 	servertun "tungo/internal/tun/server"
 
@@ -195,6 +198,9 @@ func (s *Server) newTCPTunnel(
 				s.allowedPeers,
 				s.cookieManager,
 				s.loadMonitor,
+				func(w io.Writer) io.Writer {
+					return fragment.NewWriter(w, tcptransport.FrameBudget(workerSettings.MTU))
+				},
 			)
 		},
 		workerSettings.IPv4Subnet, workerSettings.IPv6Subnet,
@@ -240,6 +246,9 @@ func (s *Server) newWSTunnel(
 				s.allowedPeers,
 				s.cookieManager,
 				s.loadMonitor,
+				func(w io.Writer) io.Writer {
+					return fragment.NewWriter(w, tcptransport.FrameBudget(workerSettings.MTU))
+				},
 			)
 		},
 		workerSettings.IPv4Subnet, workerSettings.IPv6Subnet,
@@ -275,9 +284,13 @@ func (s *Server) newUDPTunnel(
 				s.allowedPeers,
 				s.cookieManager,
 				s.loadMonitor,
+				func(w io.Writer) io.Writer {
+					return fragment.NewWriter(w, udptransport.FragmentBudget(workerSettings.MTU))
+				},
 			)
 		},
 		workerSettings.IPv4Subnet, workerSettings.IPv6Subnet,
+		workerSettings.MTU,
 	)
 	if err != nil {
 		_ = conn.Close()

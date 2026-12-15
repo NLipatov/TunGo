@@ -15,6 +15,7 @@ import (
 	udpcrypto "tungo/internal/protocol/chacha20/udp"
 	"tungo/internal/protocol/ip"
 	"tungo/internal/protocol/servicepacket"
+	"tungo/internal/transport/fragment"
 	transport "tungo/internal/transport/udp"
 )
 
@@ -29,8 +30,9 @@ type tunHandler struct {
 	reader         io.Reader // abstraction over TUN device
 	egress         sender
 	allowedSources map[netip.Addr]struct{}
-	rekeyBuffer    [transport.MaxFragmentedMessageSize]byte
+	rekeyBuffer    [fragment.MaxFragmentedMessageSize]byte
 	rekeyInit      rekeyInitiator
+	mtu            int
 }
 
 func newTunHandler(ctx context.Context,
@@ -38,6 +40,7 @@ func newTunHandler(ctx context.Context,
 	egress sender,
 	rekeyInit rekeyInitiator,
 	allowedSources map[netip.Addr]struct{},
+	mtu int,
 ) *tunHandler {
 	return &tunHandler{
 		ctx:            ctx,
@@ -45,6 +48,7 @@ func newTunHandler(ctx context.Context,
 		egress:         egress,
 		rekeyInit:      rekeyInit,
 		allowedSources: allowedSources,
+		mtu:            mtu,
 	}
 }
 
@@ -103,30 +107,28 @@ func (w *tunHandler) HandleTun() error {
 				}
 				return fmt.Errorf("could not read a packet from TUN: %v", err)
 			}
-			if w.rekeyInit != nil {
-				servicePacket, ok, err := w.rekeyInit.MaybeBuildRekeyInit(time.Now().UTC(), w.rekeyBuffer[udpPayloadOffset:])
+			servicePacket, ok, err := w.rekeyInit.MaybeBuildRekeyInit(time.Now().UTC(), w.rekeyBuffer[udpPayloadOffset:])
+			if err != nil {
+				slog.Warn("failed to prepare rekey init", "err", err)
+				continue
+			}
+			if ok {
+				fragments, err := fragment.Split(
+					servicePacket,
+					transport.ServicePacketBudget(w.mtu),
+				)
 				if err != nil {
-					slog.Warn("failed to prepare rekey init", "err", err)
+					slog.Warn("failed to split rekey init", "err", err)
 					continue
 				}
-				if ok {
-					fragments, err := transport.Split(
-						servicePacket,
-						transport.MaxHandshakeDatagramSize-chacha20.UDPOverhead-servicepacket.HeaderLen,
-					)
-					if err != nil {
-						slog.Warn("failed to split rekey init", "err", err)
+				for _, fragment := range fragments {
+					if err = servicepacket.Encode(servicepacket.Fragment, w.rekeyBuffer[udpPayloadOffset:]); err != nil {
+						slog.Warn("failed to encode service packet header for rekey init", "err", err)
 						break
 					}
-					for _, fragment := range fragments {
-						if err = servicepacket.Encode(servicepacket.Fragment, w.rekeyBuffer[udpPayloadOffset:]); err != nil {
-							slog.Warn("failed to encode service packet header for rekey init", "err", err)
-							break
-						}
-						n := copy(w.rekeyBuffer[udpPayloadOffset+servicepacket.HeaderLen:], fragment)
-						if err := w.egress.Send(w.rekeyBuffer[:udpPayloadOffset+servicepacket.HeaderLen+n]); err != nil {
-							slog.Warn("failed to send rekey init", "err", err)
-						}
+					n := copy(w.rekeyBuffer[udpPayloadOffset+servicepacket.HeaderLen:], fragment)
+					if err := w.egress.Send(w.rekeyBuffer[:udpPayloadOffset+servicepacket.HeaderLen+n]); err != nil {
+						slog.Warn("failed to send rekey init", "err", err)
 					}
 				}
 			}

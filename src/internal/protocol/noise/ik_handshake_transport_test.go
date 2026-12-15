@@ -80,7 +80,7 @@ func checkTransportCookie(t *testing.T, conn HandshakeTransport, wantIP netip.Ad
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := handshake.enforceCookieIfNeeded(conn, env.msg1, env.mac1, env.mac2, env.pattern); !errors.Is(err, ErrCookieRequired) {
+	if err := handshake.enforceCookieIfNeeded(conn, conn.RemoteAddr(), env.msg1, env.mac1, env.mac2, env.pattern); !errors.Is(err, ErrCookieRequired) {
 		t.Fatalf("cookie challenge result = %v", err)
 	}
 	cookie, err := DecryptCookieReply(readReply(), ExtractClientEphemeral(env.msg1), handshake.serverX25519PubKey, NoiseIK)
@@ -97,7 +97,7 @@ func checkTransportCookie(t *testing.T, conn HandshakeTransport, wantIP netip.Ad
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := handshake.enforceCookieIfNeeded(conn, retry.msg1, retry.mac1, retry.mac2, retry.pattern); err != nil {
+	if err := handshake.enforceCookieIfNeeded(conn, conn.RemoteAddr(), retry.msg1, retry.mac1, retry.mac2, retry.pattern); err != nil {
 		t.Fatalf("valid cookie retry rejected: %v", err)
 	}
 }

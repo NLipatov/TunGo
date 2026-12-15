@@ -23,6 +23,7 @@ import (
 	"tungo/internal/protocol/chacha20/udp"
 	"tungo/internal/protocol/noise"
 	"tungo/internal/protocol/rekey"
+	"tungo/internal/transport/fragment"
 	tcptransport "tungo/internal/transport/tcp"
 	udptransport "tungo/internal/transport/udp"
 	wstransport "tungo/internal/transport/ws"
@@ -67,7 +68,12 @@ func (c *Client) connect(
 				errs = append(errs, fmt.Errorf("unable to establish a TCP connection: %w", err))
 				continue
 			}
-			rwc, crypto, rekey, err := c.handshake(connectCtx, conn, active.Protocol)
+			rwc, crypto, rekey, err := c.handshake(
+				connectCtx,
+				conn,
+				tcptransport.FrameBudget(active.TCPSettings.MTU),
+				active.Protocol,
+			)
 			if err != nil {
 				errs = append(errs, err)
 				continue
@@ -92,11 +98,8 @@ func (c *Client) connect(
 			}
 			_, crypto, rekey, err := c.handshake(
 				connectCtx,
-				// IKhfs msg1 (X25519 + ML-KEM-768, ~1.3 KB) exceeds the 1232-byte UDP
-				// payload that crosses any IPv6 path unfragmented, so the handshake sends it
-				// as tagged fragments. Only the handshake uses this wrapper; the session gets
-				// the plain conn.
-				udptransport.NewFragmentedConn(conn),
+				conn,
+				udptransport.FragmentBudget(active.UDPSettings.MTU),
 				active.Protocol,
 			)
 			if err != nil {
@@ -137,7 +140,12 @@ func (c *Client) connect(
 				errs = append(errs, err)
 				continue
 			}
-			rwc, crypto, rekey, err := c.handshake(connectCtx, conn, active.Protocol)
+			rwc, crypto, rekey, err := c.handshake(
+				connectCtx,
+				conn,
+				tcptransport.FrameBudget(active.WSSettings.MTU),
+				active.Protocol,
+			)
 			if err != nil {
 				errs = append(errs, err)
 				continue
@@ -195,6 +203,7 @@ func (c *Client) lookupDomainIP(ctx context.Context, s settings.Settings, ipFami
 func (c *Client) handshake(
 	ctx context.Context,
 	conn net.Conn,
+	budget int,
 	protocol settings.Protocol,
 ) (net.Conn, chacha20.Crypto, clientRekey, error) {
 	configuration, err := c.configurations.Active()
@@ -215,7 +224,8 @@ func (c *Client) handshake(
 	}
 	cancelCloseOnContextDone := context.AfterFunc(ctx, closeAdapter)
 
-	if err = handshake.ClientSideHandshake(conn); err != nil {
+	fragmentReadWriter := fragment.NewReaderWriter(conn, conn, budget)
+	if err = handshake.ClientSideHandshake(fragmentReadWriter); err != nil {
 		cancelCloseOnContextDone()
 		closeAdapter()
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -274,7 +284,7 @@ func dialTCP(
 	conn = tcptransport.WithReadDeadline(conn, settings.PingRestartTimeout)
 	return tcptransport.NewFramedConn(
 		conn,
-		mtu+chacha20.TCPOverhead,
+		tcptransport.FrameBudget(mtu),
 	)
 }
 
@@ -427,8 +437,8 @@ func dialWS(
 	}
 
 	wrapped, wrapErr := tcptransport.NewFramedConn(
-		tcptransport.WithReadDeadline(wstransport.NewConn(connCtx, conn, nil, remoteAddr), settings.PingRestartTimeout),
-		mtu+chacha20.TCPOverhead,
+		tcptransport.WithReadDeadline(wstransport.NewConn(connCtx, conn, nil, remoteAddr, mtu), settings.PingRestartTimeout),
+		tcptransport.FrameBudget(mtu),
 	)
 	if wrapErr != nil {
 		_ = conn.Close(websocket.StatusInternalError, "adapter wrap failed")

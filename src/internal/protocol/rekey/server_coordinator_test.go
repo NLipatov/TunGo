@@ -3,6 +3,7 @@ package rekey
 import (
 	"bytes"
 	"errors"
+	"io"
 	"net"
 	"sync"
 	"testing"
@@ -271,6 +272,7 @@ func newTestServerHandshake(t *testing.T, x25519, mlkem noiselib.DHKey, peer tes
 		newTestAllowedPeers([]testPeer{peer}),
 		cookies,
 		noise.NewLoadMonitor(noise.DefaultLoadThreshold),
+		func(w io.Writer) io.Writer { return w },
 	)
 }
 

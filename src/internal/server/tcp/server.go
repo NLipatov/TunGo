@@ -15,6 +15,7 @@ import (
 	"tungo/internal/protocol/noise"
 	"tungo/internal/protocol/servicepacket"
 	"tungo/internal/server/session"
+	tcptransport "tungo/internal/transport/tcp"
 )
 
 // Server moves packets between a TUN device and TCP-style client transports.
@@ -102,8 +103,7 @@ func (s *Server) serveClient(conn net.Conn) {
 		_ = transport.Close()
 		slog.Info("client disconnected", "peer", peer.ExternalAddrPort())
 	}()
-	// A frame is an IP packet of at most MTU bytes plus chacha20.TCPOverhead.
-	buffer := make([]byte, s.mtu+chacha20.TCPOverhead)
+	buffer := make([]byte, tcptransport.FrameBudget(s.mtu))
 	for {
 		if s.ctx.Err() != nil {
 			return
@@ -132,7 +132,7 @@ func (s *Server) handleFrame(
 	frame []byte,
 ) error {
 	if len(frame) < chacha20.TCPOverhead ||
-		len(frame) > s.mtu+chacha20.TCPOverhead {
+		len(frame) > tcptransport.FrameBudget(s.mtu) {
 		return nil
 	}
 	plaintext, epoch, err := peer.Decrypt(frame)

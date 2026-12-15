@@ -11,6 +11,9 @@ import (
 	"tungo/internal/config/settings"
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/servicepacket"
+	transport "tungo/internal/transport/tcp"
+
+	"golang.org/x/crypto/chacha20poly1305"
 )
 
 // errEpochExhausted is returned when server signals epoch exhaustion.
@@ -44,14 +47,18 @@ func newTransportHandler(
 	mtu int,
 ) *transportHandler {
 	t := &transportHandler{
-		ctx:     ctx,
-		reader:  reader,
-		writer:  writer,
-		crypto:  crypto,
-		rekey:   rekey,
-		egress:  egress,
-		pingBuf: make([]byte, chacha20.TCPEpochPrefixSize+3, chacha20.TCPEpochPrefixSize+3+chacha20.TCPOverhead),
-		mtu:     mtu,
+		ctx:    ctx,
+		reader: reader,
+		writer: writer,
+		crypto: crypto,
+		rekey:  rekey,
+		egress: egress,
+		pingBuf: make(
+			[]byte,
+			chacha20.TCPEpochPrefixSize+servicepacket.HeaderLen,
+			chacha20.TCPEpochPrefixSize+servicepacket.HeaderLen+chacha20poly1305.Overhead,
+		),
+		mtu: mtu,
 	}
 	t.lastRecvNano.Store(time.Now().UnixNano())
 	return t
@@ -59,8 +66,7 @@ func newTransportHandler(
 
 func (t *transportHandler) HandleTransport() error {
 	go t.keepaliveLoop()
-	// A frame is an IP packet of at most MTU bytes plus chacha20.TCPOverhead.
-	buffer := make([]byte, t.mtu+chacha20.TCPOverhead)
+	buffer := make([]byte, transport.FrameBudget(t.mtu))
 	for {
 		select {
 		case <-t.ctx.Done():
@@ -76,7 +82,7 @@ func (t *transportHandler) HandleTransport() error {
 			}
 
 			if n < chacha20.TCPOverhead ||
-				n > t.mtu+chacha20.TCPOverhead {
+				n > transport.FrameBudget(t.mtu) {
 				continue
 			}
 

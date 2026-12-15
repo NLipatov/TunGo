@@ -54,6 +54,7 @@ func TestNew_SendsTunPacketsOverUDPConn(t *testing.T) {
 		&tunhandlerTestRakeCrypto{prefix: []byte("e:")},
 		newTestRekeyCoordinator(ctrl),
 		map[netip.Addr]struct{}{vpnAddr: {}},
+		settings.DefaultMTU,
 	)
 
 	done := make(chan error, 1)
@@ -92,6 +93,7 @@ func newBlockingTestClient() (*Client, context.CancelFunc) {
 		nil,
 		nil,
 		nil,
+		settings.DefaultMTU,
 	)
 	transport := newTransportHandler(
 		ctx,
@@ -100,6 +102,7 @@ func newBlockingTestClient() (*Client, context.CancelFunc) {
 		&thTestCrypto{},
 		testTransportRekey{},
 		discardEgress{},
+		settings.DefaultMTU,
 	)
 	return &Client{ctx: ctx, tun: tun, transport: transport}, cancel
 }

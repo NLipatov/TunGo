@@ -78,7 +78,7 @@ func TestRunSessionEstablishedTunnelCleanup(t *testing.T) {
 				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 				framed, err := transport.NewFramedConn(conn, settings.DefaultEthernetMTU+chacha20.TCPOverhead)
 				if err == nil {
-					_, err = handshake.ServerSideHandshake(framed)
+					_, err = handshake.ServerSideHandshake(serverHandshakeConn(framed))
 				}
 				established <- handshakeResult{conn: conn.(*net.TCPConn), err: err}
 			}()

@@ -13,6 +13,9 @@ import (
 	"sync"
 	"time"
 
+	"tungo/internal/config/settings"
+	tcptransport "tungo/internal/transport/tcp"
+
 	"github.com/coder/websocket"
 )
 
@@ -155,14 +158,14 @@ func (l *Listener) err() error {
 	return l.serveErr
 }
 
-func (*Listener) upgrade(w http.ResponseWriter, r *http.Request) (*websocket.Conn, error) {
+func (l *Listener) upgrade(w http.ResponseWriter, r *http.Request) (*websocket.Conn, error) {
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		CompressionMode: websocket.CompressionDisabled,
 	})
 	if err != nil {
 		return nil, err
 	}
-	conn.SetReadLimit(maxMessagePayload)
+	conn.SetReadLimit(int64(tcptransport.FrameBudget(settings.MaximumMTU)))
 	return conn, nil
 }
 

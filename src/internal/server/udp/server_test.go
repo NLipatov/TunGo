@@ -5,12 +5,16 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
 	"testing"
 	"time"
 
+	"golang.org/x/crypto/chacha20poly1305"
+
+	"tungo/internal/config/settings"
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/chacha20/rekey"
 	udpcrypto "tungo/internal/protocol/chacha20/udp"
@@ -19,6 +23,8 @@ import (
 	tunnelrekey "tungo/internal/protocol/rekey"
 	"tungo/internal/protocol/servicepacket"
 	"tungo/internal/server/session"
+	"tungo/internal/transport/fragment"
+	transport "tungo/internal/transport/udp"
 )
 
 const testRekeyPacketLen = 3 + 32
@@ -36,13 +42,47 @@ func (c *passthroughCrypto) Decrypt([]byte) ([]byte, uint16, error) {
 }
 func (c *passthroughCrypto) RouteID() uint64 { return c.routeID }
 
+// captureWriter keeps the last packet in packet and every packet in packets.
 type captureWriter struct {
-	packet []byte
+	packet  []byte
+	packets [][]byte
 }
 
 func (w *captureWriter) Write(packet []byte) (int, error) {
 	w.packet = append(w.packet[:0], packet...)
+	w.packets = append(w.packets, append([]byte(nil), packet...))
 	return len(packet), nil
+}
+
+// assembleAck reassembles the service packet the server sent as Fragment
+// service packets, and checks every datagram against the budget for mtu.
+func assembleAck(t *testing.T, packets [][]byte, mtu int) []byte {
+	t.Helper()
+	var assembler fragment.Assembler
+	budget := transport.FragmentBudget(mtu)
+	for i, packet := range packets {
+		// packet holds route-id, nonce and payload; the passthrough crypto
+		// leaves out the AEAD tag the real one appends.
+		if size := len(packet) + chacha20poly1305.Overhead; size > budget {
+			t.Fatalf("datagram %d is %d bytes once encrypted, exceeds budget %d", i, size, budget)
+		}
+		payload := packet[udpcrypto.PayloadOffset:]
+		if kind, ok := servicepacket.Parse(payload); !ok || kind != servicepacket.Fragment {
+			t.Fatalf("datagram %d kind=%v ok=%v, want Fragment", i, kind, ok)
+		}
+		assembled, done, err := assembler.Assemble(payload[servicepacket.HeaderLen:])
+		if err != nil {
+			t.Fatalf("datagram %d: %v", i, err)
+		}
+		if done {
+			if i != len(packets)-1 {
+				t.Fatalf("assembled after %d of %d datagrams", i+1, len(packets))
+			}
+			return assembled
+		}
+	}
+	t.Fatalf("ack not assembled from %d datagrams", len(packets))
+	return nil
 }
 
 type epochManager struct {
@@ -52,11 +92,16 @@ type epochManager struct {
 // rekeyResponder records the Noise pattern chosen by the coordinator.
 type rekeyResponder struct {
 	pattern *noise.HandshakePattern
+	msg2    []byte // "noise-msg2" when empty
 }
 
 func (r rekeyResponder) RespondRekey(_, _ []byte, pattern noise.HandshakePattern) ([]byte, []byte, []byte, error) {
 	*r.pattern = pattern
-	return []byte("noise-msg2"), bytes.Repeat([]byte{3}, 32), bytes.Repeat([]byte{4}, 32), nil
+	msg2 := r.msg2
+	if len(msg2) == 0 {
+		msg2 = []byte("noise-msg2")
+	}
+	return msg2, bytes.Repeat([]byte{3}, 32), bytes.Repeat([]byte{4}, 32), nil
 }
 
 var noiseRekeyCases = []struct {
@@ -250,7 +295,10 @@ func TestServer_RunTransportRegistersUnknownPeerAndClosesRegistrationsOnCancel(t
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = client.Close() })
-	if _, err := client.Write(make([]byte, udpcrypto.MinPacketSize)); err != nil {
+	// A whole (unfragmented) message: its first byte is a pattern, not the fragment marker.
+	msg1 := make([]byte, udpcrypto.MinPacketSize)
+	msg1[0] = byte(noise.NoiseIK)
+	if _, err := client.Write(msg1); err != nil {
 		t.Fatal(err)
 	}
 
@@ -401,13 +449,17 @@ func TestServer_NoiseRekeySendsAckWithoutPrematureUDPActivation(t *testing.T) {
 			coordinator := tunnelrekey.NewServerRekeyCoordinator(fsm, rekeyResponder{pattern: &pattern})
 			writer := &captureWriter{}
 			peer := session.NewPeer(&passthroughCrypto{}, coordinator, netip.Addr{}, netip.AddrPort{}, newPeerSender(writer, &passthroughCrypto{}))
-			server := &Server{}
+			server := &Server{mtu: settings.DefaultMTU}
 
 			handled, err := server.handleService(peer, 0, init)
 			if err != nil || !handled {
 				t.Fatalf("handled=%v err=%v", handled, err)
 			}
 			response := writer.packet[udpcrypto.PayloadOffset:]
+			if tc.ack == servicepacket.RekeyAckV3 {
+				// The V3 ack always travels as Fragment service packets.
+				response = assembleAck(t, writer.packets, settings.DefaultMTU)
+			}
 			kind, ok := servicepacket.Parse(response)
 			if !ok || kind != tc.ack || string(response[3:]) != "noise-msg2" {
 				t.Fatalf("unexpected response: kind=%v ok=%v body=%q", kind, ok, response[3:])
@@ -417,6 +469,41 @@ func TestServer_NoiseRekeySendsAckWithoutPrematureUDPActivation(t *testing.T) {
 			}
 			if got := fsm.SendEpoch(); got != 0 {
 				t.Fatalf("send epoch=%d, want old epoch 0 until authenticated peer traffic", got)
+			}
+		})
+	}
+}
+
+// An ML-KEM RekeyAckV3 (~3.2 KB) is split into Fragment service packets that
+// each fit the datagram budget for the MTU once encrypted and reassemble into
+// the original ack.
+func TestServer_RekeyAckV3FragmentsFitDatagramBudget(t *testing.T) {
+	msg2 := bytes.Repeat([]byte{7}, 3184) // Noise IKnoss+psk2+mlkem msg2 with an empty payload
+	for _, mtu := range []int{settings.MinimumIPv4MTU, settings.DefaultMTU, settings.MaximumMTU} {
+		t.Run(fmt.Sprintf("mtu_%d", mtu), func(t *testing.T) {
+			init := append(make([]byte, servicepacket.HeaderLen), []byte("noise-msg1")...)
+			if err := servicepacket.Encode(servicepacket.RekeyInitV3, init); err != nil {
+				t.Fatal(err)
+			}
+			var pattern noise.HandshakePattern
+			fsm := rekey.NewStateMachine(&epochManager{}, bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32))
+			coordinator := tunnelrekey.NewServerRekeyCoordinator(fsm, rekeyResponder{pattern: &pattern, msg2: msg2})
+			writer := &captureWriter{}
+			peer := session.NewPeer(&passthroughCrypto{}, coordinator, netip.Addr{}, netip.AddrPort{}, newPeerSender(writer, &passthroughCrypto{}))
+			server := &Server{mtu: mtu}
+
+			if handled, err := server.handleService(peer, 0, init); err != nil || !handled {
+				t.Fatalf("handled=%v err=%v", handled, err)
+			}
+			if len(writer.packets) < 2 {
+				t.Fatalf("sent %d datagrams, want the ack split into at least 2", len(writer.packets))
+			}
+			ack := assembleAck(t, writer.packets, mtu)
+			if kind, ok := servicepacket.Parse(ack); !ok || kind != servicepacket.RekeyAckV3 {
+				t.Fatalf("assembled kind=%v ok=%v, want RekeyAckV3", kind, ok)
+			}
+			if !bytes.Equal(ack[servicepacket.HeaderLen:], msg2) {
+				t.Fatal("assembled ack body differs from msg2")
 			}
 		})
 	}

@@ -1,6 +1,8 @@
 package udp
 
-import transport "tungo/internal/transport/udp"
+import (
+	"tungo/internal/transport/fragment"
+)
 
 // registrationPacket holds one handshake message for a registering client:
 // either a datagram queued as is (a legacy IK msg1) or a message assembled
@@ -11,5 +13,5 @@ import transport "tungo/internal/transport/udp"
 // once the queue is created.
 type registrationPacket struct {
 	n      int
-	buffer [transport.MaxFragmentedMessageSize]byte
+	buffer [fragment.MaxFragmentedMessageSize]byte
 }

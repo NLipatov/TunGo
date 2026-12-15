@@ -9,6 +9,7 @@ import (
 
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/ip"
+	transport "tungo/internal/transport/tcp"
 )
 
 type rekeyInitiator interface {
@@ -42,8 +43,7 @@ func newTunHandler(ctx context.Context,
 }
 
 func (t *tunHandler) HandleTun() error {
-	// Buffer layout: [2B epoch reserved][plaintext up to MTU][16B AEAD tag capacity]
-	buffer := make([]byte, t.mtu+chacha20.TCPOverhead)
+	buffer := make([]byte, transport.FrameBudget(t.mtu))
 	payload := buffer[chacha20.TCPEpochPrefixSize : t.mtu+chacha20.TCPEpochPrefixSize]
 	for {
 		select {

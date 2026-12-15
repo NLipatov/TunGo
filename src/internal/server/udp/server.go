@@ -21,6 +21,8 @@ import (
 	"tungo/internal/protocol/noise"
 	"tungo/internal/protocol/servicepacket"
 	"tungo/internal/server/session"
+	"tungo/internal/transport/fragment"
+	transport "tungo/internal/transport/udp"
 )
 
 // Server moves packets between a TUN device and UDP client transports.
@@ -31,6 +33,7 @@ type Server struct {
 	peers     *session.Repository
 	registrar *registrar
 	deriver   keys.DefaultKeyDeriver
+	mtu       int
 }
 
 // New configures conn for receiving destination addresses. On error, the caller
@@ -43,6 +46,7 @@ func New(
 	newHandshake func() *noise.IKHandshake,
 	ipv4Subnet netip.Prefix,
 	ipv6Subnet netip.Prefix,
+	mtu int,
 ) (*Server, error) {
 	if err := setControlMessage(conn); err != nil {
 		return nil, fmt.Errorf("enable UDP destination control messages: %w", err)
@@ -61,6 +65,7 @@ func New(
 			ipv4Subnet,
 			ipv6Subnet,
 		),
+		mtu: mtu,
 	}, nil
 }
 
@@ -274,10 +279,31 @@ func (s *Server) handleRekey(peer *session.Peer, carrierEpoch uint16, plaintext 
 		}
 		return nil
 	}
-	if rekeyed {
-		return s.sendPayload(peer, response)
+	if !rekeyed {
+		return nil
 	}
-	return nil
+	if kind, ok := servicepacket.Parse(response); ok && kind == servicepacket.RekeyAckV3 {
+		budget := transport.ServicePacketBudget(s.mtu)
+		fragments, err := fragment.Split(
+			response,
+			budget,
+		)
+		if err != nil {
+			return err
+		}
+		buffer := make([]byte, servicepacket.HeaderLen+budget)
+		if err := servicepacket.Encode(servicepacket.Fragment, buffer); err != nil {
+			return err
+		}
+		for _, fragment := range fragments {
+			n := copy(buffer[servicepacket.HeaderLen:], fragment)
+			if err := s.sendPayload(peer, buffer[:servicepacket.HeaderLen+n]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return s.sendPayload(peer, response)
 }
 
 func (s *Server) sendService(peer *session.Peer, kind servicepacket.HeaderType, body []byte) error {

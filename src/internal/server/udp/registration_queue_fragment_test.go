@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"testing"
 
-	transport "tungo/internal/transport/udp"
+	"tungo/internal/transport/fragment"
 )
 
 // testHandshakeMessage returns n bytes that do not start with the fragment tag.
@@ -17,16 +17,16 @@ func testHandshakeMessage(n int) []byte {
 }
 
 // taggedFragments splits msg the way a client sends it: every fragment in its
-// own datagram, prefixed with DatagramKindFragment.
+// own datagram, prefixed with fragment.Marker.
 func taggedFragments(t *testing.T, msg []byte, maxDatagramSize int) [][]byte {
 	t.Helper()
-	fragments, err := transport.Split(msg, maxDatagramSize-1)
+	fragments, err := fragment.Split(msg, maxDatagramSize-1)
 	if err != nil {
 		t.Fatalf("Split() error = %v", err)
 	}
 	datagrams := make([][]byte, len(fragments))
 	for i, f := range fragments {
-		datagrams[i] = append([]byte{transport.DatagramKindFragment}, f...)
+		datagrams[i] = append([]byte{fragment.Marker}, f...)
 	}
 	return datagrams
 }
@@ -38,7 +38,7 @@ func readQueued(t *testing.T, q *registrationQueue) []byte {
 	if q.count == 0 {
 		t.Fatal("queue is empty, want a message")
 	}
-	dst := make([]byte, transport.MaxFragmentedMessageSize)
+	dst := make([]byte, fragment.MaxFragmentedMessageSize)
 	n, err := q.ReadInto(dst)
 	if err != nil {
 		t.Fatalf("ReadInto() error = %v", err)
@@ -134,9 +134,9 @@ func TestRegistrationQueue_JunkTakesNoSlot(t *testing.T) {
 	for _, junk := range [][]byte{
 		nil,
 		{},
-		{transport.DatagramKindFragment},
-		{transport.DatagramKindFragment, 9, 0, 0, 'x'}, // total = 0
-		{transport.DatagramKindFragment, 9, 5, 2, 'x'}, // cur >= total
+		{fragment.Marker},
+		{fragment.Marker, 9, 0, 0, 'x'}, // total = 0
+		{fragment.Marker, 9, 5, 2, 'x'}, // cur >= total
 	} {
 		q.enqueue(junk)
 		if q.count != 0 {
@@ -165,7 +165,7 @@ func TestRegistrationQueue_UntaggedDatagramQueuedAsIs(t *testing.T) {
 // The slot must hold the largest message the assembler can produce.
 func TestRegistrationQueue_MaxSizeMessageFitsSlot(t *testing.T) {
 	q := newRegistrationQueue(registrationQueueCapacity)
-	msg := testHandshakeMessage(transport.MaxFragmentedMessageSize)
+	msg := testHandshakeMessage(fragment.FragmentHeaderSize)
 	for _, d := range taggedFragments(t, msg, 1232) {
 		q.enqueue(d)
 	}

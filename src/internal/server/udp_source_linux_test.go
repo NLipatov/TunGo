@@ -12,6 +12,7 @@ import (
 	"time"
 
 	serverconfig "tungo/internal/config/server"
+	"tungo/internal/config/settings"
 	"tungo/internal/protocol"
 	udpcrypto "tungo/internal/protocol/chacha20/udp"
 	"tungo/internal/protocol/keys"
@@ -19,6 +20,8 @@ import (
 	"tungo/internal/protocol/servicepacket"
 	"tungo/internal/server/session"
 	serverudp "tungo/internal/server/udp"
+	"tungo/internal/transport/fragment"
+	udptransport "tungo/internal/transport/udp"
 
 	noiselib "github.com/flynn/noise"
 )
@@ -88,8 +91,10 @@ func TestUDPRepliesUseRequestDestination(t *testing.T) {
 				io.Reader
 				io.Writer
 			}{tunReader, io.Discard}, listener, repo, func() *noise.IKHandshake {
-				return noise.NewIKHandshakeServer(serverMLKEM.Public, serverMLKEM.Private, serverPub, serverPriv[:], allowed, cookies, noise.NewLoadMonitor(noise.DefaultLoadThreshold))
-			}, netip.MustParsePrefix("10.0.1.0/24"), netip.Prefix{})
+				return noise.NewIKHandshakeServer(serverMLKEM.Public, serverMLKEM.Private, serverPub, serverPriv[:], allowed, cookies, noise.NewLoadMonitor(noise.DefaultLoadThreshold), func(w io.Writer) io.Writer {
+					return fragment.NewWriter(w, udptransport.FragmentBudget(settings.DefaultMTU))
+				})
+			}, netip.MustParsePrefix("10.0.1.0/24"), netip.Prefix{}, settings.DefaultMTU)
 			if err != nil {
 				cancel()
 				_ = tunReader.Close()
@@ -127,7 +132,7 @@ func TestUDPRepliesUseRequestDestination(t *testing.T) {
 			}
 			client := dial()
 			handshake := noise.NewIKHandshakeClient(clientMLKEM.Public, clientMLKEM.Private, psk, serverMLKEM.Public)
-			if err := handshake.ClientSideHandshake(client); err != nil {
+			if err := handshake.ClientSideHandshake(fragment.NewReaderWriter(client, client, udptransport.FragmentBudget(settings.DefaultMTU))); err != nil {
 				t.Fatalf("handshake with %s: %v", destination, err)
 			}
 			clientCrypto, _, err := udpcrypto.NewFromHandshake(handshake, false)

@@ -14,6 +14,7 @@ import (
 	"tungo/internal/protocol/noise"
 	"tungo/internal/protocol/rekey"
 	"tungo/internal/server/session"
+	fragment "tungo/internal/transport/fragment"
 	transport "tungo/internal/transport/tcp"
 )
 
@@ -39,6 +40,10 @@ type epochController interface {
 	ActivateSendEpoch(uint16)
 	ObservePeerEpoch(uint16)
 	CurrentKeys() (clientToServer, serverToClient []byte)
+}
+
+type RemoteAddresser interface {
+	RemoteAddr() net.Addr
 }
 
 type newHandshake func() handshake
@@ -104,7 +109,7 @@ func (r *registrar) registerClient(conn net.Conn) (*session.Peer, *peerSender, i
 	// Wrap with read deadline so the server detects dead clients at the
 	// application level (no data within ServerIdleTimeout → connection closed).
 	deadlineConn := transport.WithReadDeadline(conn, settings.ServerIdleTimeout)
-	framingAdapter, fErr := transport.NewFramedConn(deadlineConn, r.mtu+chacha20.TCPOverhead)
+	framedConn, fErr := transport.NewFramedConn(deadlineConn, transport.FrameBudget(r.mtu))
 	if fErr != nil {
 		_ = conn.Close() // Prevent socket leak on framing adapter failure
 		return nil, nil, nil, fErr
@@ -114,7 +119,15 @@ func (r *registrar) registerClient(conn net.Conn) (*session.Peer, *peerSender, i
 	for attempt := 0; ; attempt++ {
 		h = r.newHandshake()
 		var handshakeErr error
-		clientID, handshakeErr = h.ServerSideHandshake(framingAdapter)
+		clientID, handshakeErr = h.ServerSideHandshake(struct {
+			io.Reader
+			io.Writer
+			RemoteAddresser
+		}{
+			fragment.NewReader(framedConn), // reader
+			framedConn,
+			framedConn,
+		})
 		if handshakeErr == nil {
 			break
 		}
@@ -122,20 +135,20 @@ func (r *registrar) registerClient(conn net.Conn) (*session.Peer, *peerSender, i
 			slog.Warn("TCP cookie sent, awaiting retry", "remote_addr", conn.RemoteAddr())
 			continue
 		}
-		_ = framingAdapter.Close()
+		_ = framedConn.Close()
 		return nil, nil, nil, fmt.Errorf("client %s failed registration: %w", conn.RemoteAddr(), handshakeErr)
 	}
 
 	internalIP, allocErr := addressing.AllocateClientIP(r.interfaceSubnet, clientID)
 	if allocErr != nil {
-		_ = framingAdapter.Close()
+		_ = framedConn.Close()
 		return nil, nil, nil, fmt.Errorf("client %s IP allocation failed: %w", conn.RemoteAddr(), allocErr)
 	}
 	slog.Info("TCP client registered", "remote_addr", conn.RemoteAddr(), "internal_ip", internalIP)
 
 	cryptoSession, epochController, err := r.newCrypto(h, true)
 	if err != nil {
-		_ = framingAdapter.Close()
+		_ = framedConn.Close()
 		return nil, nil, nil, fmt.Errorf("client %s failed registration: %w", conn.RemoteAddr(), err)
 	}
 	var rekeyCoordinator *rekey.ServerRekeyCoordinator
@@ -149,7 +162,7 @@ func (r *registrar) registerClient(conn net.Conn) (*session.Peer, *peerSender, i
 		r.sessionManager.Delete(existingPeer)
 		slog.Info("replacing existing session", "internal_ip", internalIP)
 	} else if !errors.Is(getErr, session.ErrNotFound) {
-		_ = framingAdapter.Close()
+		_ = framedConn.Close()
 		return nil, nil, nil, fmt.Errorf(
 			"connection closed: %s (internal IP %s lookup failed: %v)",
 			conn.RemoteAddr(),
@@ -181,5 +194,5 @@ func (r *registrar) registerClient(conn net.Conn) (*session.Peer, *peerSender, i
 	)
 	r.sessionManager.Add(peer)
 
-	return peer, sender, framingAdapter, nil
+	return peer, sender, framedConn, nil
 }

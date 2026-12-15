@@ -451,6 +451,7 @@ func TestIKHandshake_Server_ErrorBranches(t *testing.T) {
 			newTestAllowedPeers(nil),
 			mustCookieManager(t),
 			NewLoadMonitor(DefaultLoadThreshold),
+			passthroughWriter,
 		)
 
 		_, err := h.ServerSideHandshake(&queueTransport{reads: [][]byte{msg}})
@@ -570,7 +571,7 @@ func TestIKHandshake_EnforceCookieIfNeeded_ValidMAC2(t *testing.T) {
 
 	h := newTestServer(t, keys, cm, lm)
 	tr := &queueRemoteTransport{addr: netip.MustParseAddrPort("198.51.100.77:12345")}
-	if err := h.enforceCookieIfNeeded(tr, env.msg1, env.mac1, env.mac2, env.pattern); err != nil {
+	if err := h.enforceCookieIfNeeded(tr, tr.RemoteAddr(), env.msg1, env.mac1, env.mac2, env.pattern); err != nil {
 		t.Fatalf("expected nil for valid MAC2, got %v", err)
 	}
 }
@@ -596,7 +597,7 @@ func TestIKHandshake_CookieReplyUsesPatternServerKey(t *testing.T) {
 			t.Fatal(err)
 		}
 		tr := &queueRemoteTransport{addr: netip.MustParseAddrPort("198.51.100.78:12345")}
-		if err := h.enforceCookieIfNeeded(tr, env.msg1, env.mac1, env.mac2, env.pattern); !errors.Is(err, ErrCookieRequired) {
+		if err := h.enforceCookieIfNeeded(tr, tr.RemoteAddr(), env.msg1, env.mac1, env.mac2, env.pattern); !errors.Is(err, ErrCookieRequired) {
 			t.Fatalf("pattern %d: expected ErrCookieRequired, got %v", tc.pattern, err)
 		}
 		if _, err := DecryptCookieReply(tr.writes[0], ExtractClientEphemeral(env.msg1), tc.serverPub, tc.pattern); err != nil {
@@ -993,6 +994,7 @@ func TestIKHandshake_RespondRekeyRejectsDisabledClient(t *testing.T) {
 		peers,
 		mustCookieManager(t),
 		NewLoadMonitor(DefaultLoadThreshold),
+		passthroughWriter,
 	)
 	clientHS := completeLegacyRekeyV2Handshake(t, serverHS, clientKP, keys.x25519)
 	peers[string(clientKP.Public)] = testPeer{PublicKey: clientKP.Public, Enabled: false, ClientID: 1}
@@ -1004,5 +1006,83 @@ func TestIKHandshake_RespondRekeyRejectsDisabledClient(t *testing.T) {
 	}
 	if _, _, _, err := serverHS.RespondRekey(prologue, msg1, NoiseIK); !errors.Is(err, ErrPeerDisabled) {
 		t.Fatalf("rekey of a client disabled mid-session must fail with ErrPeerDisabled, got %v", err)
+	}
+}
+
+// markingWriter prefixes every message with 0xEE, so a test sees which
+// replies went through the server's fragment writer.
+type markingWriter struct{ w io.Writer }
+
+func (m markingWriter) Write(b []byte) (int, error) {
+	if _, err := m.w.Write(append([]byte{0xEE}, b...)); err != nil {
+		return 0, err
+	}
+	return len(b), nil
+}
+
+func newMarkingServer(t *testing.T, keys testServerKeys, lm *LoadMonitor, peers ...testPeer) *IKHandshake {
+	t.Helper()
+	return NewIKHandshakeServer(
+		keys.mlkem.Public,
+		keys.mlkem.Private,
+		keys.x25519.Public,
+		keys.x25519.Private,
+		newTestAllowedPeers(peers),
+		mustCookieManager(t),
+		lm,
+		func(w io.Writer) io.Writer { return markingWriter{w} },
+	)
+}
+
+// KEM clients reassemble fragments, so msg2 goes through the fragment writer;
+// legacy IK clients do not, so their msg2 is written as it is.
+func TestIKHandshake_FragmentWriterOnlyForKEMReplies(t *testing.T) {
+	keys := newTestServerKeys(t)
+	kemClient := newTestKEMClient(t)
+	ikKP, _ := ikCipherSuite.GenerateKeypair(nil)
+	peers := []testPeer{kemClient.peer(1, true), {PublicKey: ikKP.Public, Enabled: true, ClientID: 2}}
+
+	msg1, _, err := initiate(kemClient.kp, keys.mlkem.Public, nil, nil, kemClient.psk, NoiseIKnossPSK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kemTr := &queueTransport{reads: [][]byte{sealMsg1(msg1, keys.mlkem.Public, nil, NoiseIKnossPSK)}}
+	if _, err := newMarkingServer(t, keys, NewLoadMonitor(DefaultLoadThreshold), peers...).ServerSideHandshake(kemTr); err != nil {
+		t.Fatalf("KEM handshake: %v", err)
+	}
+	if len(kemTr.writes) != 1 || kemTr.writes[0][0] != 0xEE {
+		t.Fatal("KEM msg2 must go through the fragment writer")
+	}
+
+	ikTr := &queueTransport{reads: [][]byte{newClientMsg1WithVersion(t, ikKP.Private, ikKP.Public, keys.x25519.Public)}}
+	if _, err := newMarkingServer(t, keys, NewLoadMonitor(DefaultLoadThreshold), peers...).ServerSideHandshake(ikTr); err != nil {
+		t.Fatalf("IK handshake: %v", err)
+	}
+	if len(ikTr.writes) != 1 || ikTr.writes[0][0] == 0xEE {
+		t.Fatal("legacy IK msg2 must not go through the fragment writer")
+	}
+}
+
+// Under load the cookie reply to a KEM client goes through the fragment
+// writer too, so the client can tell it from a fragment.
+func TestIKHandshake_KEMCookieReplyGoesThroughFragmentWriter(t *testing.T) {
+	keys := newTestServerKeys(t)
+	kemClient := newTestKEMClient(t)
+	lm := NewLoadMonitor(1)
+	lm.handshakesPerSecond.Store(2) // force UnderLoad
+
+	msg1, _, err := initiate(kemClient.kp, keys.mlkem.Public, nil, nil, kemClient.psk, NoiseIKnossPSK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := &queueRemoteTransport{
+		queueTransport: queueTransport{reads: [][]byte{sealMsg1(msg1, keys.mlkem.Public, nil, NoiseIKnossPSK)}},
+		addr:           netip.MustParseAddrPort("198.51.100.79:12345"),
+	}
+	if _, err := newMarkingServer(t, keys, lm, kemClient.peer(1, true)).ServerSideHandshake(tr); !errors.Is(err, ErrCookieRequired) {
+		t.Fatalf("expected ErrCookieRequired, got %v", err)
+	}
+	if len(tr.writes) != 1 || tr.writes[0][0] != 0xEE || !IsCookieReply(tr.writes[0][1:]) {
+		t.Fatal("KEM cookie reply must go through the fragment writer")
 	}
 }

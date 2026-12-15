@@ -56,6 +56,8 @@ type IKHandshake struct {
 
 	// pendingRekey keeps the initiator state between Init and Ack.
 	pendingRekey *noiselib.HandshakeState
+
+	fragmentWriter func(io.Writer) io.Writer
 }
 
 type sessionMaterial struct {
@@ -78,6 +80,7 @@ func NewIKHandshakeServer(
 	allowedPeers AllowedPeersLookup,
 	cookieManager *CookieManager,
 	loadMonitor *LoadMonitor,
+	fragmentWriter func(io.Writer) io.Writer,
 ) *IKHandshake {
 	return &IKHandshake{
 		serverMLKEM1024PubKey:  serverMLKEM1024PubKey,
@@ -87,6 +90,7 @@ func NewIKHandshakeServer(
 		allowedPeers:           allowedPeers,
 		cookieManager:          cookieManager,
 		loadMonitor:            loadMonitor,
+		fragmentWriter:         fragmentWriter,
 	}
 }
 
@@ -144,9 +148,13 @@ func (h *IKHandshake) ServerSideHandshake(conn HandshakeTransport) (int, error) 
 	if err != nil {
 		return 0, fmt.Errorf("noise: unseal msg1: %w", err)
 	}
+	writer := io.Writer(conn)
+	if pattern == NoiseIKnossPSK {
+		writer = h.fragmentWriter(conn) // KEM clients reassemble; legacy IK replies stay raw
+	}
 	msg1, mac1, mac2, pattern := msg1Envelope.msg1, msg1Envelope.mac1, msg1Envelope.mac2, msg1Envelope.pattern
 	h.loadMonitor.RecordHandshake()
-	if err := h.enforceCookieIfNeeded(conn, msg1, mac1, mac2, pattern); err != nil {
+	if err := h.enforceCookieIfNeeded(writer, conn.RemoteAddr(), msg1, mac1, mac2, pattern); err != nil {
 		return 0, err
 	}
 	outcome, err := respond(noiselib.DHKey{
@@ -172,7 +180,7 @@ func (h *IKHandshake) ServerSideHandshake(conn HandshakeTransport) (int, error) 
 	if err != nil {
 		return 0, err
 	}
-	if _, err := conn.Write(outcome.msg2); err != nil {
+	if _, err := writer.Write(outcome.msg2); err != nil {
 		return 0, fmt.Errorf("noise: send msg2: %w", err)
 	}
 	h.applySessionMaterial(outcome.material)
@@ -181,7 +189,8 @@ func (h *IKHandshake) ServerSideHandshake(conn HandshakeTransport) (int, error) 
 }
 
 func (h *IKHandshake) enforceCookieIfNeeded(
-	conn HandshakeTransport,
+	conn io.Writer,
+	remoteAddr net.Addr,
 	msg1, mac1, mac2 []byte,
 	pattern HandshakePattern,
 ) error {
@@ -189,7 +198,7 @@ func (h *IKHandshake) enforceCookieIfNeeded(
 		return nil
 	}
 	clientEphemeral := ExtractClientEphemeral(msg1)
-	clientIP, err := transport.NetipAddrFrom(conn.RemoteAddr())
+	clientIP, err := transport.NetipAddrFrom(remoteAddr)
 	if err != nil {
 		return err
 	}
@@ -262,7 +271,7 @@ func respond(
 	}, nil
 }
 
-func (h *IKHandshake) ClientSideHandshake(conn net.Conn) error {
+func (h *IKHandshake) ClientSideHandshake(conn io.ReadWriter) error {
 	handshakePattern := NoiseIKnossPSK
 	initiatorStaticKeyPair := noiselib.DHKey{
 		Private: h.clientPrivKey,
@@ -408,7 +417,7 @@ func (h *IKHandshake) applySessionMaterial(material sessionMaterial) {
 }
 
 func readMsg(
-	conn HandshakeTransport,
+	conn io.ReadWriter,
 ) ([]byte, error) {
 	buf := make([]byte, 1024*5)
 	n, err := conn.Read(buf)

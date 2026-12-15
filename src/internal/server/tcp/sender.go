@@ -49,7 +49,6 @@ func newPeerSender(
 	},
 	mtu int,
 ) *peerSender {
-	maxFrameSize := mtu + chacha20.TCPOverhead
 	return &peerSender{
 		writeCloser:  writeCloser,
 		crypto:       crypto,
@@ -57,10 +56,10 @@ func newPeerSender(
 		dataq:        make(chan dataSendTask, 1024),
 		closing:      make(chan struct{}),
 		done:         make(chan struct{}),
-		maxFrameSize: maxFrameSize,
+		maxFrameSize: transport.FrameBudget(mtu),
 		bufferPool: sync.Pool{
 			New: func() any {
-				buffer := make([]byte, maxFrameSize)
+				buffer := make([]byte, transport.FrameBudget(mtu))
 				return &buffer
 			},
 		},

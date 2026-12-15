@@ -177,7 +177,7 @@ func (c *Client) runTunnel(
 		if !ok {
 			return fmt.Errorf("udp transport must be *net.UDPConn, got %T", conn)
 		}
-		tunnel := udp.New(ctx, udpConn, tun, crypto, rekey, allowed)
+		tunnel := udp.New(ctx, udpConn, tun, crypto, rekey, allowed, activeSettings.MTU)
 		c.ready.Store(true)
 		c.sessionReadyAt = time.Now()
 		slog.Info("tunneling traffic via TUN device")

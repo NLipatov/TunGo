@@ -12,6 +12,8 @@ import (
 	"tungo/internal/config/settings"
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/servicepacket"
+	"tungo/internal/transport/fragment"
+	udptransport "tungo/internal/transport/udp"
 
 	"golang.org/x/crypto/chacha20poly1305"
 )
@@ -32,6 +34,8 @@ type transportHandler struct {
 	lastPingSentAt time.Time
 	pingBuf        []byte
 	readActivity   *stopwatch.Stopwatch
+	assembler      fragment.Assembler
+	mtu            int
 }
 
 func newTransportHandler(
@@ -41,6 +45,7 @@ func newTransportHandler(
 	crypto chacha20.Crypto,
 	rekey transportRekey,
 	egress sender,
+	mtu int,
 ) *transportHandler {
 	const pingLen = udpPayloadOffset + 3
 	return &transportHandler{
@@ -52,12 +57,12 @@ func newTransportHandler(
 		egress:       egress,
 		pingBuf:      make([]byte, pingLen, pingLen+chacha20poly1305.Overhead),
 		readActivity: stopwatch.New(),
+		mtu:          mtu,
 	}
 }
 
 func (t *transportHandler) HandleTransport() error {
-	var buffer [settings.DefaultEthernetMTU + chacha20.UDPOverhead]byte
-
+	buffer := make([]byte, udptransport.FrameBudget(t.mtu))
 	for {
 		select {
 		case <-t.ctx.Done():
@@ -134,6 +139,15 @@ func (t *transportHandler) handleControlplane(
 			return true, err
 		}
 		return true, nil
+	case servicepacket.Fragment:
+		assembled, done, err := t.assembler.Assemble(plaintext[servicepacket.HeaderLen:])
+		if err != nil || !done {
+			return true, nil
+		}
+		if kind, ok := servicepacket.Parse(assembled); !ok || kind == servicepacket.Fragment {
+			return true, nil
+		}
+		return t.handleControlplane(carrierEpoch, assembled)
 	default:
 		// ignore unknown service_packet packets (including Pong — recv timer already reset above)
 		return true, nil
