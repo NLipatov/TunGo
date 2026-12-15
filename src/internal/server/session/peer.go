@@ -47,8 +47,8 @@ type Peer struct {
 	closed       atomic.Bool
 	lastActivity atomic.Int64 // unix seconds
 	roamedAddr   atomic.Pointer[netip.AddrPort]
-	cryptoMu     sync.RWMutex       // protects crypto from concurrent zeroize
-	assembler    fragment.Assembler // service-frame fragments; UDP receive loop only
+	cryptoMu     sync.RWMutex // protects crypto from concurrent zeroize
+	assembler    fragment.Assembler
 }
 
 func NewPeer(
@@ -234,8 +234,7 @@ func (p *Peer) markClosed() {
 
 // AssembleFragment adds the body of one Fragment service frame and returns
 // the service packet once all of its fragments have arrived (see
-// udp.Assembler.Assemble). The assembler is not safe for concurrent use: only
-// the UDP receive loop may call it, and other transports never do.
+// fragment.Assembler.Assemble). The assembler is not safe for concurrent use.
 func (p *Peer) AssembleFragment(fragment []byte) ([]byte, bool, error) {
 	return p.assembler.Assemble(fragment)
 }

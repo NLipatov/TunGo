@@ -15,7 +15,9 @@ import (
 	"tungo/internal/protocol/noise"
 	"tungo/internal/protocol/servicepacket"
 	"tungo/internal/server/session"
+	"tungo/internal/transport/fragment"
 	tcptransport "tungo/internal/transport/tcp"
+	transport "tungo/internal/transport/tcp"
 )
 
 // Server moves packets between a TUN device and TCP-style client transports.
@@ -200,6 +202,23 @@ func (s *Server) handleService(peer *session.Peer, sender *peerSender, carrierEp
 		return true, nil
 	}
 	if rekeyed {
+		if kind, ok := servicepacket.Parse(response); ok && kind == servicepacket.RekeyAckV3 {
+			budget := transport.ServicePacketBudget(s.mtu)
+			fragments, err := fragment.Split(response, budget)
+			if err != nil {
+				return true, err
+			}
+			for i, fragment := range fragments {
+				var after func()
+				if i == len(fragments)-1 {
+					after = func() { peer.ActivateSendEpoch(epoch) }
+				}
+				if err := s.sendControl(sender, servicepacket.Fragment, fragment, after); err != nil {
+					return true, err
+				}
+			}
+			return true, nil
+		}
 		return true, sender.SendControl(response, func() {
 			peer.ActivateSendEpoch(epoch)
 		})
@@ -211,6 +230,15 @@ func (s *Server) handleService(peer *session.Peer, sender *peerSender, carrierEp
 	switch kind {
 	case servicepacket.Ping:
 		return true, s.sendControl(sender, servicepacket.Pong, nil, nil)
+	case servicepacket.Fragment:
+		assembled, done, err := peer.AssembleFragment(plaintext[servicepacket.HeaderLen:])
+		if err != nil || !done {
+			return true, nil
+		}
+		if kind, ok := servicepacket.Parse(assembled); !ok || kind == servicepacket.Fragment {
+			return true, nil
+		}
+		return s.handleService(peer, sender, carrierEpoch, assembled)
 	}
 	return true, nil
 }

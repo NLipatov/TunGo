@@ -4,12 +4,16 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"golang.org/x/crypto/chacha20poly1305"
 	"io"
 	"log/slog"
 	"net"
 	"net/netip"
 	"strings"
 	"testing"
+	"tungo/internal/transport/fragment"
+	tcptransport "tungo/internal/transport/tcp"
 
 	"tungo/internal/config/settings"
 	"tungo/internal/protocol/chacha20"
@@ -88,11 +92,69 @@ type epochManager struct {
 // rekeyResponder records the Noise pattern chosen by the coordinator.
 type rekeyResponder struct {
 	pattern *noise.HandshakePattern
+	msg2    []byte // "noise-msg2" when empty
+	msg1s   *[][]byte
 }
 
-func (r rekeyResponder) RespondRekey(_, _ []byte, pattern noise.HandshakePattern) ([]byte, []byte, []byte, error) {
+func (r rekeyResponder) RespondRekey(_, msg1 []byte, pattern noise.HandshakePattern) ([]byte, []byte, []byte, error) {
 	*r.pattern = pattern
-	return []byte("noise-msg2"), bytes.Repeat([]byte{3}, 32), bytes.Repeat([]byte{4}, 32), nil
+	if r.msg1s != nil {
+		*r.msg1s = append(*r.msg1s, bytes.Clone(msg1))
+	}
+	msg2 := r.msg2
+	if len(msg2) == 0 {
+		msg2 = []byte("noise-msg2")
+	}
+	return msg2, bytes.Repeat([]byte{3}, 32), bytes.Repeat([]byte{4}, 32), nil
+}
+
+// sendEpochRecorder records the server send epoch each frame is encrypted under.
+type sendEpochRecorder struct {
+	plaintextCrypto
+	fsm    *rekey.StateMachine
+	epochs []uint16
+}
+
+func (c *sendEpochRecorder) Encrypt(data []byte) ([]byte, error) {
+	c.epochs = append(c.epochs, c.fsm.SendEpoch())
+	return data, nil
+}
+
+// assembleAck reassembles the service packet the server sent as Fragment
+// service packets and checks every frame against FrameBudget for mtu.
+func assembleAck(t *testing.T, packets <-chan []byte, count, mtu int) []byte {
+	t.Helper()
+	var assembler fragment.Assembler
+	for i := range count {
+		frame := waitPacket(t, packets)
+		// The plaintext crypto keeps the epoch prefix and leaves out the tag.
+		if size := len(frame) + chacha20poly1305.Overhead; size > tcptransport.FrameBudget(mtu) {
+			t.Fatalf("frame %d is %d bytes once encrypted, exceeds %d", i, size, tcptransport.FrameBudget(mtu))
+		}
+		packet := frame[chacha20.TCPEpochPrefixSize:]
+		if kind, ok := servicepacket.Parse(packet); !ok || kind != servicepacket.Fragment {
+			t.Fatalf("frame %d kind=%v ok=%v, want Fragment", i, kind, ok)
+		}
+		msg, done, err := assembler.Assemble(packet[servicepacket.HeaderLen:])
+		if err != nil {
+			t.Fatalf("frame %d: %v", i, err)
+		}
+		if done {
+			if i != count-1 {
+				t.Fatalf("assembled after %d of %d frames", i+1, count)
+			}
+			return msg
+		}
+	}
+	t.Fatalf("ack not assembled from %d frames", count)
+	return nil
+}
+
+// fragmentCount is the number of Fragment service packets a message of size
+// bytes takes on TCP with mtu.
+func fragmentCount(size, mtu int) int {
+	piece := tcptransport.ServicePacketBudget(mtu) - fragment.FragmentHeaderSize
+	return (size + piece - 1) / piece
 }
 
 var noiseRekeyCases = []struct {
@@ -284,13 +346,19 @@ func TestServer_NoiseRekeySendsAckAndActivatesTCP(t *testing.T) {
 			writer := newRecordingWriteCloser()
 			sender := startPeerSender(t, writer, &plaintextCrypto{})
 			peer := session.NewPeer(&plaintextCrypto{}, coordinator, netip.Addr{}, netip.AddrPort{}, sender)
-			server := &Server{}
+			server := &Server{mtu: settings.DefaultEthernetMTU}
 
 			handled, err := server.handleService(peer, sender, 0, init)
 			if err != nil || !handled {
 				t.Fatalf("handled=%v err=%v", handled, err)
 			}
-			response := waitPacket(t, writer.packets)[chacha20.TCPEpochPrefixSize:]
+			var response []byte
+			if tc.ack == servicepacket.RekeyAckV3 {
+				// The V3 ack always travels as Fragment service packets.
+				response = assembleAck(t, writer.packets, 1, settings.DefaultEthernetMTU)
+			} else {
+				response = waitPacket(t, writer.packets)[chacha20.TCPEpochPrefixSize:]
+			}
 			// Close waits for the writer, so the activation scheduled after the ack has run.
 			if err := sender.Close(); err != nil {
 				t.Fatal(err)
@@ -306,5 +374,90 @@ func TestServer_NoiseRekeySendsAckAndActivatesTCP(t *testing.T) {
 				t.Fatalf("send epoch=%d, want 1", got)
 			}
 		})
+	}
+}
+
+// An ML-KEM RekeyAckV3 (~3.2 KB) goes out as Fragment service packets that
+// each fit FrameBudget, all under the old send epoch: the server switches to
+// the new epoch only after the last fragment, once the client can rekey.
+func TestServer_RekeyAckV3FragmentsFitFrameAndKeepOldEpoch(t *testing.T) {
+	msg2 := bytes.Repeat([]byte{7}, 3184) // Noise IKnoss+psk2+mlkem msg2 with an empty payload
+	for _, mtu := range []int{settings.MinimumIPv4MTU, settings.DefaultMTU, settings.MaximumMTU} {
+		t.Run(fmt.Sprintf("mtu_%d", mtu), func(t *testing.T) {
+			init := append(make([]byte, servicepacket.HeaderLen), []byte("noise-msg1")...)
+			if err := servicepacket.Encode(servicepacket.RekeyInitV3, init); err != nil {
+				t.Fatal(err)
+			}
+			var pattern noise.HandshakePattern
+			fsm := rekey.NewStateMachine(&epochManager{}, bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32))
+			coordinator := tunnelrekey.NewServerRekeyCoordinator(fsm, rekeyResponder{pattern: &pattern, msg2: msg2})
+			writer := newRecordingWriteCloser()
+			crypto := &sendEpochRecorder{fsm: fsm}
+			sender := newPeerSender(writer, crypto, mtu)
+			go sender.processSendQueue()
+			t.Cleanup(func() { _ = sender.Close() })
+			peer := session.NewPeer(&plaintextCrypto{}, coordinator, netip.Addr{}, netip.AddrPort{}, sender)
+			server := &Server{mtu: mtu}
+
+			if handled, err := server.handleService(peer, sender, 0, init); err != nil || !handled {
+				t.Fatalf("handled=%v err=%v", handled, err)
+			}
+			count := fragmentCount(servicepacket.HeaderLen+len(msg2), mtu)
+			ack := assembleAck(t, writer.packets, count, mtu)
+			if err := sender.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if kind, ok := servicepacket.Parse(ack); !ok || kind != servicepacket.RekeyAckV3 {
+				t.Fatalf("assembled kind=%v ok=%v, want RekeyAckV3", kind, ok)
+			}
+			if !bytes.Equal(ack[servicepacket.HeaderLen:], msg2) {
+				t.Fatal("assembled ack body differs from msg2")
+			}
+			for i, epoch := range crypto.epochs {
+				if epoch != 0 {
+					t.Fatalf("fragment %d encrypted under epoch %d, want the old epoch 0", i, epoch)
+				}
+			}
+			if got := fsm.SendEpoch(); got != 1 {
+				t.Fatalf("send epoch=%d after the ack, want 1", got)
+			}
+		})
+	}
+}
+
+// A RekeyInitV3 split into Fragment service packets is reassembled and
+// answered once, after its last fragment.
+func TestServer_AssemblesFragmentedRekeyInit(t *testing.T) {
+	msg1 := bytes.Repeat([]byte{5}, 4736) // Noise IKnoss+psk2+mlkem msg1 with an empty payload
+	init := append(make([]byte, servicepacket.HeaderLen), msg1...)
+	if err := servicepacket.Encode(servicepacket.RekeyInitV3, init); err != nil {
+		t.Fatal(err)
+	}
+	pieces, err := fragment.Split(init, tcptransport.ServicePacketBudget(settings.DefaultMTU))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pattern noise.HandshakePattern
+	var msg1s [][]byte
+	fsm := rekey.NewStateMachine(&epochManager{}, bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32))
+	coordinator := tunnelrekey.NewServerRekeyCoordinator(fsm, rekeyResponder{pattern: &pattern, msg1s: &msg1s})
+	sender := startPeerSender(t, newRecordingWriteCloser(), &plaintextCrypto{})
+	peer := session.NewPeer(&plaintextCrypto{}, coordinator, netip.Addr{}, netip.AddrPort{}, sender)
+	server := &Server{mtu: settings.DefaultMTU}
+
+	for i, piece := range pieces {
+		packet := append(make([]byte, servicepacket.HeaderLen), piece...)
+		if err := servicepacket.Encode(servicepacket.Fragment, packet); err != nil {
+			t.Fatal(err)
+		}
+		if handled, err := server.handleService(peer, sender, 0, packet); err != nil || !handled {
+			t.Fatalf("fragment %d: handled=%v err=%v", i, handled, err)
+		}
+		if last := i == len(pieces)-1; (len(msg1s) == 1) != last {
+			t.Fatalf("after fragment %d: responder called %d times", i, len(msg1s))
+		}
+	}
+	if !bytes.Equal(msg1s[0], msg1) || pattern != noise.NoiseIKnossPSK {
+		t.Fatalf("responder got %d bytes with pattern %d, want the whole msg1 as IKnoss+psk2", len(msg1s[0]), pattern)
 	}
 }
