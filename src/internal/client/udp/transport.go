@@ -2,26 +2,21 @@ package udp
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"time"
 
 	"tungo/internal/client/stopwatch"
 	"tungo/internal/config/settings"
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/servicepacket"
-	"tungo/internal/transport/fragment"
 	udptransport "tungo/internal/transport/udp"
 
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
-type transportRekey interface {
-	ObservePeerEpoch(epoch uint16)
-	ActivateSendEpoch(epoch uint16)
-	HandleRekeyAck(carrierEpoch uint16, plaindata []byte) (ok bool, err error)
+type serviceHandler interface {
+	Handle(carrierEpoch uint16, plaintext []byte) (bool, error)
 }
 
 type transportHandler struct {
@@ -29,12 +24,12 @@ type transportHandler struct {
 	reader         io.Reader
 	writer         io.Writer
 	crypto         chacha20.Crypto
-	rekey          transportRekey
 	egress         sender
 	lastPingSentAt time.Time
 	pingBuf        []byte
 	readActivity   *stopwatch.Stopwatch
-	assembler      fragment.Assembler
+	rekey          rekeySession
+	serviceHandler serviceHandler
 	mtu            int
 }
 
@@ -43,21 +38,23 @@ func newTransportHandler(
 	reader io.Reader,
 	writer io.Writer,
 	crypto chacha20.Crypto,
-	rekey transportRekey,
 	egress sender,
+	rekey rekeySession,
+	serviceHandler serviceHandler,
 	mtu int,
 ) *transportHandler {
 	const pingLen = udpPayloadOffset + 3
 	return &transportHandler{
-		ctx:          ctx,
-		reader:       reader,
-		writer:       writer,
-		crypto:       crypto,
-		rekey:        rekey,
-		egress:       egress,
-		pingBuf:      make([]byte, pingLen, pingLen+chacha20poly1305.Overhead),
-		readActivity: stopwatch.New(),
-		mtu:          mtu,
+		ctx:            ctx,
+		reader:         reader,
+		writer:         writer,
+		crypto:         crypto,
+		egress:         egress,
+		pingBuf:        make([]byte, pingLen, pingLen+chacha20poly1305.Overhead),
+		readActivity:   stopwatch.New(),
+		rekey:          rekey,
+		serviceHandler: serviceHandler,
+		mtu:            mtu,
 	}
 }
 
@@ -88,7 +85,7 @@ func (t *transportHandler) handleDatagram(pkt []byte) (int, error) {
 		return 0, nil
 	}
 
-	decrypted, carrierEpoch, decryptionErr := t.crypto.Decrypt(pkt)
+	plaintext, epoch, decryptionErr := t.crypto.Decrypt(pkt)
 	if decryptionErr != nil {
 		// Drop undecryptable packets without terminating session.
 		// If session is truly broken, keepalive timeout will detect it.
@@ -96,62 +93,19 @@ func (t *transportHandler) handleDatagram(pkt []byte) (int, error) {
 		return 0, nil
 	}
 	t.readActivity.Reset()
-
-	// Authentication proves the peer epoch; UDP uses the same event to promote send.
-	t.rekey.ObservePeerEpoch(carrierEpoch)
-	t.rekey.ActivateSendEpoch(carrierEpoch)
-
-	if handled, err := t.handleControlplane(carrierEpoch, decrypted); handled {
+	t.rekey.ObservePeerEpoch(epoch)
+	t.rekey.ActivateSendEpoch(epoch)
+	if handled, err := t.serviceHandler.Handle(epoch, plaintext); handled {
 		return 0, err
 	}
-
-	_, writeErr := t.writer.Write(decrypted)
+	_, writeErr := t.writer.Write(plaintext)
 	if writeErr != nil {
 		if t.ctx.Err() != nil {
 			return 0, nil
 		}
 		return 0, fmt.Errorf("failed to write to TUN: %s", writeErr)
 	}
-	return len(decrypted), nil
-}
-
-// errEpochExhausted is returned when server signals epoch exhaustion.
-// Client should reconnect with a fresh handshake.
-var errEpochExhausted = errors.New("epoch exhausted; reconnect required")
-
-func (t *transportHandler) handleControlplane(
-	carrierEpoch uint16,
-	plaintext []byte,
-) (handled bool, err error) {
-	spType, spOk := servicepacket.Parse(plaintext)
-	if !spOk {
-		return false, nil
-	}
-
-	switch spType {
-	case servicepacket.EpochExhausted:
-		// Server cannot create new epochs - reconnect immediately.
-		slog.Warn("received EpochExhausted from server, initiating reconnect")
-		return true, errEpochExhausted
-	case servicepacket.RekeyAckV3:
-		if _, err := t.rekey.HandleRekeyAck(carrierEpoch, plaintext); err != nil {
-			slog.Error("rekey ack install/apply failed", "err", err)
-			return true, err
-		}
-		return true, nil
-	case servicepacket.Fragment:
-		assembled, done, err := t.assembler.Assemble(plaintext[servicepacket.HeaderLen:])
-		if err != nil || !done {
-			return true, nil
-		}
-		if kind, ok := servicepacket.Parse(assembled); !ok || kind == servicepacket.Fragment {
-			return true, nil
-		}
-		return t.handleControlplane(carrierEpoch, assembled)
-	default:
-		// ignore unknown service_packet packets (including Pong — recv timer already reset above)
-		return true, nil
-	}
+	return len(plaintext), nil
 }
 
 func (t *transportHandler) checkLiveness() error {

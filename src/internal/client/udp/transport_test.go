@@ -12,6 +12,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"tungo/internal/client/control"
+	"tungo/internal/transport/fragment"
 
 	"tungo/internal/client/packetsender"
 	"tungo/internal/config/settings"
@@ -66,6 +68,26 @@ func (r testTransportRekey) ActivateSendEpoch(epoch uint16) {
 	}
 }
 
+// MaybeBuildRekeyInit never starts a rekey: transport tests drive only the
+// receive path.
+func (testTransportRekey) MaybeBuildRekeyInit(time.Time, []byte) ([]byte, bool, error) {
+	return nil, false, nil
+}
+
+// newTestTransportHandlerWith wires a transport handler with the service
+// handler the client builds, over rekey.
+func newTestTransportHandlerWith(
+	ctx context.Context,
+	reader io.Reader,
+	writer io.Writer,
+	crypto corechacha20.Crypto,
+	egress sender,
+	rekey rekeySession,
+	mtu int,
+) *transportHandler {
+	return newTransportHandler(ctx, reader, writer, crypto, egress, rekey, control.NewHandler(&fragment.Assembler{}, rekey), mtu)
+}
+
 func (r testTransportRekey) HandleRekeyAck(epoch uint16, packet []byte) (bool, error) {
 	if r.ack == nil {
 		return false, nil
@@ -86,77 +108,13 @@ func newTestTransportHandler(
 		egress = discardEgress{}
 	}
 	// The rekey session is a required dependency; the fake ignores whatever a test leaves unset.
-	return newTransportHandler(ctx, reader, writer, crypto, testTransportRekey{epoch: epoch, ack: ack}, egress, settings.DefaultMTU)
+	return newTestTransportHandlerWith(ctx, reader, writer, crypto, egress, testTransportRekey{epoch: epoch, ack: ack}, settings.DefaultMTU)
 }
 
 // discardEgress is a sender for tests that do not inspect outgoing packets.
 type discardEgress struct{}
 
 func (discardEgress) Send([]byte) error { return nil }
-
-// Service frames are consumed by the control plane (handled=true, so they are
-// never written to TUN); only RekeyAckV3 is applied. An IP packet is not a
-// service frame and is left for the data path.
-func TestHandleControlplane_ServiceFramesNeverReachTUN(t *testing.T) {
-	service := func(kind servicepacket.HeaderType) []byte {
-		packet := make([]byte, 3)
-		if err := servicepacket.Encode(kind, packet); err != nil {
-			t.Fatal(err)
-		}
-		return packet
-	}
-	ipv4 := make([]byte, 20)
-	ipv4[0] = 0x45
-
-	for _, tc := range []struct {
-		name     string
-		payload  []byte
-		ackCalls int
-		handled  bool
-	}{
-		{"v3 ack is applied", service(servicepacket.RekeyAckV3), 1, true},
-		{"legacy v1 ack is dropped", service(servicepacket.RekeyAck), 0, true},
-		{"legacy v2 ack is dropped", service(servicepacket.RekeyAckV2), 0, true},
-		{"pong is dropped", service(servicepacket.Pong), 0, true},
-		{"unknown service type is dropped", service(servicepacket.HeaderType(0xEE)), 0, true},
-		{"ip packet is left for TUN", ipv4, 0, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			recorder := &rekeyAckRecorder{}
-			handler := newTestTransportHandler(context.Background(), nil, nil, nil, nil, recorder, nil)
-			handled, err := handler.handleControlplane(0, tc.payload)
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if handled != tc.handled {
-				t.Fatalf("handled=%v, want %v", handled, tc.handled)
-			}
-			if recorder.calls != tc.ackCalls {
-				t.Fatalf("rekey ack calls=%d, want %d", recorder.calls, tc.ackCalls)
-			}
-		})
-	}
-}
-
-// A failed ack means client and server epochs diverged; the error must end the
-// session (returned to the caller) so the client reconnects.
-func TestHandleControlplane_FailedRekeyFinishEndsSession(t *testing.T) {
-	ctrl := rekey.NewStateMachine(dummyEpochManager{}, make([]byte, 32), make([]byte, 32))
-	initiator := &fakeRekeyInitiator{finishErr: errors.New("finish rekey failed")}
-	coordinator := tunnelrekey.NewClientRekeyCoordinator(ctrl, time.Millisecond, time.Now().Add(-time.Second), initiator)
-	if _, ok, err := coordinator.MaybeBuildRekeyInit(time.Now(), make([]byte, testRekeyPacketLen)); err != nil || !ok {
-		t.Fatalf("seed pending rekey: ok=%v err=%v", ok, err)
-	}
-	handler := newTestTransportHandler(context.Background(), nil, nil, nil, ctrl, coordinator, nil)
-
-	handled, err := handler.handleControlplane(0, buildTestRekeyAck(t))
-	if !handled {
-		t.Fatal("a rekey ack must never reach TUN")
-	}
-	if !errors.Is(err, initiator.finishErr) {
-		t.Fatalf("want the failed finish to end the session, got %v", err)
-	}
-}
 
 // thTestCrypto implements chacha20.Crypto for testing TransportHandler
 // Only Decrypt is used in tests.
@@ -813,8 +771,8 @@ func TestHandleTransport_NilRekeyController(t *testing.T) {
 }
 
 func TestHandleTransport_EncryptedPong_ConsumedSilently(t *testing.T) {
-	// When decrypted data is a Pong service packet, handleControlplane should
-	// return handled=true, err=nil (default case), and no TUN write occurs.
+	// A Pong is a service packet: the service handler consumes it and the
+	// transport must not write it to TUN.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 

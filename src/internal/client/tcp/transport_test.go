@@ -7,11 +7,13 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"tungo/internal/client/control"
 	"tungo/internal/config/settings"
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/chacha20/rekey"
 	tunnelrekey "tungo/internal/protocol/rekey"
 	"tungo/internal/protocol/servicepacket"
+	"tungo/internal/transport/fragment"
 
 	"golang.org/x/crypto/chacha20poly1305"
 )
@@ -71,6 +73,26 @@ func (r testTransportRekey) ObservePeerEpoch(epoch uint16) {
 	}
 }
 
+// MaybeBuildRekeyInit never starts a rekey: transport tests drive only the
+// receive path.
+func (testTransportRekey) MaybeBuildRekeyInit(time.Time, []byte) ([]byte, bool, error) {
+	return nil, false, nil
+}
+
+// newTestTransportHandlerWith wires a transport handler with the service
+// handler the client builds, over rekey.
+func newTestTransportHandlerWith(
+	ctx context.Context,
+	reader io.Reader,
+	writer io.Writer,
+	crypto chacha20.Crypto,
+	egress sender,
+	rekey rekeySession,
+	mtu int,
+) *transportHandler {
+	return newTransportHandler(ctx, reader, writer, crypto, egress, rekey, control.NewHandler(&fragment.Assembler{}, rekey), mtu)
+}
+
 func (r testTransportRekey) HandleRekeyAck(epoch uint16, packet []byte) (bool, error) {
 	if r.ack == nil {
 		return false, nil
@@ -91,7 +113,7 @@ func newTestTransportHandler(
 		egress = discardEgress{}
 	}
 	// The rekey session is a required dependency; the fake ignores whatever a test leaves unset.
-	return newTransportHandler(ctx, reader, writer, crypto, testTransportRekey{epoch: epoch, ack: ack}, egress, settings.DefaultEthernetMTU)
+	return newTestTransportHandlerWith(ctx, reader, writer, crypto, egress, testTransportRekey{epoch: epoch, ack: ack}, settings.DefaultEthernetMTU)
 }
 
 // discardEgress is a sender for tests that do not inspect outgoing packets.
@@ -365,7 +387,7 @@ func TestTransportHandler_EpochExhausted_ReturnsError(t *testing.T) {
 		&TransportHandlerMockCrypto{decOut: epochPayload}, ctrl, nil, nil)
 
 	err := h.HandleTransport()
-	if !errors.Is(err, errEpochExhausted) {
+	if !errors.Is(err, chacha20.ErrEpochExhausted) {
 		t.Fatalf("want ErrEpochExhausted, got %v", err)
 	}
 }
@@ -633,7 +655,7 @@ func TestTransportHandler_FullSizeFrameFollowsMTU(t *testing.T) {
 	const mtu = settings.MaximumMTU
 	frame := make([]byte, mtu+chacha20.TCPOverhead)
 	crypto := &transportDecryptRecorder{TransportHandlerMockCrypto: TransportHandlerMockCrypto{decOut: []byte{9}}}
-	h := newTransportHandler(context.Background(),
+	h := newTestTransportHandlerWith(context.Background(),
 		rdr(
 			struct {
 				data []byte
@@ -644,7 +666,7 @@ func TestTransportHandler_FullSizeFrameFollowsMTU(t *testing.T) {
 				err  error
 			}{nil, io.EOF},
 		),
-		&TransportHandlerMockWriter{}, crypto, testTransportRekey{}, discardEgress{}, mtu)
+		&TransportHandlerMockWriter{}, crypto, discardEgress{}, testTransportRekey{}, mtu)
 
 	if err := h.HandleTransport(); err != io.EOF {
 		t.Fatalf("want io.EOF, got %v", err)

@@ -4,8 +4,10 @@ import (
 	"context"
 	"io"
 	"net/netip"
+	"tungo/internal/client/control"
 	"tungo/internal/client/packetsender"
 	"tungo/internal/protocol/chacha20"
+	"tungo/internal/transport/fragment"
 )
 
 type sender interface {
@@ -14,7 +16,9 @@ type sender interface {
 
 type rekeySession interface {
 	rekeyInitiator
-	transportRekey
+
+	ObservePeerEpoch(epoch uint16)
+	HandleRekeyAck(epoch uint16, plaindata []byte) (ok bool, err error)
 }
 
 // Client moves packets between a TUN device and a TCP-style transport.
@@ -36,7 +40,8 @@ func New(
 ) *Client {
 	outbound := packetsender.New(transport, crypto)
 	tunHandler := newTunHandler(ctx, tun, outbound, rekey, allowedSources, mtu)
-	transportHandler := newTransportHandler(ctx, transport, tun, crypto, rekey, outbound, mtu)
+	serviceHandler := control.NewHandler(&fragment.Assembler{}, rekey)
+	transportHandler := newTransportHandler(ctx, transport, tun, crypto, outbound, rekey, serviceHandler, mtu)
 
 	return &Client{
 		ctx:       ctx,

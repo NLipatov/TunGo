@@ -95,13 +95,13 @@ func newBlockingTestClient() (*Client, context.CancelFunc) {
 		nil,
 		settings.DefaultMTU,
 	)
-	transport := newTransportHandler(
+	transport := newTestTransportHandlerWith(
 		ctx,
 		&fakeReader{readFunc: blockedRead},
 		&fakeWriter{},
 		&thTestCrypto{},
-		testTransportRekey{},
 		discardEgress{},
+		testTransportRekey{},
 		settings.DefaultMTU,
 	)
 	return &Client{ctx: ctx, tun: tun, transport: transport}, cancel
