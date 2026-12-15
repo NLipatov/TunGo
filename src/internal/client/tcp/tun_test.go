@@ -4,10 +4,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"golang.org/x/crypto/chacha20poly1305"
 	"io"
 	"net/netip"
 	"testing"
 	"time"
+	"tungo/internal/protocol/servicepacket"
+	"tungo/internal/transport/fragment"
+	transport "tungo/internal/transport/tcp"
 
 	"tungo/internal/client/packetsender"
 	"tungo/internal/config/settings"
@@ -25,17 +30,23 @@ type testRekeyController interface {
 	ObservePeerEpoch(uint16)
 }
 
-// fakeRekeyInitiator stands in for the Noise IKhfs rekey initiator.
+// fakeRekeyInitiator stands in for the Noise IKnoss+psk2 rekey initiator.
+// msg1Size > 0 pads msg1 to that size, e.g. to a real ML-KEM msg1.
 type fakeRekeyInitiator struct {
 	startErr  error
 	finishErr error
+	msg1Size  int
 }
 
 func (f *fakeRekeyInitiator) StartRekeyV3([]byte) ([]byte, error) {
 	if f.startErr != nil {
 		return nil, f.startErr
 	}
-	return []byte("noise-msg1"), nil
+	msg1 := []byte("noise-msg1")
+	for i := 0; len(msg1) < f.msg1Size; i++ {
+		msg1 = append(msg1, byte(i))
+	}
+	return msg1, nil
 }
 
 func (f *fakeRekeyInitiator) FinishRekeyV3([]byte) ([]byte, []byte, error) {
@@ -485,5 +496,72 @@ func TestTunHandler_ReadBufferFollowsMTU(t *testing.T) {
 		if len(reader.sizes) != 1 || reader.sizes[0] != mtu {
 			t.Fatalf("mtu %d: read buffer sizes = %v, want [%d]", mtu, reader.sizes, mtu)
 		}
+	}
+}
+
+// frameCapture records every frame the packet sender writes.
+type frameCapture struct{ frames [][]byte }
+
+func (w *frameCapture) Write(p []byte) (int, error) {
+	w.frames = append(w.frames, bytes.Clone(p))
+	return len(p), nil
+}
+
+// A real RekeyInitV3 is larger than one MTU: it goes out as Fragment service
+// packets that each fit FrameBudget once encrypted and reassemble into the
+// original service packet.
+func TestTunHandler_SendsLargeRekeyInitAsFragments(t *testing.T) {
+	const kemMsg1Size = 4736 // Noise IKnoss+psk2+mlkem msg1 with an empty payload
+	for _, mtu := range []int{settings.MinimumIPv4MTU, settings.DefaultMTU, settings.MaximumMTU} {
+		t.Run(fmt.Sprintf("mtu_%d", mtu), func(t *testing.T) {
+			ctrl := rekey.NewStateMachine(dummyEpochManager{}, make([]byte, 32), make([]byte, 32))
+			coordinator := tunnelrekey.NewClientRekeyCoordinator(
+				ctrl, time.Hour, time.Now().Add(-time.Hour-time.Second), &fakeRekeyInitiator{msg1Size: kemMsg1Size},
+			)
+			w := &frameCapture{}
+			h := newTunHandler(context.Background(),
+				rdr(
+					struct {
+						data []byte
+						err  error
+					}{[]byte{0x45}, nil},
+					struct {
+						data []byte
+						err  error
+					}{nil, io.EOF},
+				),
+				mockEgress(w, &TunHandlerMockCrypto{}), coordinator, nil, mtu)
+
+			if err := h.HandleTun(); err != io.EOF {
+				t.Fatalf("want io.EOF, got %v", err)
+			}
+			// frames[0] is the data packet; the rest carry the rekey init.
+			rekeyFrames := w.frames[1:]
+			var assembler fragment.Assembler
+			var assembled []byte
+			for i, frame := range rekeyFrames {
+				// The mock crypto keeps the epoch prefix and leaves out the tag.
+				if size := len(frame) + chacha20poly1305.Overhead; size > transport.FrameBudget(mtu) {
+					t.Fatalf("frame %d is %d bytes once encrypted, exceeds %d", i, size, transport.FrameBudget(mtu))
+				}
+				packet := frame[chacha20.TCPEpochPrefixSize:]
+				if kind, ok := servicepacket.Parse(packet); !ok || kind != servicepacket.Fragment {
+					t.Fatalf("frame %d kind=%v ok=%v, want Fragment", i, kind, ok)
+				}
+				msg, done, err := assembler.Assemble(packet[servicepacket.HeaderLen:])
+				if err != nil {
+					t.Fatalf("frame %d: %v", i, err)
+				}
+				if done {
+					assembled = msg
+				}
+			}
+			if kind, ok := servicepacket.Parse(assembled); !ok || kind != servicepacket.RekeyInitV3 {
+				t.Fatalf("assembled kind=%v ok=%v, want RekeyInitV3", kind, ok)
+			}
+			if got := len(assembled) - servicepacket.HeaderLen; got != kemMsg1Size {
+				t.Fatalf("assembled msg1 is %d bytes, want %d", got, kemMsg1Size)
+			}
+		})
 	}
 }

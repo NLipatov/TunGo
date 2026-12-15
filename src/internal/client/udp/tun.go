@@ -30,9 +30,10 @@ type tunHandler struct {
 	reader         io.Reader // abstraction over TUN device
 	egress         sender
 	allowedSources map[netip.Addr]struct{}
-	rekeyBuffer    [fragment.MaxFragmentedMessageSize]byte
-	rekeyInit      rekeyInitiator
-	mtu            int
+	rekeyBuffer    [fragment.MaxFragmentedMessageSize + chacha20.UDPOverhead +
+		servicepacket.HeaderLen + fragment.FragmentHeaderSize]byte
+	rekeyInit rekeyInitiator
+	mtu       int
 }
 
 func newTunHandler(ctx context.Context,

@@ -9,6 +9,8 @@ import (
 
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/ip"
+	"tungo/internal/protocol/servicepacket"
+	"tungo/internal/transport/fragment"
 	transport "tungo/internal/transport/tcp"
 )
 
@@ -23,6 +25,8 @@ type tunHandler struct {
 	rekeyInit      rekeyInitiator
 	allowedSources map[netip.Addr]struct{}
 	mtu            int
+	rekeyBuffer    [fragment.MaxFragmentedMessageSize + chacha20.TCPOverhead +
+		servicepacket.HeaderLen + fragment.FragmentHeaderSize]byte
 }
 
 func newTunHandler(ctx context.Context,
@@ -68,16 +72,30 @@ func (t *tunHandler) HandleTun() error {
 				slog.Error("write to TCP failed", "err", err)
 				return err
 			}
-
-			servicePayload, ok, err := t.rekeyInit.MaybeBuildRekeyInit(time.Now().UTC(), payload)
+			servicePayload, ok, err := t.rekeyInit.MaybeBuildRekeyInit(
+				time.Now().UTC(),
+				t.rekeyBuffer[chacha20.TCPEpochPrefixSize:],
+			)
 			if err != nil {
 				slog.Warn("failed to prepare rekey init", "err", err)
 				continue
 			}
 			if ok {
-				spWithPrefix := buffer[:chacha20.TCPEpochPrefixSize+len(servicePayload)]
-				if err := t.egress.Send(spWithPrefix); err != nil {
-					slog.Warn("failed to send rekey init", "err", err)
+				fragments, err := fragment.Split(servicePayload, transport.ServicePacketBudget(t.mtu))
+				if err != nil {
+					slog.Warn("failed to split rekey init", "err", err)
+					continue
+				}
+				for _, fragment := range fragments {
+					if err := servicepacket.Encode(servicepacket.Fragment, t.rekeyBuffer[chacha20.TCPEpochPrefixSize:]); err != nil {
+						slog.Warn("failed to encode service packet header for rekey init", "err", err)
+						break
+					}
+					n := copy(t.rekeyBuffer[chacha20.TCPEpochPrefixSize+servicepacket.HeaderLen:], fragment)
+					if err := t.egress.Send(t.rekeyBuffer[:chacha20.TCPEpochPrefixSize+servicepacket.HeaderLen+n]); err != nil {
+						slog.Warn("failed to send rekey init", "err", err)
+						break
+					}
 				}
 			}
 		}

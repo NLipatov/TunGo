@@ -757,9 +757,11 @@ func TestHandshake_Success(t *testing.T) {
 	if serr := <-serverErrCh; serr != nil {
 		t.Fatalf("server handshake failed: %v", serr)
 	}
+	// The client builds RekeyInitV3 whole before splitting it: an ML-KEM init
+	// is larger than one MTU.
 	init, ok, err := coordinator.MaybeBuildRekeyInit(
 		time.Now().Add(settings.DefaultRekeyInterval+time.Second),
-		make([]byte, settings.DefaultEthernetMTU),
+		make([]byte, fragment.MaxFragmentedMessageSize),
 	)
 	if err != nil || !ok {
 		t.Fatalf("build rekey init: ok=%v err=%v", ok, err)
