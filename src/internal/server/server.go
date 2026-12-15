@@ -226,7 +226,7 @@ func (s *Server) newWSTunnel(
 		return nil, fmt.Errorf("failed to listen TCP: %w", tcpListenerErr)
 	}
 
-	wsListener, wsListenerErr := ws.NewListener(ctx, tcpListener)
+	wsListener, wsListenerErr := ws.NewListener(ctx, tcpListener, workerSettings.MTU)
 	if wsListenerErr != nil {
 		_ = tcpListener.Close()
 		return nil, fmt.Errorf("failed to listen WebSocket: %w", wsListenerErr)

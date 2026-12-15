@@ -41,9 +41,10 @@ type Listener struct {
 	closeOnce       sync.Once
 	errMu           sync.RWMutex
 	serveErr        error
+	mtu             int
 }
 
-func NewListener(ctx context.Context, listener net.Listener) (*Listener, error) {
+func NewListener(ctx context.Context, listener net.Listener, mtu int) (*Listener, error) {
 	if ctx == nil {
 		return nil, errors.New("context must not be nil")
 	}
@@ -57,6 +58,7 @@ func NewListener(ctx context.Context, listener net.Listener) (*Listener, error) 
 		queue:           make(chan net.Conn, defaultQueueSize),
 		done:            make(chan struct{}),
 		shutdownTimeout: defaultShutdownTimeout,
+		mtu:             mtu,
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc(defaultPath, l.handle)
@@ -133,7 +135,7 @@ func (l *Listener) handle(w http.ResponseWriter, r *http.Request) {
 		local = addr
 	}
 
-	adapted := &Conn{ctx: l.ctx, conn: conn, lAddr: local, rAddr: remote}
+	adapted := &Conn{ctx: l.ctx, conn: conn, lAddr: local, rAddr: remote, mtu: l.mtu}
 	select {
 	case l.queue <- adapted:
 	default:
