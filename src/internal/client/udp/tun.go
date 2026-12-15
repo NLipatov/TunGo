@@ -123,12 +123,12 @@ func (w *tunHandler) HandleTun() error {
 					continue
 				}
 				for _, fragment := range fragments {
-					if err = servicepacket.Encode(servicepacket.Fragment, w.rekeyBuffer[udpPayloadOffset:]); err != nil {
-						slog.Warn("failed to encode service packet header for rekey init", "err", err)
+					n, err := servicepacket.Put(w.rekeyBuffer[udpPayloadOffset:], servicepacket.Fragment, fragment)
+					if err != nil {
+						slog.Warn("failed to encode rekey init fragment", "err", err)
 						break
 					}
-					n := copy(w.rekeyBuffer[udpPayloadOffset+servicepacket.HeaderLen:], fragment)
-					if err := w.egress.Send(w.rekeyBuffer[:udpPayloadOffset+servicepacket.HeaderLen+n]); err != nil {
+					if err := w.egress.Send(w.rekeyBuffer[:udpPayloadOffset+n]); err != nil {
 						slog.Warn("failed to send rekey init", "err", err)
 					}
 				}

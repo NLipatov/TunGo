@@ -33,27 +33,27 @@ func (h *Handler) Handle(
 	epoch uint16,
 	plaintext []byte,
 ) (handled bool, err error) {
-	spType, spOk := servicepacket.Parse(plaintext)
-	if !spOk {
+	kind, body, ok := servicepacket.Parse(plaintext)
+	if !ok {
 		return false, nil
 	}
-	switch spType {
+	switch kind {
 	case servicepacket.EpochExhausted:
 		return true, chacha20.ErrEpochExhausted
 	case servicepacket.RekeyAckV3:
-		if _, err := h.rekey.HandleRekeyAck(epoch, plaintext); err != nil {
+		if _, err := h.rekey.HandleRekeyAck(epoch, body); err != nil {
 			return true, fmt.Errorf("service packet RekeyAck handling failed: %w", err)
 		}
 		return true, nil
 	case servicepacket.Fragment:
-		assembled, done, err := h.assembler.Assemble(plaintext[servicepacket.HeaderLen:])
+		assembled, done, err := h.assembler.Assemble(body)
 		if err != nil {
 			return true, fmt.Errorf("service packet assemble failed: %w", err)
 		}
 		if !done {
 			return true, nil
 		}
-		if kind, ok := servicepacket.Parse(assembled); !ok || kind == servicepacket.Fragment {
+		if kind, _, ok := servicepacket.Parse(assembled); !ok || kind == servicepacket.Fragment {
 			return true, nil
 		}
 		return h.Handle(epoch, assembled)

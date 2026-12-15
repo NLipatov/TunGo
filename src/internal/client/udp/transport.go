@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"time"
 
 	"tungo/internal/client/stopwatch"
@@ -121,11 +122,12 @@ func (t *transportHandler) checkLiveness() error {
 }
 
 func (t *transportHandler) sendPing() {
-	payload := t.pingBuf[udpPayloadOffset:]
-	if err := servicepacket.Encode(servicepacket.Ping, payload); err != nil {
+	n, err := servicepacket.Put(t.pingBuf[udpPayloadOffset:], servicepacket.Ping, nil)
+	if err != nil {
+		slog.Warn("keepalive failed to encode ping", "err", err)
 		return
 	}
-	if err := t.egress.Send(t.pingBuf[:]); err != nil {
+	if err := t.egress.Send(t.pingBuf[:udpPayloadOffset+n]); err != nil {
 		return
 	}
 	t.lastPingSentAt = time.Now()

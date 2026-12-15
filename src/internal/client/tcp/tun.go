@@ -87,12 +87,12 @@ func (t *tunHandler) HandleTun() error {
 					continue
 				}
 				for _, fragment := range fragments {
-					if err := servicepacket.Encode(servicepacket.Fragment, t.rekeyBuffer[chacha20.TCPEpochPrefixSize:]); err != nil {
-						slog.Warn("failed to encode service packet header for rekey init", "err", err)
+					n, err := servicepacket.Put(t.rekeyBuffer[chacha20.TCPEpochPrefixSize:], servicepacket.Fragment, fragment)
+					if err != nil {
+						slog.Warn("failed to encode rekey init fragment", "err", err)
 						break
 					}
-					n := copy(t.rekeyBuffer[chacha20.TCPEpochPrefixSize+servicepacket.HeaderLen:], fragment)
-					if err := t.egress.Send(t.rekeyBuffer[:chacha20.TCPEpochPrefixSize+servicepacket.HeaderLen+n]); err != nil {
+					if err := t.egress.Send(t.rekeyBuffer[:chacha20.TCPEpochPrefixSize+n]); err != nil {
 						slog.Warn("failed to send rekey init", "err", err)
 						break
 					}

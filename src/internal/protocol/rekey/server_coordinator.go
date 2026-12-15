@@ -71,7 +71,7 @@ func (c *ServerRekeyCoordinator) Handle(
 	if c == nil || c.controller == nil {
 		return nil, 0, false, nil
 	}
-	kind, ok := servicepacket.Parse(plaindata)
+	kind, spBody, ok := servicepacket.Parse(plaindata)
 	if !ok ||
 		(kind != servicepacket.RekeyInit &&
 			kind != servicepacket.RekeyInitV2 &&
@@ -81,10 +81,10 @@ func (c *ServerRekeyCoordinator) Handle(
 	if kind == servicepacket.RekeyInit && (crypto == nil || len(plaindata) != v1PacketLen) {
 		return nil, 0, false, nil
 	}
-	if kind == servicepacket.RekeyInitV2 && (len(plaindata) <= serviceHeaderLen) {
+	if kind == servicepacket.RekeyInitV2 && (len(spBody) == 0) {
 		return nil, 0, false, nil
 	}
-	if kind == servicepacket.RekeyInitV3 && (len(plaindata) <= serviceHeaderLen) {
+	if kind == servicepacket.RekeyInitV3 && (len(spBody) == 0) {
 		return nil, 0, false, nil
 	}
 
@@ -112,15 +112,15 @@ func (c *ServerRekeyCoordinator) Handle(
 	var responseType servicepacket.HeaderType
 	switch kind {
 	case servicepacket.RekeyInit:
-		body, c2s, s2c, err = c.rekeyV1(crypto, plaindata)
+		body, c2s, s2c, err = c.rekeyV1(crypto, spBody)
 		responseType = servicepacket.RekeyAck
 	case servicepacket.RekeyInitV2:
 		prologue := rekeyPrologue(c.controller, "tungo-rekey-v2")
-		body, c2s, s2c, err = c.rekey.RespondRekey(prologue[:], plaindata[serviceHeaderLen:], noise.NoiseIK)
+		body, c2s, s2c, err = c.rekey.RespondRekey(prologue[:], spBody, noise.NoiseIK)
 		responseType = servicepacket.RekeyAckV2
 	case servicepacket.RekeyInitV3:
 		prologue := rekeyPrologue(c.controller, "tungo-rekey-v3")
-		body, c2s, s2c, err = c.rekey.RespondRekey(prologue[:], plaindata[serviceHeaderLen:], noise.NoiseIKnossPSK)
+		body, c2s, s2c, err = c.rekey.RespondRekey(prologue[:], spBody, noise.NoiseIKnossPSK)
 		responseType = servicepacket.RekeyAckV3
 	}
 	if err != nil {
@@ -133,12 +133,12 @@ func (c *ServerRekeyCoordinator) Handle(
 	if err != nil {
 		return nil, 0, false, err
 	}
-	response = make([]byte, serviceHeaderLen+len(body))
-	if err := servicepacket.Encode(responseType, response); err != nil {
+	response = make([]byte, servicepacket.HeaderLen+len(body))
+	n, err := servicepacket.Put(response, responseType, body)
+	if err != nil {
 		return nil, 0, false, err
 	}
-	copy(response[serviceHeaderLen:], body)
-
+	response = response[:n]
 	c.current.Store(&serverRekeyTransaction{
 		requestHash:  requestHash,
 		response:     append([]byte(nil), response...),
@@ -150,14 +150,14 @@ func (c *ServerRekeyCoordinator) Handle(
 
 func (c *ServerRekeyCoordinator) rekeyV1(
 	crypto keys.KeyDeriver,
-	plaindata []byte,
+	pubKey []byte,
 ) (serverPub, c2s, s2c []byte, err error) {
 	generatedPub, serverPriv, err := crypto.GenerateX25519KeyPair()
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	defer securemem.ZeroBytes(serverPriv[:])
-	shared, err := curve25519.X25519(serverPriv[:], plaindata[serviceHeaderLen:v1PacketLen])
+	shared, err := curve25519.X25519(serverPriv[:], pubKey[:v1PublicKeyLen])
 	if err != nil {
 		return nil, nil, nil, err
 	}

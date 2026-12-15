@@ -71,7 +71,7 @@ func assembleSentServicePackets(t *testing.T, datagrams [][]byte) [][]byte {
 	)
 	for i, d := range datagrams {
 		frame := d[udpPayloadOffset:]
-		if kind, ok := servicepacket.Parse(frame); !ok || kind != servicepacket.Fragment {
+		if kind, _, ok := servicepacket.Parse(frame); !ok || kind != servicepacket.Fragment {
 			t.Fatalf("datagram %d is not a Fragment service frame: %x", i, frame[:min(len(frame), 8)])
 		}
 		packet, done, err := assembler.Assemble(frame[servicepacket.HeaderLen:])
@@ -540,7 +540,7 @@ func TestHandleTun_SendsLargeRekeyInitAsFragments(t *testing.T) {
 			if len(inits) != 1 {
 				t.Fatalf("assembled %d rekey inits, want 1", len(inits))
 			}
-			if kind, ok := servicepacket.Parse(inits[0]); !ok || kind != servicepacket.RekeyInitV3 {
+			if kind, _, ok := servicepacket.Parse(inits[0]); !ok || kind != servicepacket.RekeyInitV3 {
 				t.Fatalf("assembled packet kind = %v (ok=%v), want RekeyInitV3", kind, ok)
 			}
 			if got := len(inits[0]) - servicepacket.HeaderLen; got != kemMsg1Size {

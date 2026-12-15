@@ -158,8 +158,8 @@ func buildTestUDPPacket(epoch uint16, payload []byte) []byte {
 
 func buildTestRekeyAck(t *testing.T) []byte {
 	t.Helper()
-	payload := append(make([]byte, 3), []byte("noise-msg2")...)
-	if err := servicepacket.Encode(servicepacket.RekeyAckV3, payload); err != nil {
+	payload := make([]byte, servicepacket.HeaderLen+len("noise-msg2"))
+	if _, err := servicepacket.Put(payload, servicepacket.RekeyAckV3, []byte("noise-msg2")); err != nil {
 		t.Fatal(err)
 	}
 	return payload
@@ -680,7 +680,7 @@ func TestHandleTransport_ShortRekeyAck_IgnoredAndContinues(t *testing.T) {
 
 	// An ACK without a rekey in flight is stale and must be ignored.
 	ackPayload := make([]byte, 3)
-	_ = servicepacket.Encode(servicepacket.RekeyAckV3, ackPayload)
+	_, _ = servicepacket.Put(ackPayload, servicepacket.RekeyAckV3, nil)
 
 	cipher := buildTestUDPPacket(0, ackPayload)
 	r := &thTestReader{reads: []func(p []byte) (int, error){

@@ -29,8 +29,8 @@ func newTestHandler(rekey *rekeyRecorder) *Handler {
 
 func servicePacket(t *testing.T, kind servicepacket.HeaderType, body []byte) []byte {
 	t.Helper()
-	packet := append(make([]byte, servicepacket.HeaderLen), body...)
-	if err := servicepacket.Encode(kind, packet); err != nil {
+	packet := make([]byte, servicepacket.HeaderLen+len(body))
+	if _, err := servicepacket.Put(packet, kind, body); err != nil {
 		t.Fatal(err)
 	}
 	return packet
@@ -128,7 +128,8 @@ func TestHandler_AssemblesFragmentedRekeyAck(t *testing.T) {
 			t.Fatalf("after fragment %d: %d acks applied", i, len(rekey.acks))
 		}
 	}
-	if !bytes.Equal(rekey.acks[0], ack) || rekey.epochs[0] != 5 {
+	// The rekey gets the ack body, msg2, with the carrier epoch.
+	if !bytes.Equal(rekey.acks[0], ack[servicepacket.HeaderLen:]) || rekey.epochs[0] != 5 {
 		t.Fatal("assembled ack differs from the sent one or lost its carrier epoch")
 	}
 }

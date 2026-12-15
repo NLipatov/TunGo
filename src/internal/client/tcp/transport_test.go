@@ -268,7 +268,7 @@ func TestTransportHandler_Happy_ThenEOF(t *testing.T) {
 
 func testServicePacket(kind servicepacket.HeaderType) []byte {
 	packet := make([]byte, testRekeyPacketLen)
-	_ = servicepacket.Encode(kind, packet)
+	_, _ = servicepacket.Put(packet, kind, nil)
 	return packet
 }
 
@@ -325,7 +325,7 @@ func TestTransportHandler_ServiceFramesNeverReachTUN(t *testing.T) {
 
 func TestTransportHandler_RekeyAck_NilHandler(t *testing.T) {
 	ackPayload := make([]byte, testRekeyPacketLen)
-	_ = servicepacket.Encode(servicepacket.RekeyAckV3, ackPayload)
+	_, _ = servicepacket.Put(ackPayload, servicepacket.RekeyAckV3, nil)
 
 	cipher := make([]byte, chacha20poly1305.Overhead+len(ackPayload))
 
@@ -373,7 +373,7 @@ func TestTransportHandler_TCPDecryptErrorAfterCancel(t *testing.T) {
 
 func TestTransportHandler_EpochExhausted_ReturnsError(t *testing.T) {
 	epochPayload := make([]byte, 3)
-	_ = servicepacket.Encode(servicepacket.EpochExhausted, epochPayload)
+	_, _ = servicepacket.Put(epochPayload, servicepacket.EpochExhausted, nil)
 
 	cipher := make([]byte, chacha20poly1305.Overhead+len(epochPayload))
 
@@ -393,8 +393,8 @@ func TestTransportHandler_EpochExhausted_ReturnsError(t *testing.T) {
 }
 
 func TestTransportHandler_HandleRekeyAck_EpochExhausted(t *testing.T) {
-	ackPayload := append(make([]byte, 3), []byte("noise-msg2")...)
-	_ = servicepacket.Encode(servicepacket.RekeyAckV3, ackPayload)
+	ackPayload := make([]byte, servicepacket.HeaderLen+len("noise-msg2"))
+	_, _ = servicepacket.Put(ackPayload, servicepacket.RekeyAckV3, []byte("noise-msg2"))
 
 	cipher := make([]byte, chacha20poly1305.Overhead+len(ackPayload))
 
@@ -613,7 +613,7 @@ func TestTransportHandler_ReadError_ContextCanceledDuringRead(t *testing.T) {
 
 func TestTransportHandler_Pong_Consumed(t *testing.T) {
 	pongPayload := make([]byte, 3)
-	_ = servicepacket.Encode(servicepacket.Pong, pongPayload)
+	_, _ = servicepacket.Put(pongPayload, servicepacket.Pong, nil)
 
 	cipher := make([]byte, chacha20poly1305.Overhead+len(pongPayload))
 

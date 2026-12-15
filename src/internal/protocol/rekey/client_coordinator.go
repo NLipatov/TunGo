@@ -2,7 +2,6 @@ package rekey
 
 import (
 	"fmt"
-	"io"
 	"sync"
 	"time"
 
@@ -82,16 +81,11 @@ func (c *ClientRekeyCoordinator) MaybeBuildRekeyInit(
 		return nil, false, fmt.Errorf("pending rekey carrier epoch changed")
 	}
 	msg1 := c.pendingV3Init
-	packetLen := serviceHeaderLen + len(msg1)
-	if len(dst) < packetLen {
-		return nil, false, io.ErrShortBuffer
-	}
-	payload = dst[:packetLen]
-	copy(payload[serviceHeaderLen:], msg1)
-	if err := servicepacket.Encode(servicepacket.RekeyInitV3, payload); err != nil {
+	n, err := servicepacket.Put(dst, servicepacket.RekeyInitV3, msg1)
+	if err != nil {
 		return nil, false, err
 	}
-	return payload, true, nil
+	return dst[:n], true, nil
 }
 
 // HandleRekeyAck completes the client-side exchange and promotes the new send epoch.
@@ -105,7 +99,7 @@ func (c *ClientRekeyCoordinator) HandleRekeyAck(
 	if c.pendingV3Init == nil || c.pendingCarrierEpoch != carrierEpoch {
 		return false, nil // stale or duplicate ack: ignore, don't tear down
 	}
-	c2s, s2c, err := c.rekeyV3Initiator.FinishRekeyV3(plaindata[serviceHeaderLen:])
+	c2s, s2c, err := c.rekeyV3Initiator.FinishRekeyV3(plaindata)
 	c.pendingV3Init = nil
 	c.pendingCarrierEpoch = 0
 	if err != nil {

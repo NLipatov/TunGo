@@ -76,15 +76,6 @@ func newDueClientCoordinator(
 	return NewClientRekeyCoordinator(fsm, time.Millisecond, now, initiator), fsm, now
 }
 
-func buildV3Ack(t *testing.T, body string) []byte {
-	t.Helper()
-	packet := append(make([]byte, serviceHeaderLen), body...)
-	if err := servicepacket.Encode(servicepacket.RekeyAckV3, packet); err != nil {
-		t.Fatal(err)
-	}
-	return packet
-}
-
 func TestMaybeBuildRekeyInit_BeforeRotateAt(t *testing.T) {
 	fsm := rekey.NewStateMachine(&initTestEpochManager{}, []byte("c2s"), []byte("s2c"))
 	now := time.Now()
@@ -130,10 +121,10 @@ func TestMaybeBuildRekeyInit_Success(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("expected ok=true, got ok=%v err=%v", ok, err)
 	}
-	if kind, parsed := servicepacket.Parse(payload); !parsed || kind != servicepacket.RekeyInitV3 {
+	if kind, _, parsed := servicepacket.Parse(payload); !parsed || kind != servicepacket.RekeyInitV3 {
 		t.Fatalf("unexpected init type: kind=%v parsed=%v", kind, parsed)
 	}
-	if got := string(payload[serviceHeaderLen:]); got != "noise-msg1-1" {
+	if got := string(payload[servicepacket.HeaderLen:]); got != "noise-msg1-1" {
 		t.Fatalf("init body=%q, want the bare msg1", got)
 	}
 	wantPrologue := rekeyPrologue(fsm, "tungo-rekey-v3")
@@ -208,12 +199,12 @@ func TestClientRekeyCoordinator_HandleRekeyAck_Success(t *testing.T) {
 		t.Fatalf("seed init: ok=%v err=%v", ok, err)
 	}
 
-	ok, err := s.HandleRekeyAck(0, buildV3Ack(t, "noise-msg2"))
+	ok, err := s.HandleRekeyAck(0, []byte("noise-msg2"))
 	if err != nil || !ok {
 		t.Fatalf("expected ok=true, got ok=%v err=%v", ok, err)
 	}
 	if len(initiator.finishMsgs) != 1 || string(initiator.finishMsgs[0]) != "noise-msg2" {
-		t.Fatalf("FinishRekeyV3 got %q, want the msg2 without service header", initiator.finishMsgs)
+		t.Fatalf("FinishRekeyV3 got %q, want msg2 as passed", initiator.finishMsgs)
 	}
 	if got := fsm.SendEpoch(); got != 1 {
 		t.Fatalf("send epoch=%d, want 1", got)
@@ -237,7 +228,7 @@ func TestClientRekeyCoordinator_HandleRekeyAck_WithoutPendingInitIgnored(t *test
 	initiator := &fakeV3Initiator{}
 	s, fsm, _ := newDueClientCoordinator(t, &initTestEpochManager{}, initiator)
 
-	ok, err := s.HandleRekeyAck(0, buildV3Ack(t, "noise-msg2"))
+	ok, err := s.HandleRekeyAck(0, []byte("noise-msg2"))
 	if err != nil || ok {
 		t.Fatalf("expected stale ack to be ignored, got ok=%v err=%v", ok, err)
 	}
@@ -256,14 +247,14 @@ func TestClientRekeyCoordinator_HandleRekeyAck_WrongCarrierEpochIgnored(t *testi
 		t.Fatalf("seed init: ok=%v err=%v", ok, err)
 	}
 
-	if ok, err := s.HandleRekeyAck(7, buildV3Ack(t, "noise-msg2")); err != nil || ok {
+	if ok, err := s.HandleRekeyAck(7, []byte("noise-msg2")); err != nil || ok {
 		t.Fatalf("expected ack from another epoch to be ignored, got ok=%v err=%v", ok, err)
 	}
 	if len(initiator.finishMsgs) != 0 {
 		t.Fatal("ack from another epoch reached FinishRekeyV3")
 	}
 	// The in-flight transaction survives and completes on the right ack.
-	if ok, err := s.HandleRekeyAck(0, buildV3Ack(t, "noise-msg2")); err != nil || !ok {
+	if ok, err := s.HandleRekeyAck(0, []byte("noise-msg2")); err != nil || !ok {
 		t.Fatalf("matching ack: ok=%v err=%v", ok, err)
 	}
 }
@@ -277,7 +268,7 @@ func TestClientRekeyCoordinator_RejectsStaleAckAcrossTransactions(t *testing.T) 
 	if _, ok, err := s.MaybeBuildRekeyInit(now.Add(time.Second), make([]byte, 64)); err != nil || !ok {
 		t.Fatalf("first init: ok=%v err=%v", ok, err)
 	}
-	firstAck := buildV3Ack(t, "first-msg2")
+	firstAck := []byte("first-msg2")
 	if ok, err := s.HandleRekeyAck(0, firstAck); err != nil || !ok {
 		t.Fatalf("first ack: ok=%v err=%v", ok, err)
 	}
@@ -296,7 +287,7 @@ func TestClientRekeyCoordinator_RejectsStaleAckAcrossTransactions(t *testing.T) 
 		t.Fatalf("stale ack changed send epoch to %d, want 1", got)
 	}
 
-	if ok, err := s.HandleRekeyAck(1, buildV3Ack(t, "second-msg2")); err != nil || !ok {
+	if ok, err := s.HandleRekeyAck(1, []byte("second-msg2")); err != nil || !ok {
 		t.Fatalf("second ack: ok=%v err=%v", ok, err)
 	}
 	if got := fsm.SendEpoch(); got != 2 {
@@ -312,7 +303,7 @@ func TestClientRekeyCoordinator_HandleRekeyAck_FinishErrorClearsPending(t *testi
 		t.Fatalf("seed init: ok=%v err=%v", ok, err)
 	}
 
-	if ok, err := s.HandleRekeyAck(0, buildV3Ack(t, "noise-msg2")); !errors.Is(err, finishErr) || ok {
+	if ok, err := s.HandleRekeyAck(0, []byte("noise-msg2")); !errors.Is(err, finishErr) || ok {
 		t.Fatalf("expected finish error, got ok=%v err=%v", ok, err)
 	}
 	if got := fsm.SendEpoch(); got != 0 {
@@ -333,7 +324,7 @@ func TestClientRekeyCoordinator_HandleRekeyAck_StartRekeyError(t *testing.T) {
 		t.Fatalf("seed init: ok=%v err=%v", ok, err)
 	}
 
-	ok, err := s.HandleRekeyAck(0, buildV3Ack(t, "noise-msg2"))
+	ok, err := s.HandleRekeyAck(0, []byte("noise-msg2"))
 	if err == nil || ok {
 		t.Fatalf("expected StartRekey error, got ok=%v err=%v", ok, err)
 	}

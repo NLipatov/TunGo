@@ -34,18 +34,18 @@ const (
 
 // Parse detects service_packet packets in-place without allocations.
 // Returns (type, ok). Never returns an error on the fast path.
-func Parse(pkt []byte) (HeaderType, bool) {
-	if len(pkt) < HeaderLen {
-		return Unknown, false
+func Parse(packet []byte) (kind HeaderType, body []byte, ok bool) {
+	if len(packet) < HeaderLen {
+		return Unknown, nil, false
 	}
-	if pkt[0] == Prefix && pkt[1] == VersionV1 {
-		return HeaderType(pkt[2]), true
+	if packet[0] == Prefix && packet[1] == VersionV1 {
+		return HeaderType(packet[2]), packet[HeaderLen:], true
 	}
-	return Unknown, false
+	return Unknown, nil, false
 }
 
-// Encode writes a v1 service packet header into the first three bytes of dst.
-func Encode(t HeaderType, dst []byte) error {
+// encode writes a v1 service packet header into the first three bytes of dst.
+func encode(t HeaderType, dst []byte) error {
 	if len(dst) < HeaderLen {
 		return io.ErrShortBuffer
 	}
@@ -53,4 +53,15 @@ func Encode(t HeaderType, dst []byte) error {
 	dst[1] = VersionV1
 	dst[2] = byte(t)
 	return nil
+}
+
+func Put(dst []byte, t HeaderType, body []byte) (int, error) {
+	if len(dst) < HeaderLen+len(body) {
+		return 0, io.ErrShortBuffer
+	}
+	if err := encode(t, dst); err != nil {
+		return 0, err
+	}
+	n := copy(dst[HeaderLen:], body)
+	return HeaderLen + n, nil
 }

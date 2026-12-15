@@ -202,7 +202,7 @@ func (s *Server) handleService(peer *session.Peer, sender *peerSender, carrierEp
 		return true, nil
 	}
 	if rekeyed {
-		if kind, ok := servicepacket.Parse(response); ok && kind == servicepacket.RekeyAckV3 {
+		if kind, _, ok := servicepacket.Parse(response); ok && kind == servicepacket.RekeyAckV3 {
 			budget := transport.ServicePacketBudget(s.mtu)
 			fragments, err := fragment.Split(response, budget)
 			if err != nil {
@@ -223,7 +223,7 @@ func (s *Server) handleService(peer *session.Peer, sender *peerSender, carrierEp
 			peer.ActivateSendEpoch(epoch)
 		})
 	}
-	kind, ok := servicepacket.Parse(plaintext)
+	kind, body, ok := servicepacket.Parse(plaintext)
 	if !ok {
 		return false, nil
 	}
@@ -231,11 +231,11 @@ func (s *Server) handleService(peer *session.Peer, sender *peerSender, carrierEp
 	case servicepacket.Ping:
 		return true, s.sendControl(sender, servicepacket.Pong, nil, nil)
 	case servicepacket.Fragment:
-		assembled, done, err := peer.AssembleFragment(plaintext[servicepacket.HeaderLen:])
+		assembled, done, err := peer.AssembleFragment(body)
 		if err != nil || !done {
 			return true, nil
 		}
-		if kind, ok := servicepacket.Parse(assembled); !ok || kind == servicepacket.Fragment {
+		if kind, _, ok := servicepacket.Parse(assembled); !ok || kind == servicepacket.Fragment {
 			return true, nil
 		}
 		return s.handleService(peer, sender, carrierEpoch, assembled)
@@ -248,10 +248,10 @@ func (s *Server) sendControl(
 	t servicepacket.HeaderType,
 	body []byte, after func(),
 ) error {
-	data := make([]byte, 3+len(body))
-	copy(data[3:], body)
-	if err := servicepacket.Encode(t, data); err != nil {
+	data := make([]byte, servicepacket.HeaderLen+len(body))
+	n, err := servicepacket.Put(data, t, body)
+	if err != nil {
 		return err
 	}
-	return sender.SendControl(data, after)
+	return sender.SendControl(data[:n], after)
 }

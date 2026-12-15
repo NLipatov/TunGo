@@ -545,7 +545,7 @@ func TestTunHandler_SendsLargeRekeyInitAsFragments(t *testing.T) {
 					t.Fatalf("frame %d is %d bytes once encrypted, exceeds %d", i, size, transport.FrameBudget(mtu))
 				}
 				packet := frame[chacha20.TCPEpochPrefixSize:]
-				if kind, ok := servicepacket.Parse(packet); !ok || kind != servicepacket.Fragment {
+				if kind, _, ok := servicepacket.Parse(packet); !ok || kind != servicepacket.Fragment {
 					t.Fatalf("frame %d kind=%v ok=%v, want Fragment", i, kind, ok)
 				}
 				msg, done, err := assembler.Assemble(packet[servicepacket.HeaderLen:])
@@ -556,7 +556,7 @@ func TestTunHandler_SendsLargeRekeyInitAsFragments(t *testing.T) {
 					assembled = msg
 				}
 			}
-			if kind, ok := servicepacket.Parse(assembled); !ok || kind != servicepacket.RekeyInitV3 {
+			if kind, _, ok := servicepacket.Parse(assembled); !ok || kind != servicepacket.RekeyInitV3 {
 				t.Fatalf("assembled kind=%v ok=%v, want RekeyInitV3", kind, ok)
 			}
 			if got := len(assembled) - servicepacket.HeaderLen; got != kemMsg1Size {

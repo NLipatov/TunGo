@@ -179,7 +179,7 @@ func TestUDPRepliesUseRequestDestination(t *testing.T) {
 			// the server must keep the same source address for its response.
 			roamed := dial()
 			ping := make([]byte, udpcrypto.PayloadOffset+3, udpcrypto.PayloadOffset+3+16)
-			if err := servicepacket.Encode(servicepacket.Ping, ping[udpcrypto.PayloadOffset:]); err != nil {
+			if _, err := servicepacket.Put(ping[udpcrypto.PayloadOffset:], servicepacket.Ping, nil); err != nil {
 				t.Fatal(err)
 			}
 			ciphertext, err := clientCrypto.Encrypt(ping)
@@ -189,7 +189,7 @@ func TestUDPRepliesUseRequestDestination(t *testing.T) {
 			if _, err := roamed.Write(ciphertext); err != nil {
 				t.Fatal(err)
 			}
-			if kind, ok := servicepacket.Parse(receive(roamed)); !ok || kind != servicepacket.Pong {
+			if kind, _, ok := servicepacket.Parse(receive(roamed)); !ok || kind != servicepacket.Pong {
 				t.Fatalf("response after roaming = %v, valid=%v", kind, ok)
 			}
 		})

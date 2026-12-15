@@ -121,12 +121,12 @@ func (t *transportHandler) keepaliveLoop() {
 }
 
 func (t *transportHandler) sendPing() {
-	payload := t.pingBuf[chacha20.TCPEpochPrefixSize:]
-	if err := servicepacket.Encode(servicepacket.Ping, payload); err != nil {
+	n, err := servicepacket.Put(t.pingBuf[chacha20.TCPEpochPrefixSize:], servicepacket.Ping, nil)
+	if err != nil {
 		slog.Warn("keepalive failed to encode ping", "err", err)
 		return
 	}
-	if err := t.egress.Send(t.pingBuf[:]); err != nil {
+	if err := t.egress.Send(t.pingBuf[:chacha20.TCPEpochPrefixSize+n]); err != nil {
 		slog.Warn("keepalive failed to send ping", "err", err)
 	}
 }

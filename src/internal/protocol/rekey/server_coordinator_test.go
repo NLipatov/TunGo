@@ -70,7 +70,7 @@ func buildRekeyInitPacket(t *testing.T, crypto keys.KeyDeriver) ([]byte, [32]byt
 		t.Fatal(err)
 	}
 	pkt := make([]byte, v1PacketLen)
-	if err := servicepacket.Encode(servicepacket.RekeyInit, pkt); err != nil {
+	if _, err := servicepacket.Put(pkt, servicepacket.RekeyInit, nil); err != nil {
 		t.Fatal(err)
 	}
 	copy(pkt[3:], pub)
@@ -139,7 +139,7 @@ func TestServerRekeyCoordinator_Handle_Success(t *testing.T) {
 	if !ok {
 		t.Fatal("expected ok=true")
 	}
-	if len(serverPub) != v1PacketLen || bytes.Equal(serverPub[serviceHeaderLen:], make([]byte, v1PublicKeyLen)) {
+	if len(serverPub) != v1PacketLen || bytes.Equal(serverPub[servicepacket.HeaderLen:], make([]byte, v1PublicKeyLen)) {
 		t.Fatal("expected non-zero server public key")
 	}
 	if epoch == 0 {
@@ -320,8 +320,8 @@ func TestRekeyV2_LegacyClient(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	init := append(make([]byte, serviceHeaderLen), msg1...)
-	if err := servicepacket.Encode(servicepacket.RekeyInitV2, init); err != nil {
+	init := make([]byte, servicepacket.HeaderLen+len(msg1))
+	if _, err := servicepacket.Put(init, servicepacket.RekeyInitV2, msg1); err != nil {
 		t.Fatal(err)
 	}
 
@@ -336,11 +336,11 @@ func TestRekeyV2_LegacyClient(t *testing.T) {
 	if serverEpochs.nextEpoch != 1 {
 		t.Fatalf("repeated init staged %d epochs", serverEpochs.nextEpoch)
 	}
-	if kind, parsed := servicepacket.Parse(ack); !parsed || kind != servicepacket.RekeyAckV2 {
+	if kind, _, parsed := servicepacket.Parse(ack); !parsed || kind != servicepacket.RekeyAckV2 {
 		t.Fatalf("unexpected ack type: kind=%v parsed=%v", kind, parsed)
 	}
 
-	clientC2S, clientS2C, err := legacyClient.FinishRekeyV2(ack[serviceHeaderLen:])
+	clientC2S, clientS2C, err := legacyClient.FinishRekeyV2(ack[servicepacket.HeaderLen:])
 	if err != nil {
 		t.Fatalf("legacy client finish V2: %v", err)
 	}
@@ -411,7 +411,7 @@ func TestRekeyV3_EndToEnd(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("build RekeyInitV3: ok=%v err=%v", ok, err)
 	}
-	if kind, parsed := servicepacket.Parse(init); !parsed || kind != servicepacket.RekeyInitV3 {
+	if kind, _, parsed := servicepacket.Parse(init); !parsed || kind != servicepacket.RekeyInitV3 {
 		t.Fatalf("unexpected init type: kind=%v parsed=%v", kind, parsed)
 	}
 
@@ -419,14 +419,16 @@ func TestRekeyV3_EndToEnd(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("handle RekeyInitV3: ok=%v err=%v", ok, err)
 	}
-	if kind, parsed := servicepacket.Parse(ack); !parsed || kind != servicepacket.RekeyAckV3 {
+	if kind, _, parsed := servicepacket.Parse(ack); !parsed || kind != servicepacket.RekeyAckV3 {
 		t.Fatalf("unexpected ack type: kind=%v parsed=%v", kind, parsed)
 	}
 	// A duplicated ack must be ignored instead of tearing the session down.
-	if ok, err := clientCoordinator.HandleRekeyAck(0, ack); err != nil || !ok {
+	// The client's service handler passes the ack body, msg2, to the coordinator.
+	_, msg2, _ := servicepacket.Parse(ack)
+	if ok, err := clientCoordinator.HandleRekeyAck(0, msg2); err != nil || !ok {
 		t.Fatalf("handle RekeyAckV3: ok=%v err=%v", ok, err)
 	}
-	if ok, err := clientCoordinator.HandleRekeyAck(0, ack); err != nil || ok {
+	if ok, err := clientCoordinator.HandleRekeyAck(0, msg2); err != nil || ok {
 		t.Fatalf("duplicate RekeyAckV3: ok=%v err=%v", ok, err)
 	}
 	serverCoordinator.ActivateSendEpoch(serverEpoch)
@@ -465,15 +467,15 @@ func TestServerRekeyCoordinator_AcceptsAnyKnownKind(t *testing.T) {
 		{servicepacket.RekeyInitV3, servicepacket.RekeyAckV3, noise.NoiseIKnossPSK},
 	} {
 		fsm := rekey.NewStateMachine(&rekeyTestEpochManager{}, make([]byte, 32), make([]byte, 32))
-		init := append(make([]byte, serviceHeaderLen), "noise-msg1"...)
-		if err := servicepacket.Encode(tc.init, init); err != nil {
+		init := make([]byte, servicepacket.HeaderLen+len("noise-msg1"))
+		if _, err := servicepacket.Put(init, tc.init, []byte("noise-msg1")); err != nil {
 			t.Fatal(err)
 		}
 		ack, _, ok, err := NewServerRekeyCoordinator(fsm, responder).Handle(0, crypto, init)
 		if err != nil || !ok {
 			t.Fatalf("%v: ok=%v err=%v", tc.init, ok, err)
 		}
-		if kind, _ := servicepacket.Parse(ack); kind != tc.ack {
+		if kind, _, _ := servicepacket.Parse(ack); kind != tc.ack {
 			t.Fatalf("%v: ack type=%v, want %v", tc.init, kind, tc.ack)
 		}
 		if responder.pattern != tc.pattern || string(responder.msg1) != "noise-msg1" {
@@ -486,8 +488,8 @@ func TestServerRekeyCoordinator_RejectsEmptyNoiseInit(t *testing.T) {
 	for _, kind := range []servicepacket.HeaderType{servicepacket.RekeyInitV2, servicepacket.RekeyInitV3} {
 		fsm := rekey.NewStateMachine(&rekeyTestEpochManager{}, make([]byte, 32), make([]byte, 32))
 		responder := &patternRecorder{}
-		init := make([]byte, serviceHeaderLen)
-		if err := servicepacket.Encode(kind, init); err != nil {
+		init := make([]byte, servicepacket.HeaderLen)
+		if _, err := servicepacket.Put(init, kind, nil); err != nil {
 			t.Fatal(err)
 		}
 		if _, _, ok, err := NewServerRekeyCoordinator(fsm, responder).Handle(0, &keys.DefaultKeyDeriver{}, init); err != nil || ok {

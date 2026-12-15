@@ -248,20 +248,20 @@ func (s *Server) runTun() error {
 }
 
 func (s *Server) handleService(peer *session.Peer, carrierEpoch uint16, plaintext []byte) (bool, error) {
-	if kind, ok := servicepacket.Parse(plaintext); ok {
+	if kind, body, ok := servicepacket.Parse(plaintext); ok {
 		switch kind {
 		case servicepacket.RekeyInit, servicepacket.RekeyInitV2, servicepacket.RekeyInitV3:
 			return true, s.handleRekey(peer, carrierEpoch, plaintext)
 		case servicepacket.Ping:
 			return true, s.sendService(peer, servicepacket.Pong, nil)
 		case servicepacket.Fragment:
-			assembled, done, err := peer.AssembleFragment(plaintext[servicepacket.HeaderLen:])
+			assembled, done, err := peer.AssembleFragment(body)
 			if err != nil || !done {
 				return true, nil
 			}
 			// Fragments carry only service packets: data packets are never fragmented,
 			// and nested fragmentation is not allowed.
-			if kind, ok := servicepacket.Parse(assembled); !ok || kind == servicepacket.Fragment {
+			if kind, _, ok := servicepacket.Parse(assembled); !ok || kind == servicepacket.Fragment {
 				return true, nil
 			}
 			return s.handleService(peer, carrierEpoch, assembled)
@@ -282,7 +282,7 @@ func (s *Server) handleRekey(peer *session.Peer, carrierEpoch uint16, plaintext 
 	if !rekeyed {
 		return nil
 	}
-	if kind, ok := servicepacket.Parse(response); ok && kind == servicepacket.RekeyAckV3 {
+	if kind, _, ok := servicepacket.Parse(response); ok && kind == servicepacket.RekeyAckV3 {
 		budget := transport.ServicePacketBudget(s.mtu)
 		fragments, err := fragment.Split(
 			response,
@@ -292,12 +292,12 @@ func (s *Server) handleRekey(peer *session.Peer, carrierEpoch uint16, plaintext 
 			return err
 		}
 		buffer := make([]byte, servicepacket.HeaderLen+budget)
-		if err := servicepacket.Encode(servicepacket.Fragment, buffer); err != nil {
-			return err
-		}
 		for _, fragment := range fragments {
-			n := copy(buffer[servicepacket.HeaderLen:], fragment)
-			if err := s.sendPayload(peer, buffer[:servicepacket.HeaderLen+n]); err != nil {
+			n, err := servicepacket.Put(buffer, servicepacket.Fragment, fragment)
+			if err != nil {
+				return err
+			}
+			if err := s.sendPayload(peer, buffer[:n]); err != nil {
 				return err
 			}
 		}
@@ -307,12 +307,12 @@ func (s *Server) handleRekey(peer *session.Peer, carrierEpoch uint16, plaintext 
 }
 
 func (s *Server) sendService(peer *session.Peer, kind servicepacket.HeaderType, body []byte) error {
-	buffer := make([]byte, 3+len(body))
-	copy(buffer[3:], body)
-	if err := servicepacket.Encode(kind, buffer); err != nil {
+	buffer := make([]byte, servicepacket.HeaderLen+len(body))
+	n, err := servicepacket.Put(buffer, kind, body)
+	if err != nil {
 		return err
 	}
-	return s.sendPayload(peer, buffer)
+	return s.sendPayload(peer, buffer[:n])
 }
 
 func (s *Server) sendPayload(peer *session.Peer, payload []byte) error {

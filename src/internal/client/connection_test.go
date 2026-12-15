@@ -766,7 +766,7 @@ func TestHandshake_Success(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("build rekey init: ok=%v err=%v", ok, err)
 	}
-	if kind, parsed := servicepacket.Parse(init); !parsed || kind != servicepacket.RekeyInitV3 {
+	if kind, _, parsed := servicepacket.Parse(init); !parsed || kind != servicepacket.RekeyInitV3 {
 		t.Fatalf("unexpected rekey type: kind=%v parsed=%v", kind, parsed)
 	}
 }

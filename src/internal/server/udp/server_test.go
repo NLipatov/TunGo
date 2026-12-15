@@ -67,7 +67,7 @@ func assembleAck(t *testing.T, packets [][]byte, mtu int) []byte {
 			t.Fatalf("datagram %d is %d bytes once encrypted, exceeds budget %d", i, size, budget)
 		}
 		payload := packet[udpcrypto.PayloadOffset:]
-		if kind, ok := servicepacket.Parse(payload); !ok || kind != servicepacket.Fragment {
+		if kind, _, ok := servicepacket.Parse(payload); !ok || kind != servicepacket.Fragment {
 			t.Fatalf("datagram %d kind=%v ok=%v, want Fragment", i, kind, ok)
 		}
 		assembled, done, err := assembler.Assemble(payload[servicepacket.HeaderLen:])
@@ -393,7 +393,7 @@ func TestServer_PingDoesNotRequireRekey(t *testing.T) {
 	peer := session.NewPeer(&passthroughCrypto{}, nil, netip.Addr{}, netip.AddrPort{}, newPeerSender(writer, &passthroughCrypto{}))
 	server := &Server{}
 	ping := make([]byte, 3)
-	if err := servicepacket.Encode(servicepacket.Ping, ping); err != nil {
+	if _, err := servicepacket.Put(ping, servicepacket.Ping, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -401,7 +401,7 @@ func TestServer_PingDoesNotRequireRekey(t *testing.T) {
 	if err != nil || !handled {
 		t.Fatalf("handled=%v err=%v", handled, err)
 	}
-	kind, ok := servicepacket.Parse(writer.packet[udpcrypto.PayloadOffset:])
+	kind, _, ok := servicepacket.Parse(writer.packet[udpcrypto.PayloadOffset:])
 	if !ok || kind != servicepacket.Pong {
 		t.Fatalf("response kind=%v ok=%v", kind, ok)
 	}
@@ -414,8 +414,7 @@ func TestServer_RekeySendsAckWithoutPrematureUDPActivation(t *testing.T) {
 		t.Fatal(err)
 	}
 	init := make([]byte, testRekeyPacketLen)
-	copy(init[3:], clientPub[:])
-	if err := servicepacket.Encode(servicepacket.RekeyInit, init); err != nil {
+	if _, err := servicepacket.Put(init, servicepacket.RekeyInit, clientPub[:]); err != nil {
 		t.Fatal(err)
 	}
 	fsm := rekey.NewStateMachine(&epochManager{}, bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32))
@@ -428,7 +427,7 @@ func TestServer_RekeySendsAckWithoutPrematureUDPActivation(t *testing.T) {
 	if err != nil || !handled {
 		t.Fatalf("handled=%v err=%v", handled, err)
 	}
-	kind, ok := servicepacket.Parse(writer.packet[udpcrypto.PayloadOffset:])
+	kind, _, ok := servicepacket.Parse(writer.packet[udpcrypto.PayloadOffset:])
 	if !ok || kind != servicepacket.RekeyAck {
 		t.Fatalf("response kind=%v ok=%v", kind, ok)
 	}
@@ -440,8 +439,8 @@ func TestServer_RekeySendsAckWithoutPrematureUDPActivation(t *testing.T) {
 func TestServer_NoiseRekeySendsAckWithoutPrematureUDPActivation(t *testing.T) {
 	for _, tc := range noiseRekeyCases {
 		t.Run(tc.name, func(t *testing.T) {
-			init := append(make([]byte, 3), []byte("noise-msg1")...)
-			if err := servicepacket.Encode(tc.init, init); err != nil {
+			init := make([]byte, servicepacket.HeaderLen+len("noise-msg1"))
+			if _, err := servicepacket.Put(init, tc.init, []byte("noise-msg1")); err != nil {
 				t.Fatal(err)
 			}
 			var pattern noise.HandshakePattern
@@ -460,7 +459,7 @@ func TestServer_NoiseRekeySendsAckWithoutPrematureUDPActivation(t *testing.T) {
 				// The V3 ack always travels as Fragment service packets.
 				response = assembleAck(t, writer.packets, settings.DefaultMTU)
 			}
-			kind, ok := servicepacket.Parse(response)
+			kind, _, ok := servicepacket.Parse(response)
 			if !ok || kind != tc.ack || string(response[3:]) != "noise-msg2" {
 				t.Fatalf("unexpected response: kind=%v ok=%v body=%q", kind, ok, response[3:])
 			}
@@ -481,8 +480,8 @@ func TestServer_RekeyAckV3FragmentsFitDatagramBudget(t *testing.T) {
 	msg2 := bytes.Repeat([]byte{7}, 3184) // Noise IKnoss+psk2+mlkem msg2 with an empty payload
 	for _, mtu := range []int{settings.MinimumIPv4MTU, settings.DefaultMTU, settings.MaximumMTU} {
 		t.Run(fmt.Sprintf("mtu_%d", mtu), func(t *testing.T) {
-			init := append(make([]byte, servicepacket.HeaderLen), []byte("noise-msg1")...)
-			if err := servicepacket.Encode(servicepacket.RekeyInitV3, init); err != nil {
+			init := make([]byte, servicepacket.HeaderLen+len("noise-msg1"))
+			if _, err := servicepacket.Put(init, servicepacket.RekeyInitV3, []byte("noise-msg1")); err != nil {
 				t.Fatal(err)
 			}
 			var pattern noise.HandshakePattern
@@ -499,7 +498,7 @@ func TestServer_RekeyAckV3FragmentsFitDatagramBudget(t *testing.T) {
 				t.Fatalf("sent %d datagrams, want the ack split into at least 2", len(writer.packets))
 			}
 			ack := assembleAck(t, writer.packets, mtu)
-			if kind, ok := servicepacket.Parse(ack); !ok || kind != servicepacket.RekeyAckV3 {
+			if kind, _, ok := servicepacket.Parse(ack); !ok || kind != servicepacket.RekeyAckV3 {
 				t.Fatalf("assembled kind=%v ok=%v, want RekeyAckV3", kind, ok)
 			}
 			if !bytes.Equal(ack[servicepacket.HeaderLen:], msg2) {
