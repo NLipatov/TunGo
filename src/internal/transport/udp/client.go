@@ -4,7 +4,6 @@ import (
 	"io"
 	"net"
 	"time"
-	"tungo/internal/protocol/chacha20"
 )
 
 // clientConn - single goroutine only client UDP adapter
@@ -22,7 +21,7 @@ func NewClientConn(
 	return &clientConn{
 		conn:          conn,
 		writeDeadline: writeDeadline,
-		buffer:        make([]byte, mtu+chacha20.UDPOverhead),
+		buffer:        make([]byte, FrameBudget(mtu)),
 	}
 }
 

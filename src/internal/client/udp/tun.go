@@ -71,7 +71,7 @@ func newTunHandler(ctx context.Context,
 //   - no additional allocations are required since all prefixes and suffix headroom are reserved.
 func (t *tunHandler) HandleTun() error {
 	// +8 Route ID +12 nonce +16 AEAD tag
-	buffer := make([]byte, t.mtu+chacha20.UDPOverhead)
+	buffer := make([]byte, transport.FrameBudget(t.mtu))
 
 	// Main loop to read from TUN and send data
 	for {
