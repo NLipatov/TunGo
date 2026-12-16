@@ -6,8 +6,8 @@ import (
 
 const (
 	// UDP wire:
-	// | 0-7b     | 8-19b (last 2b - epoch) | 20-1519b (<= MTU) | 1520+b            |
-	// | Route ID | Nonce (8-19b)           | Payload           | AEAD tag headroom |
+	// | 8B       | 12B (last 2B - epoch) | NB       | 16B      |
+	// | Route ID | Nonce                 | Payload  | AEAD tag |
 
 	// UDPRouteIDSize is a number of bytes storing of RouteID used in UDP connections.
 	UDPRouteIDSize = 8
@@ -16,7 +16,9 @@ const (
 	UDPOverhead      = UDPRouteIDSize + chacha20poly1305.NonceSize + chacha20poly1305.Overhead
 	UDPPayloadOffset = UDPRouteIDSize + chacha20poly1305.NonceSize
 
-	// ToDo: TCP wire:
+	// TCP wire:
+	// | 2B    | NB      | 16B      |
+	// | Epoch | Payload | AEAD tag |
 
 	// TCPEpochPrefixSize is the number of bytes prepended to every encrypted frame.
 	TCPEpochPrefixSize = 2
