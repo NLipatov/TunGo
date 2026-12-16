@@ -125,8 +125,8 @@ func (r *registrar) registerClient(conn net.Conn) (*session.Peer, *peerSender, i
 			RemoteAddresser
 		}{
 			fragment.NewReader(framedConn), // reader
-			framedConn,
-			framedConn,
+			framedConn,                     // writer
+			framedConn,                     // RemoteAdresser
 		})
 		if handshakeErr == nil {
 			break

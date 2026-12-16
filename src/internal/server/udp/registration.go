@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"tungo/internal/config/addressing"
+	"tungo/internal/config/settings"
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/noise"
 	"tungo/internal/protocol/rekey"
@@ -48,7 +49,7 @@ const (
 	registrationQueueCapacity = 16
 	// handshakeTimeout bounds how long we keep a registration goroutine alive
 	// in case the client stalls or disappears.
-	handshakeTimeout = 10 * time.Second
+	handshakeTimeout = time.Duration(settings.DefaultDialTimeout)
 	// maxConcurrentRegistrations limits the number of simultaneous handshakes
 	// to prevent memory exhaustion from spoofed source addresses.
 	maxConcurrentRegistrations = 1000
