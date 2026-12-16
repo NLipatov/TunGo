@@ -142,7 +142,7 @@ func (s *Server) handleFrame(
 		return err
 	}
 	peer.ObservePeerEpoch(epoch)
-	if handled, err := s.handleService(peer, sender, epoch, plaintext); handled {
+	if handled, err := s.handleService(peer, sender, epoch, plaintext, frame); handled {
 		return err
 	}
 	source, ok := ip.ExtractSourceIP(plaintext)
@@ -193,11 +193,16 @@ func (s *Server) runTun() error {
 	}
 }
 
-func (s *Server) handleService(peer *session.Peer, sender *peerSender, carrierEpoch uint16, plaintext []byte) (bool, error) {
+func (s *Server) handleService(
+	peer *session.Peer,
+	sender *peerSender,
+	carrierEpoch uint16,
+	plaintext, frame []byte,
+) (bool, error) {
 	response, epoch, rekeyed, err := peer.HandleRekey(carrierEpoch, &s.deriver, plaintext)
 	if err != nil {
 		if errors.Is(err, chacha20.ErrEpochExhausted) {
-			return true, s.sendControl(sender, servicepacket.EpochExhausted, nil, nil)
+			return true, s.sendControl(sender, servicepacket.EpochExhausted, nil, frame, nil)
 		}
 		return true, nil
 	}
@@ -213,7 +218,7 @@ func (s *Server) handleService(peer *session.Peer, sender *peerSender, carrierEp
 				if i == len(fragments)-1 {
 					after = func() { peer.ActivateSendEpoch(epoch) }
 				}
-				if err := s.sendControl(sender, servicepacket.Fragment, fragment, after); err != nil {
+				if err := s.sendControl(sender, servicepacket.Fragment, fragment, frame, after); err != nil {
 					return true, err
 				}
 			}
@@ -229,7 +234,7 @@ func (s *Server) handleService(peer *session.Peer, sender *peerSender, carrierEp
 	}
 	switch kind {
 	case servicepacket.Ping:
-		return true, s.sendControl(sender, servicepacket.Pong, nil, nil)
+		return true, s.sendControl(sender, servicepacket.Pong, nil, frame, nil)
 	case servicepacket.Fragment:
 		assembled, done, err := peer.AssembleFragment(body)
 		if err != nil || !done {
@@ -238,7 +243,7 @@ func (s *Server) handleService(peer *session.Peer, sender *peerSender, carrierEp
 		if kind, _, ok := servicepacket.Parse(assembled); !ok || kind == servicepacket.Fragment {
 			return true, nil
 		}
-		return s.handleService(peer, sender, carrierEpoch, assembled)
+		return s.handleService(peer, sender, carrierEpoch, assembled, frame)
 	}
 	return true, nil
 }
@@ -246,12 +251,12 @@ func (s *Server) handleService(peer *session.Peer, sender *peerSender, carrierEp
 func (s *Server) sendControl(
 	sender *peerSender,
 	t servicepacket.HeaderType,
-	body []byte, after func(),
+	body, frame []byte, after func(),
 ) error {
-	data := make([]byte, servicepacket.HeaderLen+len(body))
-	n, err := servicepacket.Put(data, t, body)
+	payload := frame[:cap(frame)]
+	n, err := servicepacket.Put(payload, t, body)
 	if err != nil {
 		return err
 	}
-	return sender.SendControl(data[:n], after)
+	return sender.SendControl(payload[:n], after)
 }

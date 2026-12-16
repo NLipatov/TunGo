@@ -260,7 +260,7 @@ func TestServer_PingDoesNotRequireRekey(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	handled, err := server.handleService(peer, sender, 0, ping)
+	handled, err := server.handleService(peer, sender, 0, ping, receivedFrame(settings.DefaultEthernetMTU, ping))
 	if err != nil || !handled {
 		t.Fatalf("handled=%v err=%v", handled, err)
 	}
@@ -314,7 +314,7 @@ func TestServer_RekeySendsAckAndActivatesTCP(t *testing.T) {
 	peer := session.NewPeer(&plaintextCrypto{}, coordinator, netip.Addr{}, netip.AddrPort{}, sender)
 	server := &Server{}
 
-	handled, err := server.handleService(peer, sender, 0, init)
+	handled, err := server.handleService(peer, sender, 0, init, receivedFrame(settings.DefaultEthernetMTU, init))
 	if err != nil || !handled {
 		t.Fatalf("handled=%v err=%v", handled, err)
 	}
@@ -332,6 +332,13 @@ func TestServer_RekeySendsAckAndActivatesTCP(t *testing.T) {
 	}
 }
 
+// receivedFrame stands for the connection's frame buffer after a Read of a
+// frame carrying plaintext: its length is that frame, its capacity the whole
+// FrameBudget(mtu) buffer the server writes replies into.
+func receivedFrame(mtu int, plaintext []byte) []byte {
+	return make([]byte, tcptransport.FrameBudget(mtu))[:chacha20.TCPOverhead+len(plaintext)]
+}
+
 func TestServer_NoiseRekeySendsAckAndActivatesTCP(t *testing.T) {
 	for _, tc := range noiseRekeyCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -347,7 +354,7 @@ func TestServer_NoiseRekeySendsAckAndActivatesTCP(t *testing.T) {
 			peer := session.NewPeer(&plaintextCrypto{}, coordinator, netip.Addr{}, netip.AddrPort{}, sender)
 			server := &Server{mtu: settings.DefaultEthernetMTU}
 
-			handled, err := server.handleService(peer, sender, 0, init)
+			handled, err := server.handleService(peer, sender, 0, init, receivedFrame(settings.DefaultEthernetMTU, init))
 			if err != nil || !handled {
 				t.Fatalf("handled=%v err=%v", handled, err)
 			}
@@ -398,7 +405,8 @@ func TestServer_RekeyAckV3FragmentsFitFrameAndKeepOldEpoch(t *testing.T) {
 			peer := session.NewPeer(&plaintextCrypto{}, coordinator, netip.Addr{}, netip.AddrPort{}, sender)
 			server := &Server{mtu: mtu}
 
-			if handled, err := server.handleService(peer, sender, 0, init); err != nil || !handled {
+			// The init frame is small; the reply fragments use the whole frame buffer.
+			if handled, err := server.handleService(peer, sender, 0, init, receivedFrame(mtu, init)); err != nil || !handled {
 				t.Fatalf("handled=%v err=%v", handled, err)
 			}
 			count := fragmentCount(servicepacket.HeaderLen+len(msg2), mtu)
@@ -449,7 +457,7 @@ func TestServer_AssemblesFragmentedRekeyInit(t *testing.T) {
 		if _, err := servicepacket.Put(packet, servicepacket.Fragment, piece); err != nil {
 			t.Fatal(err)
 		}
-		if handled, err := server.handleService(peer, sender, 0, packet); err != nil || !handled {
+		if handled, err := server.handleService(peer, sender, 0, packet, receivedFrame(settings.DefaultMTU, packet)); err != nil || !handled {
 			t.Fatalf("fragment %d: handled=%v err=%v", i, handled, err)
 		}
 		if last := i == len(pieces)-1; (len(msg1s) == 1) != last {
