@@ -9,6 +9,7 @@ import (
 	"slices"
 	"tungo/internal/protocol/securemem"
 	transport "tungo/internal/transport"
+	"tungo/internal/transport/fragment"
 
 	serverConfig "tungo/internal/config/server"
 
@@ -419,7 +420,7 @@ func (h *IKHandshake) applySessionMaterial(material sessionMaterial) {
 func readMsg(
 	conn io.ReadWriter,
 ) ([]byte, error) {
-	buf := make([]byte, 1024*5)
+	buf := make([]byte, fragment.MaxFragmentedMessageSize)
 	n, err := conn.Read(buf)
 	if err != nil {
 		return nil, err
