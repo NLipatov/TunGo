@@ -78,6 +78,8 @@ type registrar struct {
 
 	mu            sync.Mutex
 	registrations map[registrationKey]*registrationQueue
+	ringBuffer    []*registrationQueue
+	ringBufferCur int
 }
 
 type udpRegistrationRepo interface {
@@ -104,16 +106,12 @@ func newRegistrar(
 		interfaceSubnet: interfaceSubnet,
 		ipv6Subnet:      ipv6Subnet,
 		registrations:   make(map[registrationKey]*registrationQueue),
+		ringBuffer:      make([]*registrationQueue, maxConcurrentRegistrations),
 	}
 }
 
 func (r *registrar) enqueuePacket(key registrationKey, packet []byte) {
 	q, isNew := r.getOrCreateRegistrationQueue(key)
-	if q == nil {
-		// At registration capacity - silently drop to prevent DoS amplification.
-		// Legitimate clients will retry; attackers waste resources.
-		return
-	}
 	q.enqueue(packet)
 	if isNew {
 		go r.registerClient(key, q)
@@ -126,9 +124,10 @@ func (r *registrar) closeAll() {
 	for _, q := range r.registrations {
 		queues = append(queues, q)
 	}
-	r.registrations = make(map[registrationKey]*registrationQueue)
+	clear(r.registrations)
+	clear(r.ringBuffer)
+	r.ringBufferCur = 0
 	r.mu.Unlock()
-
 	for _, q := range queues {
 		q.Close()
 	}
@@ -137,39 +136,31 @@ func (r *registrar) closeAll() {
 func (r *registrar) getOrCreateRegistrationQueue(key registrationKey) (*registrationQueue, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-
 	if q, ok := r.registrations[key]; ok {
 		return q, false
 	}
-
-	// Enforce maximum concurrent registrations to prevent memory exhaustion
-	// from spoofed source addresses.
-	if len(r.registrations) >= maxConcurrentRegistrations {
-		// At capacity - reject new registration attempts.
-		// Return nil queue; caller must handle gracefully.
-		return nil, false
-	}
-
 	q := newRegistrationQueue(registrationQueueCapacity)
 	r.registrations[key] = q
+	if r.ringBuffer[r.ringBufferCur] != nil {
+		r.ringBuffer[r.ringBufferCur].Close()
+	}
+	r.ringBuffer[r.ringBufferCur] = q
+	r.ringBufferCur = (r.ringBufferCur + 1) % len(r.ringBuffer)
 	return q, true
 }
 
-func (r *registrar) removeRegistrationQueue(key registrationKey) {
+func (r *registrar) removeRegistrationQueue(key registrationKey, queue *registrationQueue) {
 	r.mu.Lock()
 	q, ok := r.registrations[key]
-	if ok {
+	if ok && q == queue {
+		q.Close()
 		delete(r.registrations, key)
 	}
 	r.mu.Unlock()
-
-	if ok {
-		q.Close()
-	}
 }
 
 func (r *registrar) registerClient(key registrationKey, queue *registrationQueue) {
-	defer r.removeRegistrationQueue(key)
+	defer r.removeRegistrationQueue(key, queue)
 	clientAddrPort := key.clientAddrPort
 
 	ctx, cancel := context.WithTimeout(r.ctx, handshakeTimeout)
