@@ -10,16 +10,12 @@ import (
 	"net/netip"
 	"time"
 
-	"tungo/internal/config/settings"
 	"tungo/internal/protocol/chacha20"
-	udpcrypto "tungo/internal/protocol/chacha20/udp"
 	"tungo/internal/protocol/ip"
 	"tungo/internal/protocol/servicepacket"
 	"tungo/internal/transport/fragment"
 	transport "tungo/internal/transport/udp"
 )
-
-const udpPayloadOffset = udpcrypto.PayloadOffset
 
 type rekeyInitiator interface {
 	MaybeBuildRekeyInit(now time.Time, dst []byte) (payload []byte, ok bool, err error)
@@ -73,25 +69,24 @@ func newTunHandler(ctx context.Context,
 //   - encryption operates on buffer[0 : 20+n] (Route ID + nonce + payload)
 //   - ciphertext and authentication tag are written back in place
 //   - no additional allocations are required since all prefixes and suffix headroom are reserved.
-func (w *tunHandler) HandleTun() error {
+func (t *tunHandler) HandleTun() error {
 	// +8 Route ID +12 nonce +16 AEAD tag
-	var buffer [settings.DefaultEthernetMTU + chacha20.UDPOverhead]byte
-	payloadStart := udpPayloadOffset
+	buffer := make([]byte, t.mtu+chacha20.UDPOverhead)
 
 	// Main loop to read from TUN and send data
 	for {
 		select {
-		case <-w.ctx.Done():
+		case <-t.ctx.Done():
 			return nil
 		default:
-			n, err := w.reader.Read(buffer[payloadStart : payloadStart+settings.DefaultEthernetMTU])
-			if n > 0 && len(w.allowedSources) > 0 && !ip.IsAllowedSource(buffer[payloadStart:payloadStart+n], w.allowedSources) {
+			n, err := t.reader.Read(buffer[chacha20.UDPPayloadOffset : chacha20.UDPPayloadOffset+t.mtu])
+			if n > 0 && len(t.allowedSources) > 0 && !ip.IsAllowedSource(buffer[chacha20.UDPPayloadOffset:chacha20.UDPPayloadOffset+n], t.allowedSources) {
 				n = 0 // drop; fall through to error check
 			}
 			if n > 0 {
 				// Encrypt expects Route ID + nonce + payload (20+n).
-				if err := w.egress.Send(buffer[:payloadStart+n]); err != nil {
-					if w.ctx.Err() != nil {
+				if err := t.egress.Send(buffer[:chacha20.UDPPayloadOffset+n]); err != nil {
+					if t.ctx.Err() != nil {
 						return nil
 					}
 					if _, ok := errors.AsType[net.Error](err); ok {
@@ -103,12 +98,12 @@ func (w *tunHandler) HandleTun() error {
 				}
 			}
 			if err != nil {
-				if w.ctx.Err() != nil {
+				if t.ctx.Err() != nil {
 					return nil
 				}
 				return fmt.Errorf("could not read a packet from TUN: %v", err)
 			}
-			servicePacket, ok, err := w.rekeyInit.MaybeBuildRekeyInit(time.Now().UTC(), w.rekeyBuffer[udpPayloadOffset:])
+			servicePacket, ok, err := t.rekeyInit.MaybeBuildRekeyInit(time.Now().UTC(), t.rekeyBuffer[chacha20.UDPPayloadOffset:])
 			if err != nil {
 				slog.Warn("failed to prepare rekey init", "err", err)
 				continue
@@ -116,19 +111,19 @@ func (w *tunHandler) HandleTun() error {
 			if ok {
 				fragments, err := fragment.Split(
 					servicePacket,
-					transport.ServicePacketBudget(w.mtu),
+					transport.ServicePacketBudget(t.mtu),
 				)
 				if err != nil {
 					slog.Warn("failed to split rekey init", "err", err)
 					continue
 				}
 				for _, fragment := range fragments {
-					n, err := servicepacket.Put(w.rekeyBuffer[udpPayloadOffset:], servicepacket.Fragment, fragment)
+					n, err := servicepacket.Put(t.rekeyBuffer[chacha20.UDPPayloadOffset:], servicepacket.Fragment, fragment)
 					if err != nil {
 						slog.Warn("failed to encode rekey init fragment", "err", err)
 						break
 					}
-					if err := w.egress.Send(w.rekeyBuffer[:udpPayloadOffset+n]); err != nil {
+					if err := t.egress.Send(t.rekeyBuffer[:chacha20.UDPPayloadOffset+n]); err != nil {
 						slog.Warn("failed to send rekey init", "err", err)
 					}
 				}

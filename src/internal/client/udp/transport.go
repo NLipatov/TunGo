@@ -44,7 +44,7 @@ func newTransportHandler(
 	serviceHandler serviceHandler,
 	mtu int,
 ) *transportHandler {
-	const pingLen = udpPayloadOffset + 3
+	const pingLen = chacha20.UDPPayloadOffset + servicepacket.HeaderLen
 	return &transportHandler{
 		ctx:            ctx,
 		reader:         reader,
@@ -122,12 +122,12 @@ func (t *transportHandler) checkLiveness() error {
 }
 
 func (t *transportHandler) sendPing() {
-	n, err := servicepacket.Put(t.pingBuf[udpPayloadOffset:], servicepacket.Ping, nil)
+	n, err := servicepacket.Put(t.pingBuf[chacha20.UDPPayloadOffset:], servicepacket.Ping, nil)
 	if err != nil {
 		slog.Warn("keepalive failed to encode ping", "err", err)
 		return
 	}
-	if err := t.egress.Send(t.pingBuf[:udpPayloadOffset+n]); err != nil {
+	if err := t.egress.Send(t.pingBuf[:chacha20.UDPPayloadOffset+n]); err != nil {
 		return
 	}
 	t.lastPingSentAt = time.Now()

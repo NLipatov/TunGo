@@ -17,9 +17,9 @@ import (
 
 	"tungo/internal/client/packetsender"
 	"tungo/internal/config/settings"
-	corechacha20 "tungo/internal/protocol/chacha20"
+	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/chacha20/rekey"
-	chacha20 "tungo/internal/protocol/chacha20/udp"
+	udpcrypto "tungo/internal/protocol/chacha20/udp"
 	tunnelrekey "tungo/internal/protocol/rekey"
 	"tungo/internal/protocol/servicepacket"
 )
@@ -32,15 +32,6 @@ type dummyEpochManager struct{}
 func (dummyEpochManager) StageEpoch(_, _ []byte) (uint16, error) { return 0, nil }
 func (dummyEpochManager) PromoteSendEpoch(uint16)                {}
 func (dummyEpochManager) RetirePreviousEpoch() bool              { return true }
-
-type rekeyAckRecorder struct {
-	calls int
-}
-
-func (r *rekeyAckRecorder) HandleRekeyAck(uint16, []byte) (bool, error) {
-	r.calls++
-	return true, nil
-}
 
 type testEpochController interface {
 	ObservePeerEpoch(uint16)
@@ -80,7 +71,7 @@ func newTestTransportHandlerWith(
 	ctx context.Context,
 	reader io.Reader,
 	writer io.Writer,
-	crypto corechacha20.Crypto,
+	crypto chacha20.Crypto,
 	egress sender,
 	rekey rekeySession,
 	mtu int,
@@ -99,7 +90,7 @@ func newTestTransportHandler(
 	ctx context.Context,
 	reader io.Reader,
 	writer io.Writer,
-	crypto corechacha20.Crypto,
+	crypto chacha20.Crypto,
 	epoch testEpochController,
 	ack testRekeyAckHandler,
 	egress sender,
@@ -139,19 +130,19 @@ type thAckCrypto struct{}
 
 func (thAckCrypto) Encrypt(b []byte) ([]byte, error) { return b, nil }
 func (thAckCrypto) Decrypt(b []byte) ([]byte, uint16, error) {
-	payloadOffset := udpPayloadOffset
+	payloadOffset := chacha20.UDPPayloadOffset
 	if len(b) <= payloadOffset {
 		return nil, 0, fmt.Errorf("cipher too short")
 	}
 	out := make([]byte, len(b)-payloadOffset)
 	copy(out, b[payloadOffset:])
-	return out, binary.BigEndian.Uint16(b[chacha20.EpochOffset : chacha20.EpochOffset+2]), nil
+	return out, binary.BigEndian.Uint16(b[payloadOffset-2 : payloadOffset]), nil
 }
 
 func buildTestUDPPacket(epoch uint16, payload []byte) []byte {
-	payloadOffset := udpPayloadOffset
+	payloadOffset := chacha20.UDPPayloadOffset
 	packet := make([]byte, payloadOffset+len(payload))
-	binary.BigEndian.PutUint16(packet[chacha20.EpochOffset:chacha20.EpochOffset+2], epoch)
+	binary.BigEndian.PutUint16(packet[payloadOffset-2:payloadOffset], epoch)
 	copy(packet[payloadOffset:], payload)
 	return packet
 }
@@ -252,7 +243,7 @@ func TestHandleTransport_DecryptNonUniqueNonceSkip(t *testing.T) {
 		func(p []byte) (int, error) { <-ctx.Done(); return 0, errors.New("stop") },
 	}}
 	w := &thTestWriter{}
-	crypto := &thTestCrypto{err: chacha20.ErrNonUniqueNonce}
+	crypto := &thTestCrypto{err: udpcrypto.ErrNonUniqueNonce}
 	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
 	h := newTestTransportHandler(ctx, r, w, crypto, ctrl, nil, nil)
 
@@ -525,7 +516,7 @@ func TestCheckLiveness_PingSentOnIdle(t *testing.T) {
 		}
 		// Verify the captured packet contains a valid Ping V1 header.
 		pkt := pkts[0]
-		payload := pkt[udpPayloadOffset:]
+		payload := pkt[chacha20.UDPPayloadOffset:]
 		if len(payload) < 3 {
 			t.Fatalf("ping packet payload too short: %d", len(payload))
 		}
@@ -609,7 +600,7 @@ func TestHandleTransport_ShortPacket_SkippedAfterServiceCheck(t *testing.T) {
 
 func TestHandleTransport_EpochExhausted_ReturnsError(t *testing.T) {
 
-	rk := &incEpochManager{err: corechacha20.ErrEpochExhausted}
+	rk := &incEpochManager{err: chacha20.ErrEpochExhausted}
 	ctrl := rekey.NewStateMachine(rk, make([]byte, 32), make([]byte, 32))
 	coordinator := newDueTestRekeyCoordinator(ctrl)
 	if _, ok, buildErr := coordinator.MaybeBuildRekeyInit(

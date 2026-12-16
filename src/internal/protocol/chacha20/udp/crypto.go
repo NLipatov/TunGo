@@ -43,7 +43,7 @@ func NewCrypto(
 }
 
 func (c *Crypto) Encrypt(plaintext []byte) ([]byte, error) {
-	if len(plaintext) < RouteIDLength+chacha20poly1305.NonceSize {
+	if len(plaintext) < chacha20.UDPPayloadOffset {
 		return nil, fmt.Errorf("buffer too short for route-id+nonce prefix: %d", len(plaintext))
 	}
 
@@ -59,16 +59,16 @@ func (c *Crypto) Encrypt(plaintext []byte) ([]byte, error) {
 	// [8B route-id reserved][12B nonce reserved][payload]
 	//
 	// The session encryptor works over the nonce+payload segment.
-	encrypted, err := session.Encrypt(plaintext[RouteIDLength:])
+	encrypted, err := session.Encrypt(plaintext[chacha20.UDPRouteIDSize:])
 	if err != nil {
 		return nil, err
 	}
-	binary.BigEndian.PutUint64(plaintext[:RouteIDLength], c.routeID)
-	return plaintext[:RouteIDLength+len(encrypted)], nil
+	binary.BigEndian.PutUint64(plaintext[:chacha20.UDPRouteIDSize], c.routeID)
+	return plaintext[:chacha20.UDPRouteIDSize+len(encrypted)], nil
 }
 
 func (c *Crypto) Decrypt(ciphertext []byte) ([]byte, uint16, error) {
-	if len(ciphertext) < MinPacketSize {
+	if len(ciphertext) < chacha20.UDPOverhead {
 		return nil, 0, fmt.Errorf("cipher too short: %d", len(ciphertext))
 	}
 	routeID, ok := ReadRouteID(ciphertext)
@@ -79,7 +79,7 @@ func (c *Crypto) Decrypt(ciphertext []byte) ([]byte, uint16, error) {
 		return nil, 0, ErrUnknownRouteID
 	}
 
-	cipherPayload := ciphertext[NonceOffset:]
+	cipherPayload := ciphertext[chacha20.UDPRouteIDSize:]
 	epoch := binary.BigEndian.Uint16(cipherPayload[core.NonceEpochOffset:chacha20poly1305.NonceSize])
 	session, ok := c.sessions.Get(epoch)
 	if !ok {

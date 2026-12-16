@@ -14,6 +14,7 @@ import (
 	serverconfig "tungo/internal/config/server"
 	"tungo/internal/config/settings"
 	"tungo/internal/protocol"
+	"tungo/internal/protocol/chacha20"
 	udpcrypto "tungo/internal/protocol/chacha20/udp"
 	"tungo/internal/protocol/keys"
 	"tungo/internal/protocol/noise"
@@ -151,8 +152,8 @@ func TestUDPRepliesUseRequestDestination(t *testing.T) {
 				}
 			}
 			payload := []byte("packet sent through Peer")
-			frame := make([]byte, udpcrypto.PayloadOffset+len(payload), udpcrypto.PayloadOffset+len(payload)+16)
-			copy(frame[udpcrypto.PayloadOffset:], payload)
+			frame := make([]byte, chacha20.UDPPayloadOffset+len(payload), chacha20.UDPOverhead+len(payload))
+			copy(frame[chacha20.UDPPayloadOffset:], payload)
 			if err := peer.Send(frame); err != nil {
 				t.Fatal(err)
 			}
@@ -178,8 +179,8 @@ func TestUDPRepliesUseRequestDestination(t *testing.T) {
 			// A valid packet from a new client port updates the destination, while
 			// the server must keep the same source address for its response.
 			roamed := dial()
-			ping := make([]byte, udpcrypto.PayloadOffset+3, udpcrypto.PayloadOffset+3+16)
-			if _, err := servicepacket.Put(ping[udpcrypto.PayloadOffset:], servicepacket.Ping, nil); err != nil {
+			ping := make([]byte, chacha20.UDPPayloadOffset+servicepacket.HeaderLen, chacha20.UDPOverhead+servicepacket.HeaderLen)
+			if _, err := servicepacket.Put(ping[chacha20.UDPPayloadOffset:], servicepacket.Ping, nil); err != nil {
 				t.Fatal(err)
 			}
 			ciphertext, err := clientCrypto.Encrypt(ping)

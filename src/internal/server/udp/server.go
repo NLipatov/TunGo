@@ -27,13 +27,14 @@ import (
 
 // Server moves packets between a TUN device and UDP client transports.
 type Server struct {
-	ctx       context.Context
-	tun       io.ReadWriter
-	conn      *net.UDPConn
-	peers     *session.Repository
-	registrar *registrar
-	deriver   keys.DefaultKeyDeriver
-	mtu       int
+	ctx             context.Context
+	tun             io.ReadWriter
+	conn            *net.UDPConn
+	peers           *session.Repository
+	registrar       *registrar
+	deriver         keys.DefaultKeyDeriver
+	transportBuffer []byte
+	mtu             int
 }
 
 // New configures conn for receiving destination addresses. On error, the caller
@@ -65,7 +66,8 @@ func New(
 			ipv4Subnet,
 			ipv6Subnet,
 		),
-		mtu: mtu,
+		mtu:             mtu,
+		transportBuffer: make([]byte, transport.FrameBudget(mtu)),
 	}, nil
 }
 
@@ -104,10 +106,9 @@ func (s *Server) runTransport() error {
 		_ = s.conn.Close()
 	}()
 
-	var frame [settings.DefaultEthernetMTU + chacha20.UDPOverhead]byte
 	var oob [1024]byte
 	for {
-		n, oobn, _, addr, err := s.conn.ReadMsgUDPAddrPort(frame[:], oob[:])
+		n, oobn, _, addr, err := s.conn.ReadMsgUDPAddrPort(s.transportBuffer[:], oob[:])
 		if err != nil {
 			if s.ctx.Err() != nil {
 				s.registrar.closeAll()
@@ -116,7 +117,7 @@ func (s *Server) runTransport() error {
 			slog.Warn("failed to read from UDP", "err", err)
 			continue
 		}
-		if err := s.handleDatagram(addr, frame[:n], oob[:oobn]); err != nil {
+		if err := s.handleDatagram(addr, s.transportBuffer[:n], oob[:oobn]); err != nil {
 			slog.Warn("failed to handle UDP packet", "err", err)
 		}
 	}
@@ -218,14 +219,14 @@ func (s *Server) handleDecrypted(
 }
 
 func (s *Server) runTun() error {
-	var frame [settings.DefaultEthernetMTU + chacha20.UDPOverhead]byte
-	plaintext := frame[udpcrypto.PayloadOffset : udpcrypto.PayloadOffset+settings.DefaultEthernetMTU]
+	buffer := make([]byte, transport.FrameBudget(s.mtu))
+	payload := buffer[chacha20.UDPPayloadOffset : chacha20.UDPPayloadOffset+s.mtu]
 
 	for {
 		if s.ctx.Err() != nil {
 			return nil
 		}
-		n, err := s.tun.Read(plaintext)
+		n, err := s.tun.Read(payload)
 		if err != nil {
 			if temporary, ok := err.(interface{ Temporary() bool }); ok && temporary.Temporary() {
 				continue
@@ -235,7 +236,7 @@ func (s *Server) runTun() error {
 		if n == 0 {
 			continue
 		}
-		destination, ok := ip.ExtractDestIP(plaintext[:n])
+		destination, ok := ip.ExtractDestIP(payload[:n])
 		if !ok {
 			continue
 		}
@@ -243,7 +244,7 @@ func (s *Server) runTun() error {
 		if err != nil {
 			continue
 		}
-		s.peerSend(peer, frame[:udpcrypto.PayloadOffset+n])
+		s.peerSend(peer, buffer[:chacha20.UDPPayloadOffset+n])
 	}
 }
 
@@ -291,37 +292,34 @@ func (s *Server) handleRekey(peer *session.Peer, carrierEpoch uint16, plaintext 
 		if err != nil {
 			return err
 		}
-		buffer := make([]byte, servicepacket.HeaderLen+budget)
 		for _, fragment := range fragments {
-			n, err := servicepacket.Put(buffer, servicepacket.Fragment, fragment)
-			if err != nil {
-				return err
-			}
-			if err := s.sendPayload(peer, buffer[:n]); err != nil {
+			if err := s.sendService(peer, servicepacket.Fragment, fragment); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	return s.sendPayload(peer, response)
+	if len(response) > s.mtu {
+		return io.ErrShortBuffer
+	}
+	n := copy(s.transportBuffer[chacha20.UDPPayloadOffset:], response)
+	return s.sendPayload(peer, n)
 }
 
 func (s *Server) sendService(peer *session.Peer, kind servicepacket.HeaderType, body []byte) error {
-	buffer := make([]byte, servicepacket.HeaderLen+len(body))
-	n, err := servicepacket.Put(buffer, kind, body)
+	payload := s.transportBuffer[chacha20.UDPPayloadOffset : chacha20.UDPPayloadOffset+s.mtu]
+	n, err := servicepacket.Put(payload, kind, body)
 	if err != nil {
 		return err
 	}
-	return s.sendPayload(peer, buffer[:n])
+	return s.sendPayload(peer, n)
 }
 
-func (s *Server) sendPayload(peer *session.Peer, payload []byte) error {
-	if len(payload) > settings.DefaultEthernetMTU {
+func (s *Server) sendPayload(peer *session.Peer, n int) error {
+	if n > s.mtu {
 		return io.ErrShortBuffer
 	}
-	var frame [settings.DefaultEthernetMTU + chacha20.UDPOverhead]byte
-	copy(frame[udpcrypto.PayloadOffset:], payload)
-	s.peerSend(peer, frame[:udpcrypto.PayloadOffset+len(payload)])
+	s.peerSend(peer, s.transportBuffer[:chacha20.UDPPayloadOffset+n])
 	return nil
 }
 

@@ -47,7 +47,7 @@ func New(
 	allowedSources map[netip.Addr]struct{},
 	mtu int,
 ) *Client {
-	udpTransport := udptransport.NewClientConn(conn, writeDeadline)
+	udpTransport := udptransport.NewClientConn(conn, writeDeadline, mtu)
 	outbound := packetsender.New(udpTransport, crypto)
 	tunHandler := newTunHandler(ctx, tun, outbound, rekey, allowedSources, mtu)
 	serviceHandler := control.NewHandler(&fragment.Assembler{}, rekey)

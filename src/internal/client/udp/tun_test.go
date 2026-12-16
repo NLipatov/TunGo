@@ -16,6 +16,7 @@ import (
 	"golang.org/x/crypto/chacha20poly1305"
 
 	"tungo/internal/client/packetsender"
+	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/chacha20/rekey"
 	tunnelrekey "tungo/internal/protocol/rekey"
 	"tungo/internal/protocol/servicepacket"
@@ -70,7 +71,7 @@ func assembleSentServicePackets(t *testing.T, datagrams [][]byte) [][]byte {
 		packets   [][]byte
 	)
 	for i, d := range datagrams {
-		frame := d[udpPayloadOffset:]
+		frame := d[chacha20.UDPPayloadOffset:]
 		if kind, _, ok := servicepacket.Parse(frame); !ok || kind != servicepacket.Fragment {
 			t.Fatalf("datagram %d is not a Fragment service frame: %x", i, frame[:min(len(frame), 8)])
 		}
@@ -361,7 +362,7 @@ func TestHandleTun_SuccessThenCancel(t *testing.T) {
 	}
 
 	// verify written
-	zeros := make([]byte, udpPayloadOffset)
+	zeros := make([]byte, chacha20.UDPPayloadOffset)
 	want := append([]byte("pre-"), append(zeros, dummyData...)...)
 	if len(writer.data) != 1 || !bytes.Equal(writer.data[0], want) {
 		t.Errorf("expected written %v, got %v", want, writer.data)
@@ -446,7 +447,7 @@ func TestHandleTun_ReadReturnsNAndEOF_OneWriteThenEOF(t *testing.T) {
 		t.Fatalf("expected exactly one write, got %d", len(w.data))
 	}
 	// payload layout: prefix || 12B nonce || [7,8,9]
-	zeros := make([]byte, udpPayloadOffset)
+	zeros := make([]byte, chacha20.UDPPayloadOffset)
 	want := append([]byte("pre-"), append(zeros, []byte{7, 8, 9}...)...)
 	if !bytes.Equal(w.data[0], want) {
 		t.Fatalf("written mismatch: got %v, want %v", w.data[0], want)

@@ -17,7 +17,6 @@ import (
 	"tungo/internal/config/settings"
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/chacha20/rekey"
-	udpcrypto "tungo/internal/protocol/chacha20/udp"
 	"tungo/internal/protocol/keys"
 	"tungo/internal/protocol/noise"
 	tunnelrekey "tungo/internal/protocol/rekey"
@@ -66,7 +65,7 @@ func assembleAck(t *testing.T, packets [][]byte, mtu int) []byte {
 		if size := len(packet) + chacha20poly1305.Overhead; size > budget {
 			t.Fatalf("datagram %d is %d bytes once encrypted, exceeds budget %d", i, size, budget)
 		}
-		payload := packet[udpcrypto.PayloadOffset:]
+		payload := packet[chacha20.UDPPayloadOffset:]
 		if kind, _, ok := servicepacket.Parse(payload); !ok || kind != servicepacket.Fragment {
 			t.Fatalf("datagram %d kind=%v ok=%v, want Fragment", i, kind, ok)
 		}
@@ -178,8 +177,8 @@ func TestServer_HandleDatagramLooksUpPeerByRouteID(t *testing.T) {
 	peers.Add(peer)
 	tun := &testTun{}
 	server := &Server{tun: tun, peers: peers}
-	frame := make([]byte, udpcrypto.MinPacketSize)
-	binary.BigEndian.PutUint64(frame[:udpcrypto.RouteIDLength], routeID)
+	frame := make([]byte, chacha20.UDPOverhead)
+	binary.BigEndian.PutUint64(frame[:chacha20.UDPRouteIDSize], routeID)
 	roamed := netip.MustParseAddrPort("192.0.2.2:51820")
 
 	if err := server.handleDatagram(roamed, frame, nil); err != nil {
@@ -193,7 +192,7 @@ func TestServer_HandleDatagramLooksUpPeerByRouteID(t *testing.T) {
 	}
 	// An unknown route ID goes to registration, which rejects the frame
 	// without destination metadata before any registrar work.
-	binary.BigEndian.PutUint64(frame[:udpcrypto.RouteIDLength], routeID+1)
+	binary.BigEndian.PutUint64(frame[:chacha20.UDPRouteIDSize], routeID+1)
 	if err := server.handleDatagram(roamed, frame, nil); err == nil {
 		t.Fatal("unknown route ID must go to registration")
 	}
@@ -205,7 +204,7 @@ func TestServer_HandleDatagramLooksUpPeerByRouteID(t *testing.T) {
 func TestServer_RegistrationRequiresDestination(t *testing.T) {
 	r := newRegistrar(t.Context(), nil, nil, nil, nil, netip.Prefix{}, netip.Prefix{})
 	server := &Server{peers: session.NewRepository(), registrar: r}
-	frame := make([]byte, udpcrypto.MinPacketSize)
+	frame := make([]byte, chacha20.UDPOverhead)
 	remote := netip.MustParseAddrPort("192.0.2.1:51820")
 	if err := server.handleDatagram(remote, frame, nil); err == nil {
 		t.Fatal("registration without destination metadata must fail")
@@ -233,8 +232,8 @@ func TestServer_HandleDatagramDropsUndecryptablePacketOfKnownPeer(t *testing.T) 
 	peers.Add(peer)
 	tun := &testTun{}
 	server := &Server{tun: tun, peers: peers}
-	frame := make([]byte, udpcrypto.MinPacketSize)
-	binary.BigEndian.PutUint64(frame[:udpcrypto.RouteIDLength], routeID)
+	frame := make([]byte, chacha20.UDPOverhead)
+	binary.BigEndian.PutUint64(frame[:chacha20.UDPRouteIDSize], routeID)
 
 	if err := server.handleDatagram(netip.MustParseAddrPort("192.0.2.2:51820"), frame, nil); err != nil {
 		t.Fatalf("undecryptable packet must be dropped silently, got %v", err)
@@ -286,7 +285,11 @@ func TestServer_RunTransportRegistersUnknownPeerAndClosesRegistrationsOnCancel(t
 	)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	server := &Server{ctx: ctx, conn: conn, peers: session.NewRepository(), registrar: r}
+	server := &Server{
+		ctx: ctx, conn: conn, peers: session.NewRepository(), registrar: r,
+		mtu:             settings.DefaultMTU,
+		transportBuffer: make([]byte, transport.FrameBudget(settings.DefaultMTU)),
+	}
 	done := make(chan error, 1)
 	go func() { done <- server.runTransport() }()
 
@@ -296,7 +299,7 @@ func TestServer_RunTransportRegistersUnknownPeerAndClosesRegistrationsOnCancel(t
 	}
 	t.Cleanup(func() { _ = client.Close() })
 	// A whole (unfragmented) message: its first byte is a pattern, not the fragment marker.
-	msg1 := make([]byte, udpcrypto.MinPacketSize)
+	msg1 := make([]byte, chacha20.UDPOverhead)
 	msg1[0] = byte(noise.NoiseIK)
 	if _, err := client.Write(msg1); err != nil {
 		t.Fatal(err)
@@ -326,20 +329,22 @@ func TestServer_RunTransportRegistersUnknownPeerAndClosesRegistrationsOnCancel(t
 
 func TestServer_RunTunRoutesPacketDirectlyToPeer(t *testing.T) {
 	internal := netip.MustParseAddr("10.0.0.2")
-	tun := &testTun{packet: ipv4Packet(netip.MustParseAddr("1.1.1.1"), internal)}
+	packet := make([]byte, settings.MaximumMTU)
+	copy(packet, ipv4Packet(netip.MustParseAddr("1.1.1.1"), internal))
+	tun := &testTun{packet: packet}
 	writer := &captureWriter{}
 	peer := session.NewPeer(&passthroughCrypto{}, nil, internal, netip.MustParseAddrPort("192.0.2.1:1"), newPeerSender(writer, &passthroughCrypto{}))
 	peers := session.NewRepository()
 	peers.Add(peer)
-	server := &Server{ctx: context.Background(), tun: tun, peers: peers}
+	server := &Server{ctx: context.Background(), tun: tun, peers: peers, mtu: settings.MaximumMTU}
 
 	if err := server.runTun(); err != io.EOF {
 		t.Fatalf("RunTun error = %v, want EOF", err)
 	}
-	if len(writer.packet) != udpcrypto.PayloadOffset+len(tun.packet) {
-		t.Fatalf("sent length = %d, want %d", len(writer.packet), udpcrypto.PayloadOffset+len(tun.packet))
+	if len(writer.packet) != chacha20.UDPPayloadOffset+len(tun.packet) {
+		t.Fatalf("sent length = %d, want %d", len(writer.packet), chacha20.UDPPayloadOffset+len(tun.packet))
 	}
-	if string(writer.packet[udpcrypto.PayloadOffset:]) != string(tun.packet) {
+	if string(writer.packet[chacha20.UDPPayloadOffset:]) != string(tun.packet) {
 		t.Fatal("sent payload differs from TUN packet")
 	}
 }
@@ -372,7 +377,7 @@ func TestServer_RunTunSendFailure(t *testing.T) {
 			peer := session.NewPeer(tt.crypto, nil, internal, netip.MustParseAddrPort("192.0.2.1:1"), newPeerSender(tt.writer, tt.crypto))
 			peers := session.NewRepository()
 			peers.Add(peer)
-			server := &Server{ctx: context.Background(), tun: tun, peers: peers}
+			server := &Server{ctx: context.Background(), tun: tun, peers: peers, mtu: settings.MaximumMTU}
 
 			if err := server.runTun(); err != io.EOF {
 				t.Fatalf("RunTun error = %v, want EOF", err)
@@ -388,10 +393,14 @@ func TestServer_RunTunSendFailure(t *testing.T) {
 	}
 }
 
+func newServiceTestServer(mtu int) *Server {
+	return &Server{mtu: mtu, transportBuffer: make([]byte, transport.FrameBudget(mtu))}
+}
+
 func TestServer_PingDoesNotRequireRekey(t *testing.T) {
 	writer := &captureWriter{}
 	peer := session.NewPeer(&passthroughCrypto{}, nil, netip.Addr{}, netip.AddrPort{}, newPeerSender(writer, &passthroughCrypto{}))
-	server := &Server{}
+	server := newServiceTestServer(settings.DefaultMTU)
 	ping := make([]byte, 3)
 	if _, err := servicepacket.Put(ping, servicepacket.Ping, nil); err != nil {
 		t.Fatal(err)
@@ -401,7 +410,7 @@ func TestServer_PingDoesNotRequireRekey(t *testing.T) {
 	if err != nil || !handled {
 		t.Fatalf("handled=%v err=%v", handled, err)
 	}
-	kind, _, ok := servicepacket.Parse(writer.packet[udpcrypto.PayloadOffset:])
+	kind, _, ok := servicepacket.Parse(writer.packet[chacha20.UDPPayloadOffset:])
 	if !ok || kind != servicepacket.Pong {
 		t.Fatalf("response kind=%v ok=%v", kind, ok)
 	}
@@ -421,13 +430,13 @@ func TestServer_RekeySendsAckWithoutPrematureUDPActivation(t *testing.T) {
 	coordinator := tunnelrekey.NewServerRekeyCoordinator(fsm, nil)
 	writer := &captureWriter{}
 	peer := session.NewPeer(&passthroughCrypto{}, coordinator, netip.Addr{}, netip.AddrPort{}, newPeerSender(writer, &passthroughCrypto{}))
-	server := &Server{}
+	server := newServiceTestServer(settings.DefaultMTU)
 
 	handled, err := server.handleService(peer, 0, init)
 	if err != nil || !handled {
 		t.Fatalf("handled=%v err=%v", handled, err)
 	}
-	kind, _, ok := servicepacket.Parse(writer.packet[udpcrypto.PayloadOffset:])
+	kind, _, ok := servicepacket.Parse(writer.packet[chacha20.UDPPayloadOffset:])
 	if !ok || kind != servicepacket.RekeyAck {
 		t.Fatalf("response kind=%v ok=%v", kind, ok)
 	}
@@ -448,13 +457,13 @@ func TestServer_NoiseRekeySendsAckWithoutPrematureUDPActivation(t *testing.T) {
 			coordinator := tunnelrekey.NewServerRekeyCoordinator(fsm, rekeyResponder{pattern: &pattern})
 			writer := &captureWriter{}
 			peer := session.NewPeer(&passthroughCrypto{}, coordinator, netip.Addr{}, netip.AddrPort{}, newPeerSender(writer, &passthroughCrypto{}))
-			server := &Server{mtu: settings.DefaultMTU}
+			server := newServiceTestServer(settings.DefaultMTU)
 
 			handled, err := server.handleService(peer, 0, init)
 			if err != nil || !handled {
 				t.Fatalf("handled=%v err=%v", handled, err)
 			}
-			response := writer.packet[udpcrypto.PayloadOffset:]
+			response := writer.packet[chacha20.UDPPayloadOffset:]
 			if tc.ack == servicepacket.RekeyAckV3 {
 				// The V3 ack always travels as Fragment service packets.
 				response = assembleAck(t, writer.packets, settings.DefaultMTU)
@@ -489,7 +498,7 @@ func TestServer_RekeyAckV3FragmentsFitDatagramBudget(t *testing.T) {
 			coordinator := tunnelrekey.NewServerRekeyCoordinator(fsm, rekeyResponder{pattern: &pattern, msg2: msg2})
 			writer := &captureWriter{}
 			peer := session.NewPeer(&passthroughCrypto{}, coordinator, netip.Addr{}, netip.AddrPort{}, newPeerSender(writer, &passthroughCrypto{}))
-			server := &Server{mtu: mtu}
+			server := newServiceTestServer(mtu)
 
 			if handled, err := server.handleService(peer, 0, init); err != nil || !handled {
 				t.Fatalf("handled=%v err=%v", handled, err)

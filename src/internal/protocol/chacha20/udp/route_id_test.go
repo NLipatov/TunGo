@@ -1,6 +1,10 @@
 package udp
 
-import "testing"
+import (
+	"testing"
+
+	"tungo/internal/protocol/chacha20"
+)
 
 func TestRouteIDFromSessionID(t *testing.T) {
 	sessionID := [32]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0xff}
@@ -12,7 +16,7 @@ func TestRouteIDFromSessionID(t *testing.T) {
 }
 
 func TestReadRouteID(t *testing.T) {
-	if routeID, ok := ReadRouteID(make([]byte, RouteIDLength-1)); ok || routeID != 0 {
+	if routeID, ok := ReadRouteID(make([]byte, chacha20.UDPRouteIDSize-1)); ok || routeID != 0 {
 		t.Fatalf("short packet = (%#x, %v), want (0, false)", routeID, ok)
 	}
 
