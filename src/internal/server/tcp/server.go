@@ -95,7 +95,7 @@ func (s *Server) runTransport() error {
 }
 
 func (s *Server) serveClient(conn net.Conn) {
-	peer, sender, transport, err := s.registrar.registerClient(conn)
+	peer, sender, transport, err := s.registrar.registerClient(s.ctx, conn)
 	if err != nil {
 		slog.Warn("failed to register client", "err", err)
 		return

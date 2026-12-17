@@ -1,10 +1,13 @@
 package tcp
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
 	"net/netip"
+	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 	"tungo/internal/config/settings"
@@ -12,6 +15,7 @@ import (
 	"tungo/internal/protocol/chacha20/rekey"
 	"tungo/internal/protocol/noise"
 	"tungo/internal/server/session"
+	tcptransport "tungo/internal/transport/tcp"
 )
 
 // tcpRegHandshake is a mock handshake.
@@ -80,11 +84,11 @@ type tcpRegConn struct {
 	net.Conn
 	remoteAddr net.Addr
 	reader     io.Reader
-	closed     bool
+	closed     atomic.Bool
 }
 
 func (c *tcpRegConn) RemoteAddr() net.Addr { return c.remoteAddr }
-func (c *tcpRegConn) Close() error         { c.closed = true; return nil }
+func (c *tcpRegConn) Close() error         { c.closed.Store(true); return nil }
 func (c *tcpRegConn) Read(b []byte) (int, error) {
 	if c.reader != nil {
 		return c.reader.Read(b)
@@ -124,14 +128,14 @@ func TestRegisterClient_HandshakeError_ClosesConn(t *testing.T) {
 		remoteAddr: &net.TCPAddr{IP: net.IPv4(192, 168, 1, 1), Port: 12345},
 	}
 
-	peer, _, transport, err := reg.registerClient(conn)
+	peer, _, transport, err := reg.registerClient(context.Background(), conn)
 	if err == nil {
 		t.Fatal("expected error from handshake failure")
 	}
 	if peer != nil || transport != nil {
 		t.Fatal("expected nil peer and transport on error")
 	}
-	if !conn.closed {
+	if !conn.closed.Load() {
 		t.Fatal("expected conn to be closed on handshake failure")
 	}
 }
@@ -153,14 +157,14 @@ func TestRegisterClient_CryptoFactoryError_ClosesConn(t *testing.T) {
 		remoteAddr: &net.TCPAddr{IP: net.IPv4(192, 168, 1, 1), Port: 12345},
 	}
 
-	peer, _, transport, err := reg.registerClient(conn)
+	peer, _, transport, err := reg.registerClient(context.Background(), conn)
 	if err == nil {
 		t.Fatal("expected error from crypto factory failure")
 	}
 	if peer != nil || transport != nil {
 		t.Fatal("expected nil peer and transport on error")
 	}
-	if !conn.closed {
+	if !conn.closed.Load() {
 		t.Fatal("expected conn to be closed on crypto failure")
 	}
 }
@@ -184,7 +188,7 @@ func TestRegisterClient_Success(t *testing.T) {
 		remoteAddr: &net.TCPAddr{IP: net.IPv4(192, 168, 1, 1), Port: 12345},
 	}
 
-	peer, _, transport, err := reg.registerClient(conn)
+	peer, _, transport, err := reg.registerClient(context.Background(), conn)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -244,7 +248,7 @@ func TestRegisterClient_ReplacesExistingSession(t *testing.T) {
 	}
 
 	// RegisterClient should replace the existing session.
-	peer, _, _, err := reg.registerClient(conn)
+	peer, _, _, err := reg.registerClient(context.Background(), conn)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -258,7 +262,7 @@ func TestRegisterClient_ReplacesExistingSession(t *testing.T) {
 		t.Fatal("expected old peer's egress to be closed")
 	}
 	// New conn must NOT be closed — it's the active connection.
-	if conn.closed {
+	if conn.closed.Load() {
 		t.Fatal("new conn must not be closed when replacing existing session")
 	}
 
@@ -292,11 +296,11 @@ func TestRegisterClient_NonTCPAddr_ClosesConn(t *testing.T) {
 		remoteAddr: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 1), Port: 12345},
 	}
 
-	_, _, _, err := reg.registerClient(conn)
+	_, _, _, err := reg.registerClient(context.Background(), conn)
 	if err == nil {
 		t.Fatal("expected error for non-TCP remote address")
 	}
-	if !conn.closed {
+	if !conn.closed.Load() {
 		t.Fatal("expected conn to be closed")
 	}
 }
@@ -338,14 +342,14 @@ func TestRegisterClient_LookupError_ClosesConn(t *testing.T) {
 		remoteAddr: &net.TCPAddr{IP: net.IPv4(192, 168, 1, 1), Port: 12345},
 	}
 
-	peer, _, transport, err := reg.registerClient(conn)
+	peer, _, transport, err := reg.registerClient(context.Background(), conn)
 	if err == nil {
 		t.Fatal("expected error from lookup failure")
 	}
 	if peer != nil || transport != nil {
 		t.Fatal("expected nil peer and transport on lookup error")
 	}
-	if !conn.closed {
+	if !conn.closed.Load() {
 		t.Fatal("expected conn to be closed on lookup error")
 	}
 }
@@ -370,7 +374,7 @@ func TestRegisterClient_NegativeClientID_FailsAllocation(t *testing.T) {
 		remoteAddr: &net.TCPAddr{IP: net.IPv4(192, 168, 1, 1), Port: 12345},
 	}
 
-	peer, _, transport, err := reg.registerClient(conn)
+	peer, _, transport, err := reg.registerClient(context.Background(), conn)
 	if err == nil {
 		t.Fatal("expected error from IP allocation with negative clientID")
 	}
@@ -437,7 +441,7 @@ func TestRegisterClient_CookieRetry_Success(t *testing.T) {
 		remoteAddr: &net.TCPAddr{IP: net.IPv4(192, 168, 1, 1), Port: 12345},
 	}
 
-	peer, _, transport, err := reg.registerClient(conn)
+	peer, _, transport, err := reg.registerClient(context.Background(), conn)
 	if err != nil {
 		t.Fatalf("expected success after cookie retry, got: %v", err)
 	}
@@ -445,7 +449,7 @@ func TestRegisterClient_CookieRetry_Success(t *testing.T) {
 	if peer == nil || transport == nil {
 		t.Fatal("expected non-nil peer and transport")
 	}
-	if conn.closed {
+	if conn.closed.Load() {
 		t.Fatal("connection must not be closed on successful retry")
 	}
 	if hf.calls != 2 {
@@ -469,11 +473,11 @@ func TestRegisterClient_CookieRetry_SecondFailure_ClosesConn(t *testing.T) {
 		remoteAddr: &net.TCPAddr{IP: net.IPv4(192, 168, 1, 1), Port: 12345},
 	}
 
-	_, _, _, err := reg.registerClient(conn)
+	_, _, _, err := reg.registerClient(context.Background(), conn)
 	if err == nil {
 		t.Fatal("expected error when cookie retry also fails")
 	}
-	if !conn.closed {
+	if !conn.closed.Load() {
 		t.Fatal("expected conn to be closed after second cookie failure")
 	}
 }
@@ -507,7 +511,7 @@ func TestRegisterClient_HandshakeWithResult_IPv6(t *testing.T) {
 		remoteAddr: &net.TCPAddr{IP: net.IPv4(192, 168, 1, 1), Port: 12345},
 	}
 
-	peer, _, transport, err := reg.registerClient(conn)
+	peer, _, transport, err := reg.registerClient(context.Background(), conn)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -524,5 +528,78 @@ func TestRegisterClient_HandshakeWithResult_IPv6(t *testing.T) {
 	// IPv6 allocation (fd00::2 for clientID=1) should be in allowedAddrs.
 	if !peer.IsSourceAllowed(netip.MustParseAddr("fd00::2")) {
 		t.Fatal("expected IPv6 address to be allowed")
+	}
+}
+
+// tcpRegPipeConn is a pipe end with a TCP remote address, so registration
+// accepts it and a blocked read ends only when the conn is closed.
+type tcpRegPipeConn struct{ net.Conn }
+
+func (tcpRegPipeConn) RemoteAddr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(192, 168, 1, 1), Port: 12345}
+}
+
+// tcpRegReadingHandshake reads one handshake message before it succeeds.
+type tcpRegReadingHandshake struct{ tcpRegHandshake }
+
+func (h *tcpRegReadingHandshake) ServerSideHandshake(transport noise.HandshakeTransport) (int, error) {
+	if _, err := transport.Read(make([]byte, 64)); err != nil {
+		return 0, err
+	}
+	return h.clientID, nil
+}
+
+func newReadingRegistrar(repo *session.Repository) *registrar {
+	h := &tcpRegReadingHandshake{tcpRegHandshake{clientID: 1, c2s: make([]byte, 32), s2c: make([]byte, 32)}}
+	cf := &tcpRegCryptoFactory{
+		crypto: tcpRegCrypto{},
+		ctrl:   rekey.NewStateMachine(tcpRegEpochManager{}, []byte("c2s"), []byte("s2c")),
+	}
+	return newRegistrar(func() handshake { return h }, cf.FromHandshake, repo,
+		netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultEthernetMTU)
+}
+
+// Stopping the server ends a handshake that waits for the client and closes
+// its connection.
+func TestRegisterClient_ServerStopAbortsHandshake(t *testing.T) {
+	server, client := net.Pipe()
+	defer func() { _ = client.Close() }()
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(20*time.Millisecond, cancel)
+
+	_, _, _, err := newReadingRegistrar(session.NewRepository()).registerClient(ctx, tcpRegPipeConn{server})
+
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("registerClient error = %v, want %v", err, context.Canceled)
+	}
+	if _, err := client.Read(make([]byte, 1)); err == nil {
+		t.Fatal("the connection of an aborted handshake must be closed")
+	}
+}
+
+// The handshake budget must not close the connection of a session that
+// completed its handshake, even when the server context ends later.
+func TestRegisterClient_CompletedHandshakeKeepsConn(t *testing.T) {
+	server, client := net.Pipe()
+	defer func() { _ = client.Close() }()
+	go func() {
+		framed, err := tcptransport.NewFramedConn(client, tcptransport.FrameBudget(settings.DefaultEthernetMTU))
+		if err == nil {
+			_, _ = framed.Write([]byte{1, 2, 3})
+		}
+	}()
+	ctx, cancel := context.WithCancel(context.Background())
+	repo := session.NewRepository()
+
+	peer, _, _, err := newReadingRegistrar(repo).registerClient(ctx, tcpRegPipeConn{server})
+	if err != nil {
+		t.Fatalf("registerClient error = %v", err)
+	}
+	t.Cleanup(func() { repo.Delete(peer) })
+	cancel()
+
+	_ = client.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	if _, err := client.Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("client read error = %v, want %v: the session conn was closed", err, os.ErrDeadlineExceeded)
 	}
 }

@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/netip"
 	"sync"
-	"time"
 
 	"tungo/internal/config/addressing"
 	"tungo/internal/config/settings"
@@ -47,9 +46,6 @@ type newCrypto func(chacha20.KeyMaterial, bool) (chacha20.Crypto, epochControlle
 
 const (
 	registrationQueueCapacity = 16
-	// handshakeTimeout bounds how long we keep a registration goroutine alive
-	// in case the client stalls or disappears.
-	handshakeTimeout = time.Duration(settings.DefaultDialTimeout)
 	// maxConcurrentRegistrations limits the number of simultaneous handshakes
 	// to prevent memory exhaustion from spoofed source addresses.
 	maxConcurrentRegistrations = 1000
@@ -163,7 +159,7 @@ func (r *registrar) registerClient(key registrationKey, queue *registrationQueue
 	defer r.removeRegistrationQueue(key, queue)
 	clientAddrPort := key.clientAddrPort
 
-	ctx, cancel := context.WithTimeout(r.ctx, handshakeTimeout)
+	ctx, cancel := context.WithTimeout(r.ctx, settings.HandshakeTimeBudget)
 	defer cancel()
 
 	go func() {

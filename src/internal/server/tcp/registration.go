@@ -1,6 +1,7 @@
 package tcp
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -14,7 +15,7 @@ import (
 	"tungo/internal/protocol/noise"
 	"tungo/internal/protocol/rekey"
 	"tungo/internal/server/session"
-	fragment "tungo/internal/transport/fragment"
+	"tungo/internal/transport/fragment"
 	transport "tungo/internal/transport/tcp"
 )
 
@@ -88,7 +89,7 @@ func newRegistrar(
 // creates a Peer, adds it to the repository, and returns it alongside
 // the framing transport. The caller is responsible for driving the
 // packet loop using the returned peer and transport.
-func (r *registrar) registerClient(conn net.Conn) (*session.Peer, *peerSender, io.ReadCloser, error) {
+func (r *registrar) registerClient(ctx context.Context, conn net.Conn) (*session.Peer, *peerSender, io.ReadCloser, error) {
 	slog.Info("TCP client connected", "remote_addr", conn.RemoteAddr())
 
 	// Extract remote address early — needed for cookie IP binding during
@@ -105,40 +106,16 @@ func (r *registrar) registerClient(conn net.Conn) (*session.Peer, *peerSender, i
 		_ = tcp.SetKeepAlive(true)
 		_ = tcp.SetKeepAlivePeriod(settings.ServerIdleTimeout)
 	}
-
-	// Wrap with read deadline so the server detects dead clients at the
-	// application level (no data within ServerIdleTimeout → connection closed).
 	deadlineConn := transport.WithReadDeadline(conn, settings.ServerIdleTimeout)
-	framedConn, fErr := transport.NewFramedConn(deadlineConn, transport.FrameBudget(r.mtu))
-	if fErr != nil {
+	framedConn, err := transport.NewFramedConn(deadlineConn, transport.FrameBudget(r.mtu))
+	if err != nil {
 		_ = conn.Close() // Prevent socket leak on framing adapter failure
-		return nil, nil, nil, fErr
+		return nil, nil, nil, err
 	}
-	var h handshake
-	var clientID int
-	for attempt := 0; ; attempt++ {
-		h = r.newHandshake()
-		var handshakeErr error
-		clientID, handshakeErr = h.ServerSideHandshake(struct {
-			io.Reader
-			io.Writer
-			RemoteAddresser
-		}{
-			fragment.NewReader(framedConn), // reader
-			framedConn,                     // writer
-			framedConn,                     // RemoteAddresser
-		})
-		if handshakeErr == nil {
-			break
-		}
-		if errors.Is(handshakeErr, noise.ErrCookieRequired) && attempt == 0 {
-			slog.Warn("TCP cookie sent, awaiting retry", "remote_addr", conn.RemoteAddr())
-			continue
-		}
-		_ = framedConn.Close()
-		return nil, nil, nil, fmt.Errorf("client %s failed registration: %w", conn.RemoteAddr(), handshakeErr)
+	clientID, h, err := r.handshake(ctx, framedConn)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("client %s failed registration: %w", conn.RemoteAddr(), err)
 	}
-
 	internalIP, allocErr := addressing.AllocateClientIP(r.interfaceSubnet, clientID)
 	if allocErr != nil {
 		_ = framedConn.Close()
@@ -195,4 +172,42 @@ func (r *registrar) registerClient(conn net.Conn) (*session.Peer, *peerSender, i
 	r.sessionManager.Add(peer)
 
 	return peer, sender, framedConn, nil
+}
+
+func (r *registrar) handshake(ctx context.Context, conn net.Conn) (clientID int, h handshake, err error) {
+	ctx, cancel := context.WithTimeout(ctx, settings.HandshakeTimeBudget)
+	defer cancel()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	for attempt := 0; ; attempt++ {
+		h = r.newHandshake()
+		clientID, err = h.ServerSideHandshake(struct {
+			io.Reader
+			io.Writer
+			RemoteAddresser
+		}{
+			fragment.NewReader(conn), // reader
+			conn,                     // writer
+			conn,                     // RemoteAddresser
+		})
+		if err == nil {
+			break
+		}
+		if errors.Is(err, noise.ErrCookieRequired) && attempt == 0 {
+			slog.Warn(
+				"TCP cookie sent, awaiting retry",
+				"remote_addr", conn.RemoteAddr(),
+			)
+			continue
+		}
+		stop()
+		_ = conn.Close()
+		if ctx.Err() != nil {
+			return 0, nil, fmt.Errorf("handshake: %w", ctx.Err())
+		}
+		return 0, nil, err
+	}
+	if !stop() {
+		return 0, nil, fmt.Errorf("handshake: %w", ctx.Err())
+	}
+	return clientID, h, nil
 }

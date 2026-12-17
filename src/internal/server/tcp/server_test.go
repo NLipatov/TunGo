@@ -68,7 +68,7 @@ func TestServer_ServeClientReadError(t *testing.T) {
 			if !strings.Contains(logs.String(), "client disconnected") {
 				t.Errorf("missing disconnect log:\n%s", &logs)
 			}
-			if !conn.closed {
+			if !conn.closed.Load() {
 				t.Error("connection was not closed")
 			}
 			if _, err := peers.GetByInternalAddrPort(netip.MustParseAddr("10.0.0.2")); !errors.Is(err, session.ErrNotFound) {
