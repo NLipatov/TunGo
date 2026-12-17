@@ -202,12 +202,12 @@ func (r *registrar) handshake(ctx context.Context, conn net.Conn) (clientID int,
 		stop()
 		_ = conn.Close()
 		if ctx.Err() != nil {
-			return 0, nil, fmt.Errorf("handshake: %w", ctx.Err())
+			return 0, nil, ctx.Err()
 		}
 		return 0, nil, err
 	}
 	if !stop() {
-		return 0, nil, fmt.Errorf("handshake: %w", ctx.Err())
+		return 0, nil, ctx.Err()
 	}
 	return clientID, h, nil
 }
