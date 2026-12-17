@@ -16,8 +16,10 @@ import (
 	"net/url"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 	"tungo/internal/config/settings"
+	"tungo/internal/platform/socketpolicy"
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/chacha20/tcp"
 	"tungo/internal/protocol/chacha20/udp"
@@ -75,7 +77,7 @@ func (c *Client) connect(
 				active.Protocol,
 			)
 			if err != nil {
-				errs = append(errs, err)
+				errs = append(errs, atConnectionStage(StageVPNHandshake, err))
 				continue
 			}
 			return rwc, crypto, rekey, nil
@@ -103,7 +105,7 @@ func (c *Client) connect(
 				active.Protocol,
 			)
 			if err != nil {
-				errs = append(errs, err)
+				errs = append(errs, atConnectionStage(StageVPNHandshake, err))
 				continue
 			}
 			return conn, crypto, rekey, nil
@@ -147,7 +149,7 @@ func (c *Client) connect(
 				active.Protocol,
 			)
 			if err != nil {
-				errs = append(errs, err)
+				errs = append(errs, atConnectionStage(StageVPNHandshake, err))
 				continue
 			}
 			return rwc, crypto, rekey, nil
@@ -269,10 +271,10 @@ func dialTCP(
 	endpoint string,
 	mtu int,
 ) (net.Conn, error) {
-	dialer := &net.Dialer{}
+	dialer := socketpolicy.Dialer()
 	conn, err := dialer.DialContext(ctx, "tcp", endpoint)
 	if err != nil {
-		return nil, err
+		return nil, atConnectionStage(StageDial, err)
 	}
 
 	if tcp, ok := conn.(*net.TCPConn); ok {
@@ -292,10 +294,10 @@ func dialUDP(
 	ctx context.Context,
 	endpoint string,
 ) (net.Conn, error) {
-	dialer := &net.Dialer{}
+	dialer := socketpolicy.Dialer()
 	conn, err := dialer.DialContext(ctx, "udp", endpoint)
 	if err != nil {
-		return nil, err
+		return nil, atConnectionStage(StageDial, err)
 	}
 	return conn, nil
 }
@@ -305,6 +307,10 @@ func dialWS(
 	scheme, endpoint, serverName string,
 	mtu int,
 ) (net.Conn, error) {
+	// net/http may replace a dial/TLS error with the request's deadline error.
+	// Retain the active stage even when that lower-level cause is discarded.
+	var stage atomic.Uint32
+	establishCtx = context.WithValue(establishCtx, connectionStageKey{}, &stage)
 	webSocketURL := fmt.Sprintf("%s://%s/ws", scheme, endpoint)
 	identityEndpoint := endpoint
 	if serverName != "" {
@@ -325,7 +331,7 @@ func dialWS(
 		remoteMu   sync.Mutex
 		remoteAddr net.Addr
 	)
-	dialer := &net.Dialer{}
+	dialer := socketpolicy.Dialer()
 	transport := cloneDefaultTransport()
 	defer transport.CloseIdleConnections()
 	if proxyForRequest := transport.Proxy; proxyForRequest != nil && identityEndpoint != endpoint {
@@ -341,13 +347,15 @@ func dialWS(
 		}
 	}
 	transport.DialContext = func(ctx context.Context, network, target string) (net.Conn, error) {
+		setConnectionStage(ctx, StageDial)
 		conn, err := dialer.DialContext(ctx, network, target)
 		if err != nil {
-			return nil, err
+			return nil, atConnectionStage(StageDial, err)
 		}
 		remoteMu.Lock()
 		remoteAddr = conn.RemoteAddr()
 		remoteMu.Unlock()
+		setConnectionStage(ctx, StageWebSocket)
 		return conn, nil
 	}
 	if scheme == "ws" && identityEndpoint != endpoint && transport.Proxy != nil {
@@ -372,6 +380,7 @@ func dialWS(
 			remoteMu.Lock()
 			remoteAddr = conn.RemoteAddr()
 			remoteMu.Unlock()
+			setConnectionStage(ctx, StageWebSocket)
 			return conn, nil
 		}
 	}
@@ -433,7 +442,7 @@ func dialWS(
 		_ = resp.Body.Close()
 	}
 	if err != nil {
-		return nil, err
+		return nil, atConnectionStage(ConnectionStage(stage.Load()), err)
 	}
 
 	wrapped, wrapErr := tcptransport.NewFramedConn(
@@ -464,9 +473,11 @@ func dialTLSForWebSocket(ctx context.Context, network, target string, proxyURL *
 
 // dialWebSocketTunnel returns a stream to the destination, before its TLS handshake.
 func dialWebSocketTunnel(ctx context.Context, network, target string, proxyURL *url.URL, roots *x509.CertPool) (net.Conn, error) {
-	dialer := &net.Dialer{}
+	setConnectionStage(ctx, StageDial)
+	dialer := socketpolicy.Dialer()
 	if proxyURL == nil {
-		return dialer.DialContext(ctx, network, target)
+		conn, err := dialer.DialContext(ctx, network, target)
+		return conn, atConnectionStage(StageDial, err)
 	}
 	host := proxyURL.Hostname()
 	// Match net/http's IDNA lookup policy, retaining ASCII names and IP literals.
@@ -489,7 +500,8 @@ func dialWebSocketTunnel(ctx context.Context, network, target string, proxyURL *
 		if err != nil {
 			return nil, err
 		}
-		return socks.(proxy.ContextDialer).DialContext(ctx, network, target)
+		conn, err := socks.(proxy.ContextDialer).DialContext(ctx, network, target)
+		return conn, atConnectionStage(StageDial, err)
 	case "", "http":
 		defaultPort = "80"
 	case "https":
@@ -503,7 +515,7 @@ func dialWebSocketTunnel(ctx context.Context, network, target string, proxyURL *
 	}
 	conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(host, port))
 	if err != nil {
-		return nil, err
+		return nil, atConnectionStage(StageDial, err)
 	}
 	if proxyURL.Scheme == "https" {
 		conn, err = handshakeWebSocketTLS(ctx, conn, host, roots)
@@ -562,6 +574,7 @@ func connectWebSocketProxy(ctx context.Context, conn net.Conn, target string, pr
 
 // handshakeWebSocketTLS takes ownership of raw and closes it on failure.
 func handshakeWebSocketTLS(ctx context.Context, raw net.Conn, host string, roots *x509.CertPool) (net.Conn, error) {
+	setConnectionStage(ctx, StageTLS)
 	conn := utls.UClient(raw, &utls.Config{
 		ServerName: host,
 		RootCAs:    roots,
@@ -569,7 +582,7 @@ func handshakeWebSocketTLS(ctx context.Context, raw net.Conn, host string, roots
 
 	if err := conn.BuildHandshakeState(); err != nil {
 		_ = raw.Close()
-		return nil, err
+		return nil, atConnectionStage(StageTLS, err)
 	}
 
 	// WebSocket Upgrade and proxy CONNECT use HTTP/1.1, with no ALPS settings.
@@ -587,14 +600,15 @@ func handshakeWebSocketTLS(ctx context.Context, raw net.Conn, host string, roots
 
 	if err := conn.HandshakeContext(ctx); err != nil {
 		_ = raw.Close()
-		return nil, err
+		return nil, atConnectionStage(StageTLS, err)
 	}
 
 	if protocol := conn.ConnectionState().NegotiatedProtocol; protocol != "" && protocol != "http/1.1" {
 		_ = conn.Close()
-		return nil, fmt.Errorf("unexpected negotiated ALPN: %q", protocol)
+		return nil, atConnectionStage(StageTLS, fmt.Errorf("unexpected negotiated ALPN: %q", protocol))
 	}
 
+	setConnectionStage(ctx, StageWebSocket)
 	return conn, nil
 }
 
