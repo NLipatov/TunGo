@@ -26,3 +26,13 @@
 - UDP, TCP and WebSocket transports
 - **0 allocs/packet** on the dataplane hot path
 - Interactive TUI for Linux, macOS and Windows
+
+## Embedding and graphical application
+
+`src/` contains the VPN implementation and existing CLI/TUI.
+[`src/vpn/`](src/vpn/) is the public Go client API for embedding TunGo:
+configuration, session lifecycle, state, statistics and platform hooks.
+See the [library contract](docs/VPN_LIBRARY.md).
+
+The graphical application is developed separately in
+[Tungo-UI](https://github.com/jsCommander/Tungo-UI).
