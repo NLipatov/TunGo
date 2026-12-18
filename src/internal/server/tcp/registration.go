@@ -55,21 +55,16 @@ type newCrypto func(chacha20.KeyMaterial, bool) (chacha20.Crypto, epochControlle
 type registrar struct {
 	newHandshake    newHandshake
 	newCrypto       newCrypto
-	sessionManager  tcpRegistrationRepo
+	sessionRepo     *session.Repository
 	interfaceSubnet netip.Prefix
 	ipv6Subnet      netip.Prefix
 	mtu             int
 }
 
-type tcpRegistrationRepo interface {
-	Delete(*session.Peer)
-	Stage(*session.Peer)
-}
-
 func newRegistrar(
 	newHandshake newHandshake,
 	newCrypto newCrypto,
-	sessionManager tcpRegistrationRepo,
+	sessionRepo *session.Repository,
 	interfaceSubnet netip.Prefix,
 	ipv6Subnet netip.Prefix,
 	mtu int,
@@ -77,7 +72,7 @@ func newRegistrar(
 	return &registrar{
 		newHandshake:    newHandshake,
 		newCrypto:       newCrypto,
-		sessionManager:  sessionManager,
+		sessionRepo:     sessionRepo,
 		interfaceSubnet: interfaceSubnet,
 		ipv6Subnet:      ipv6Subnet,
 		mtu:             mtu,
@@ -153,7 +148,7 @@ func (r *registrar) registerClient(ctx context.Context, conn net.Conn) (*session
 	peer := session.NewPeerWithAuth(
 		cryptoSession, rekeyCoordinator, internalIP, tcpAddr.AddrPort(), clientPubKey, allowedIPs, sender,
 	)
-	r.sessionManager.Stage(peer)
+	r.sessionRepo.Stage(peer)
 	return peer, sender, framedConn, nil
 }
 

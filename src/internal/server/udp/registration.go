@@ -64,7 +64,7 @@ type registrar struct {
 	ctx context.Context
 
 	listenerConn *net.UDPConn
-	sessionRepo  udpRegistrationRepo
+	sessionRepo  *session.Repository
 
 	newHandshake newHandshake
 	newCrypto    newCrypto
@@ -78,15 +78,10 @@ type registrar struct {
 	ringBufferCur int
 }
 
-type udpRegistrationRepo interface {
-	Delete(*session.Peer)
-	Stage(*session.Peer)
-}
-
 func newRegistrar(
 	ctx context.Context,
 	listenerConn *net.UDPConn,
-	sessionRepo udpRegistrationRepo,
+	sessionRepo *session.Repository,
 	newHandshake newHandshake,
 	newCrypto newCrypto,
 	interfaceSubnet netip.Prefix,
