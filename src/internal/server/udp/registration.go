@@ -79,9 +79,8 @@ type registrar struct {
 }
 
 type udpRegistrationRepo interface {
-	Add(*session.Peer)
 	Delete(*session.Peer)
-	GetByInternalAddrPort(netip.Addr) (*session.Peer, error)
+	Stage(*session.Peer)
 }
 
 func newRegistrar(
@@ -220,16 +219,9 @@ func (r *registrar) registerClient(key registrationKey, queue *registrationQueue
 		}
 	}
 
-	// Evict stale session for the same internal IP (e.g. client reconnect after NAT rebinding).
-	existingPeer, getErr := r.sessionRepo.GetByInternalAddrPort(internalIP)
-	if getErr == nil {
-		r.sessionRepo.Delete(existingPeer)
-		slog.Info("UDP replacing existing session", "internal_ip", internalIP)
-	}
-
 	peer := session.NewPeerWithAuth(
 		cryptoSession, rekeyCoordinator, internalIP, clientAddrPort, clientPubKey, allowedIPs, newPeerSender(regTransport, cryptoSession),
 	)
-	r.sessionRepo.Add(peer)
+	r.sessionRepo.Stage(peer)
 	slog.Info("UDP client registered", "client", clientAddrPort.Addr(), "internal_ip", internalIP)
 }

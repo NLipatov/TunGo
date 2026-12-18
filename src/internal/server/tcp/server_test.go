@@ -71,7 +71,7 @@ func TestServer_ServeClientReadError(t *testing.T) {
 			if !conn.closed.Load() {
 				t.Error("connection was not closed")
 			}
-			if _, err := peers.GetByInternalAddrPort(netip.MustParseAddr("10.0.0.2")); !errors.Is(err, session.ErrNotFound) {
+			if _, err := peers.FindByDestinationIP(netip.MustParseAddr("10.0.0.2")); !errors.Is(err, session.ErrNotFound) {
 				t.Errorf("peer was not removed: %v", err)
 			}
 		})
@@ -210,7 +210,7 @@ func TestServer_RunTunRoutesPacketDirectlyToPeer(t *testing.T) {
 	sender := startPeerSender(t, writer, &plaintextCrypto{})
 	peer := session.NewPeer(&plaintextCrypto{}, nil, internal, netip.MustParseAddrPort("192.0.2.1:1"), sender)
 	peers := session.NewRepository()
-	peers.Add(peer)
+	activatePeer(t, peers, peer)
 	server := &Server{ctx: context.Background(), tun: tun, peers: peers, mtu: settings.DefaultEthernetMTU}
 
 	if err := server.runTun(); err != io.EOF {
@@ -239,7 +239,7 @@ func TestServer_RunTunKeepsPeerWhenSendQueueIsFull(t *testing.T) {
 	}
 	peer := session.NewPeer(&plaintextCrypto{}, nil, internal, netip.MustParseAddrPort("192.0.2.1:1"), sender)
 	peers := session.NewRepository()
-	peers.Add(peer)
+	activatePeer(t, peers, peer)
 	server := &Server{ctx: context.Background(), tun: tun, peers: peers, mtu: settings.DefaultEthernetMTU}
 
 	if err := server.runTun(); err != io.EOF {
@@ -277,7 +277,9 @@ func TestServer_HandleFrameDecryptsAuthorizesAndWritesTun(t *testing.T) {
 		&plaintextCrypto{plaintext: plaintext}, nil, internal, netip.MustParseAddrPort("192.0.2.1:1"), nil,
 	)
 	tun := &onePacketTun{}
-	server := &Server{tun: tun}
+	peers := session.NewRepository()
+	peers.Stage(peer)
+	server := &Server{tun: tun, peers: peers}
 	sender := newPeerSender(newRecordingWriteCloser(), &plaintextCrypto{}, settings.DefaultEthernetMTU)
 	frame := make([]byte, chacha20.TCPEpochPrefixSize+16)
 
@@ -286,6 +288,10 @@ func TestServer_HandleFrameDecryptsAuthorizesAndWritesTun(t *testing.T) {
 	}
 	if len(tun.writes) != 1 || string(tun.writes[0]) != string(plaintext) {
 		t.Fatalf("TUN writes=%q", tun.writes)
+	}
+	// The first frame that decrypts proves the session and promotes it.
+	if routed, err := peers.FindByDestinationIP(internal); !peer.IsPromoted() || err != nil || routed != peer {
+		t.Fatalf("the first decrypted frame must promote the peer: promoted=%v routed=%p err=%v", peer.IsPromoted(), routed, err)
 	}
 
 	peer = session.NewPeer(
@@ -466,5 +472,15 @@ func TestServer_AssemblesFragmentedRekeyInit(t *testing.T) {
 	}
 	if !bytes.Equal(msg1s[0], msg1) || pattern != noise.NoiseIKnossPSK {
 		t.Fatalf("responder got %d bytes with pattern %d, want the whole msg1 as IKnoss+psk2", len(msg1s[0]), pattern)
+	}
+}
+
+// activatePeer registers a peer the way the server does: staged at
+// registration, promoted by its first authenticated packet.
+func activatePeer(t *testing.T, peers *session.Repository, peer *session.Peer) {
+	t.Helper()
+	peers.Stage(peer)
+	if err := peers.Promote(peer); err != nil {
+		t.Fatalf("promote: %v", err)
 	}
 }

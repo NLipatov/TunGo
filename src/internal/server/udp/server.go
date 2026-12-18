@@ -167,6 +167,11 @@ func (s *Server) handleKnownPeer(addr netip.AddrPort, peer *session.Peer, frame 
 	if err != nil {
 		return nil
 	}
+	if !peer.IsPromoted() {
+		if err := s.peers.Promote(peer); err != nil {
+			return err
+		}
+	}
 	if peer.ExternalAddrPort() != addr {
 		s.peers.UpdateExternalAddr(peer, addr)
 	}

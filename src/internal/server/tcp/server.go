@@ -141,6 +141,11 @@ func (s *Server) handleFrame(
 	if err != nil {
 		return err
 	}
+	if !peer.IsPromoted() {
+		if err := s.peers.Promote(peer); err != nil {
+			return err
+		}
+	}
 	peer.ObservePeerEpoch(epoch)
 	if handled, err := s.handleService(peer, sender, epoch, plaintext, frame); handled {
 		return err

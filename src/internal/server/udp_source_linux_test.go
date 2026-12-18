@@ -143,7 +143,8 @@ func TestUDPRepliesUseRequestDestination(t *testing.T) {
 			deadline := time.Now().Add(time.Second)
 			var peer *session.Peer
 			for peer == nil {
-				peer, _ = repo.GetByInternalAddrPort(netip.MustParseAddr("10.0.1.2"))
+				// Registration stages the session; it is found by its route ID.
+				peer, _ = repo.GetByRouteID(clientCrypto.RouteID())
 				if time.Now().After(deadline) {
 					t.Fatal("client was not registered")
 				}

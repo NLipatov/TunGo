@@ -199,14 +199,17 @@ func TestRegisterClient_Success(t *testing.T) {
 	if transport == nil {
 		t.Fatal("expected non-nil transport")
 	}
-	// Verify peer is in repo. AllocateClientIP(10.0.0.0/24, 1) → 10.0.0.2
+	// A registered peer is staged: it routes nothing until its first
+	// authenticated packet promotes it. AllocateClientIP(10.0.0.0/24, 1) → 10.0.0.2
 	ip := netip.MustParseAddr("10.0.0.2")
-	found, findErr := repo.GetByInternalAddrPort(ip)
-	if findErr != nil {
-		t.Fatalf("expected peer in repo, got error: %v", findErr)
+	if _, err := repo.FindByDestinationIP(ip); !errors.Is(err, session.ErrNotFound) {
+		t.Fatalf("a registered peer must not own its internal address before promotion: err=%v", err)
 	}
-	if found != peer {
-		t.Fatal("expected same peer in repo")
+	if err := repo.Promote(peer); err != nil {
+		t.Fatalf("promote: %v", err)
+	}
+	if found, err := repo.FindByDestinationIP(ip); err != nil || found != peer {
+		t.Fatalf("a promoted peer must own its internal address: peer=%p err=%v", found, err)
 	}
 }
 
@@ -218,7 +221,9 @@ type tcpRegWriter struct {
 func (*tcpRegWriter) Write(packet []byte) (int, error) { return len(packet), nil }
 func (w *tcpRegWriter) Close() error                   { w.closed = true; return nil }
 
-func TestRegisterClient_ReplacesExistingSession(t *testing.T) {
+// Registration must not touch the client's active session: only the new
+// session's first authenticated packet replaces it.
+func TestRegisterClient_KeepsExistingSessionUntilPromoted(t *testing.T) {
 	hf := &tcpRegHandshakeFactory{
 		handshake: &tcpRegHandshake{
 			clientID: 1,
@@ -232,47 +237,47 @@ func TestRegisterClient_ReplacesExistingSession(t *testing.T) {
 	}
 	repo := session.NewRepository()
 
-	// Pre-populate repo with an existing session for the same internal IP.
+	// An active session for the same internal IP.
 	// AllocateClientIP(10.0.0.0/24, 1) → 10.0.0.2
 	ip := netip.MustParseAddr("10.0.0.2")
 	oldWriter := &tcpRegWriter{}
 	existingPeer := session.NewPeer(
 		tcpRegCrypto{}, nil, ip, netip.MustParseAddrPort("192.168.1.100:9999"), startPeerSender(t, oldWriter, tcpRegCrypto{}),
 	)
-	repo.Add(existingPeer)
+	repo.Stage(existingPeer)
+	if err := repo.Promote(existingPeer); err != nil {
+		t.Fatal(err)
+	}
 
 	reg := newRegistrar(hf.NewHandshake, cf.FromHandshake, repo, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultEthernetMTU)
-
 	conn := &tcpRegConn{
 		remoteAddr: &net.TCPAddr{IP: net.IPv4(192, 168, 1, 1), Port: 12345},
 	}
 
-	// RegisterClient should replace the existing session.
 	peer, _, _, err := reg.registerClient(context.Background(), conn)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	t.Cleanup(func() { repo.Delete(peer) })
-	if peer == nil {
-		t.Fatal("expected non-nil peer")
+
+	if oldWriter.closed || existingPeer.IsClosed() {
+		t.Fatal("registration must not close the active session")
+	}
+	if found, err := repo.FindByDestinationIP(ip); err != nil || found != existingPeer {
+		t.Fatalf("the active session must keep its internal address: peer=%p err=%v", found, err)
 	}
 
-	// Old peer's egress should be closed.
-	if !oldWriter.closed {
-		t.Fatal("expected old peer's egress to be closed")
+	if err := repo.Promote(peer); err != nil {
+		t.Fatal(err)
 	}
-	// New conn must NOT be closed — it's the active connection.
+	if !oldWriter.closed || !existingPeer.IsClosed() {
+		t.Fatal("promoting the new session must close the previous one")
+	}
 	if conn.closed.Load() {
-		t.Fatal("new conn must not be closed when replacing existing session")
+		t.Fatal("the new connection must stay open")
 	}
-
-	// Old peer should be gone — new peer should be found.
-	found, findErr := repo.GetByInternalAddrPort(ip)
-	if findErr != nil {
-		t.Fatalf("expected peer in repo: %v", findErr)
-	}
-	if found == existingPeer {
-		t.Fatal("expected existing peer to be replaced")
+	if found, err := repo.FindByDestinationIP(ip); err != nil || found != peer {
+		t.Fatalf("the internal address must route to the new session: peer=%p err=%v", found, err)
 	}
 }
 
@@ -302,55 +307,6 @@ func TestRegisterClient_NonTCPAddr_ClosesConn(t *testing.T) {
 	}
 	if !conn.closed.Load() {
 		t.Fatal("expected conn to be closed")
-	}
-}
-
-// tcpRegFailingRepo returns a non-ErrNotFound error from GetByInternalAddrPort.
-type tcpRegFailingRepo struct {
-	err error
-}
-
-func (*tcpRegFailingRepo) Add(*session.Peer)    {}
-func (*tcpRegFailingRepo) Delete(*session.Peer) {}
-func (r *tcpRegFailingRepo) GetByInternalAddrPort(netip.Addr) (*session.Peer, error) {
-	return nil, r.err
-}
-func (r *tcpRegFailingRepo) GetByExternalAddrPort(netip.AddrPort) (*session.Peer, error) {
-	return nil, r.err
-}
-func (r *tcpRegFailingRepo) FindByDestinationIP(netip.Addr) (*session.Peer, error) {
-	return nil, r.err
-}
-func (*tcpRegFailingRepo) AllPeers() []*session.Peer { return nil }
-
-func TestRegisterClient_LookupError_ClosesConn(t *testing.T) {
-	hf := &tcpRegHandshakeFactory{
-		handshake: &tcpRegHandshake{
-			clientID: 1,
-			c2s:      make([]byte, 32),
-			s2c:      make([]byte, 32),
-		},
-	}
-	cf := &tcpRegCryptoFactory{
-		crypto: tcpRegCrypto{},
-		ctrl:   rekey.NewStateMachine(tcpRegEpochManager{}, []byte("c2s"), []byte("s2c")),
-	}
-	repo := &tcpRegFailingRepo{err: errors.New("database unavailable")}
-	reg := newRegistrar(hf.NewHandshake, cf.FromHandshake, repo, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultEthernetMTU)
-
-	conn := &tcpRegConn{
-		remoteAddr: &net.TCPAddr{IP: net.IPv4(192, 168, 1, 1), Port: 12345},
-	}
-
-	peer, _, transport, err := reg.registerClient(context.Background(), conn)
-	if err == nil {
-		t.Fatal("expected error from lookup failure")
-	}
-	if peer != nil || transport != nil {
-		t.Fatal("expected nil peer and transport on lookup error")
-	}
-	if !conn.closed.Load() {
-		t.Fatal("expected conn to be closed on lookup error")
 	}
 }
 

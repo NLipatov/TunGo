@@ -49,6 +49,7 @@ type Peer struct {
 	roamedAddr   atomic.Pointer[netip.AddrPort]
 	cryptoMu     sync.RWMutex // protects crypto from concurrent zeroize
 	assembler    fragment.Assembler
+	isPromoted   atomic.Bool
 }
 
 func NewPeer(
@@ -237,4 +238,8 @@ func (p *Peer) markClosed() {
 // fragment.Assembler.Assemble). The assembler is not safe for concurrent use.
 func (p *Peer) AssembleFragment(fragment []byte) ([]byte, bool, error) {
 	return p.assembler.Assemble(fragment)
+}
+
+func (p *Peer) IsPromoted() bool {
+	return p.isPromoted.Load()
 }

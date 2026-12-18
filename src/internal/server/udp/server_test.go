@@ -174,7 +174,7 @@ func TestServer_HandleDatagramLooksUpPeerByRouteID(t *testing.T) {
 	}
 	peer := session.NewPeer(crypto, nil, internal, external, nil)
 	peers := session.NewRepository()
-	peers.Add(peer)
+	peers.Stage(peer)
 	tun := &testTun{}
 	server := &Server{tun: tun, peers: peers}
 	frame := make([]byte, chacha20.UDPOverhead)
@@ -189,6 +189,10 @@ func TestServer_HandleDatagramLooksUpPeerByRouteID(t *testing.T) {
 	}
 	if peer.ExternalAddrPort() != roamed {
 		t.Fatalf("external address = %v, want %v", peer.ExternalAddrPort(), roamed)
+	}
+	// The first datagram that decrypts proves the session and promotes it.
+	if routed, err := peers.FindByDestinationIP(internal); !peer.IsPromoted() || err != nil || routed != peer {
+		t.Fatalf("the first decrypted datagram must promote the peer: promoted=%v routed=%p err=%v", peer.IsPromoted(), routed, err)
 	}
 	// An unknown route ID goes to registration, which rejects the frame
 	// without destination metadata before any registrar work.
@@ -229,7 +233,7 @@ func TestServer_HandleDatagramDropsUndecryptablePacketOfKnownPeer(t *testing.T) 
 	external := netip.MustParseAddrPort("192.0.2.1:51820")
 	peer := session.NewPeer(failingCrypto{routeID: routeID}, nil, netip.MustParseAddr("10.0.0.2"), external, nil)
 	peers := session.NewRepository()
-	peers.Add(peer)
+	peers.Stage(peer)
 	tun := &testTun{}
 	server := &Server{tun: tun, peers: peers}
 	frame := make([]byte, chacha20.UDPOverhead)
@@ -244,6 +248,13 @@ func TestServer_HandleDatagramDropsUndecryptablePacketOfKnownPeer(t *testing.T) 
 	// An unauthenticated packet must not move the peer to its source address.
 	if peer.ExternalAddrPort() != external {
 		t.Fatalf("external address = %v, want %v", peer.ExternalAddrPort(), external)
+	}
+	// Nor may it promote the peer: only a packet that decrypts proves a session.
+	if peer.IsPromoted() {
+		t.Fatal("an undecryptable packet must not promote the peer")
+	}
+	if _, err := peers.FindByDestinationIP(netip.MustParseAddr("10.0.0.2")); !errors.Is(err, session.ErrNotFound) {
+		t.Fatalf("an unproven peer must not own its internal address: err=%v", err)
 	}
 }
 
@@ -335,7 +346,7 @@ func TestServer_RunTunRoutesPacketDirectlyToPeer(t *testing.T) {
 	writer := &captureWriter{}
 	peer := session.NewPeer(&passthroughCrypto{}, nil, internal, netip.MustParseAddrPort("192.0.2.1:1"), newPeerSender(writer, &passthroughCrypto{}))
 	peers := session.NewRepository()
-	peers.Add(peer)
+	activatePeer(t, peers, peer)
 	server := &Server{ctx: context.Background(), tun: tun, peers: peers, mtu: settings.MaximumMTU}
 
 	if err := server.runTun(); err != io.EOF {
@@ -376,7 +387,7 @@ func TestServer_RunTunSendFailure(t *testing.T) {
 			tun := &testTun{packet: ipv4Packet(netip.MustParseAddr("1.1.1.1"), internal)}
 			peer := session.NewPeer(tt.crypto, nil, internal, netip.MustParseAddrPort("192.0.2.1:1"), newPeerSender(tt.writer, tt.crypto))
 			peers := session.NewRepository()
-			peers.Add(peer)
+			activatePeer(t, peers, peer)
 			server := &Server{ctx: context.Background(), tun: tun, peers: peers, mtu: settings.MaximumMTU}
 
 			if err := server.runTun(); err != io.EOF {
@@ -385,7 +396,7 @@ func TestServer_RunTunSendFailure(t *testing.T) {
 			if peer.IsClosed() != tt.wantDeleted {
 				t.Fatalf("peer closed = %v, want %v", peer.IsClosed(), tt.wantDeleted)
 			}
-			_, err := peers.GetByInternalAddrPort(internal)
+			_, err := peers.FindByDestinationIP(internal)
 			if found := err == nil; found == tt.wantDeleted {
 				t.Fatalf("peer found in repository = %v, want %v", found, !tt.wantDeleted)
 			}
@@ -514,5 +525,15 @@ func TestServer_RekeyAckV3FragmentsFitDatagramBudget(t *testing.T) {
 				t.Fatal("assembled ack body differs from msg2")
 			}
 		})
+	}
+}
+
+// activatePeer registers a peer the way the server does: staged at
+// registration, promoted by its first authenticated packet.
+func activatePeer(t *testing.T, peers *session.Repository, peer *session.Peer) {
+	t.Helper()
+	peers.Stage(peer)
+	if err := peers.Promote(peer); err != nil {
+		t.Fatalf("promote: %v", err)
 	}
 }

@@ -36,10 +36,16 @@ func TestServerRevokesSessionsAcrossProtocols(t *testing.T) {
 	key := []byte("client-key")
 	first := session.NewRepository()
 	second := session.NewRepository()
-	first.Add(session.NewPeerWithAuth(
+	// One session is active and the other is only staged: revocation must
+	// close both.
+	active := session.NewPeerWithAuth(
 		nil, nil, netip.MustParseAddr("10.0.0.2"), netip.MustParseAddrPort("192.0.2.1:1"), key, nil, nil,
-	))
-	second.Add(session.NewPeerWithAuth(
+	)
+	first.Stage(active)
+	if err := first.Promote(active); err != nil {
+		t.Fatal(err)
+	}
+	second.Stage(session.NewPeerWithAuth(
 		nil, nil, netip.MustParseAddr("10.0.0.3"), netip.MustParseAddrPort("192.0.2.2:2"), key, nil, nil,
 	))
 	server := Server{}

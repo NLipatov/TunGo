@@ -24,10 +24,13 @@ func (udpRegEpochManager) PromoteSendEpoch(uint16)                {}
 func (udpRegEpochManager) RetirePreviousEpoch() bool              { return true }
 
 // udpRegCrypto is a mock crypto.
-type udpRegCrypto struct{}
+// udpRegCrypto is a mock crypto; like the UDP crypto it has a route ID, by
+// which a staged peer is found.
+type udpRegCrypto struct{ routeID uint64 }
 
 func (udpRegCrypto) Encrypt(b []byte) ([]byte, error)         { return b, nil }
 func (udpRegCrypto) Decrypt(b []byte) ([]byte, uint16, error) { return b, 0, nil }
+func (c udpRegCrypto) RouteID() uint64                        { return c.routeID }
 
 // udpRegHandshake is a mock handshake that reads from registration queue.
 type udpRegHandshake struct {
@@ -242,14 +245,15 @@ func TestRegisterClient_Success(t *testing.T) {
 		t.Fatal("timeout waiting for RegisterClient to complete")
 	}
 
-	// Verify session was added.
+	// The session is staged: found by its route ID, but owning no route to
+	// its internal address until its first authenticated packet.
 	ip := netip.MustParseAddr("10.0.0.2") // AllocateClientIP(10.0.0.0/24, 1) → 10.0.0.2
-	peer, err := repo.GetByInternalAddrPort(ip)
-	if err != nil {
-		t.Fatalf("expected peer in repo: %v", err)
+	peer, found := repo.GetByRouteID(0)
+	if !found || peer.IsPromoted() {
+		t.Fatalf("expected a staged peer: found=%v", found)
 	}
-	if peer == nil {
-		t.Fatal("expected non-nil peer")
+	if _, err := repo.FindByDestinationIP(ip); !errors.Is(err, session.ErrNotFound) {
+		t.Fatalf("a staged peer must not own its internal address: err=%v", err)
 	}
 }
 
@@ -288,10 +292,8 @@ func TestRegisterClient_CryptoFactoryError_FailsGracefully(t *testing.T) {
 		t.Fatal("timeout waiting for RegisterClient to complete")
 	}
 
-	// No session should have been added due to crypto error
-	ip := netip.MustParseAddr("10.0.0.2")
-	_, err := repo.GetByInternalAddrPort(ip)
-	if err == nil {
+	// No session should have been staged due to crypto error
+	if _, found := repo.GetByRouteID(0); found {
 		t.Fatal("expected no session in repo after crypto error")
 	}
 }
@@ -335,9 +337,8 @@ func TestRegisterClient_NegativeClientID_FailsAllocation(t *testing.T) {
 		t.Fatal("timeout waiting for RegisterClient to complete")
 	}
 
-	// No session should be added due to allocation failure.
-	_, err := repo.GetByInternalAddrPort(netip.MustParseAddr("10.0.0.1"))
-	if err == nil {
+	// No session should be staged due to allocation failure.
+	if _, found := repo.GetByRouteID(0); found {
 		t.Fatal("expected no session in repo after allocation failure")
 	}
 }
@@ -510,10 +511,9 @@ func TestRegisterClient_HandshakeWithResult_IPv6(t *testing.T) {
 	}
 
 	// Verify session has auth data.
-	ip := netip.MustParseAddr("10.0.0.2")
-	peer, err := repo.GetByInternalAddrPort(ip)
-	if err != nil {
-		t.Fatalf("expected peer in repo: %v", err)
+	peer, found := repo.GetByRouteID(0)
+	if !found {
+		t.Fatal("expected a staged peer in repo")
 	}
 
 	// HandshakeWithResult allowedIPs (192.168.100.0/24) should be applied.
@@ -596,21 +596,18 @@ func TestRegisterClient_CookieRetry_Success(t *testing.T) {
 		t.Fatal("timeout waiting for RegisterClient to complete")
 	}
 
-	// Verify session was added after cookie retry.
-	ip := netip.MustParseAddr("10.0.0.2")
-	peer, err := repo.GetByInternalAddrPort(ip)
-	if err != nil {
-		t.Fatalf("expected peer in repo after cookie retry: %v", err)
-	}
-	if peer == nil {
-		t.Fatal("expected non-nil peer")
+	// Verify session was staged after cookie retry.
+	if _, found := repo.GetByRouteID(0); !found {
+		t.Fatal("expected a staged peer in repo after cookie retry")
 	}
 	if hf.calls != 2 {
 		t.Fatalf("expected 2 handshake attempts (cookie + retry), got %d", hf.calls)
 	}
 }
 
-func TestRegisterClient_ReplacesExistingSession(t *testing.T) {
+// Registration must not touch the client's active session: only the new
+// session's first authenticated packet replaces it.
+func TestRegisterClient_KeepsExistingSessionUntilPromoted(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -634,35 +631,48 @@ func TestRegisterClient_ReplacesExistingSession(t *testing.T) {
 		rekey.NewStateMachine(udpRegEpochManager{}, []byte("old-c2s"), []byte("old-s2c")),
 		nil,
 	)
-	repo.Add(session.NewPeerWithAuth(
-		udpRegCrypto{}, staleRekey, internalIP, netip.MustParseAddrPort("192.168.1.10:1234"), nil, nil,
+	existing := session.NewPeerWithAuth(
+		udpRegCrypto{routeID: 1}, staleRekey, internalIP, netip.MustParseAddrPort("192.168.1.10:1234"), nil, nil,
 		newPeerSender(io.Discard, udpRegCrypto{}),
-	))
+	)
+	repo.Stage(existing)
+	if err := repo.Promote(existing); err != nil {
+		t.Fatal(err)
+	}
 
 	q, _ := r.getOrCreateRegistrationQueue(key)
-
 	done := make(chan struct{})
 	go func() {
 		r.registerClient(key, q)
 		close(done)
 	}()
-
 	q.enqueue([]byte("client-hello"))
-
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("timeout waiting for RegisterClient to complete")
 	}
 
-	peer, err := repo.GetByInternalAddrPort(internalIP)
-	if err != nil {
-		t.Fatalf("expected replacement peer in repo: %v", err)
+	staged, found := repo.GetByRouteID(0)
+	if !found {
+		t.Fatal("expected the new session to be staged")
 	}
-	if peer == nil {
-		t.Fatal("expected non-nil replacement peer")
+	if existing.IsClosed() {
+		t.Fatal("registration must not close the active session")
+	}
+	if routed, err := repo.FindByDestinationIP(internalIP); err != nil || routed != existing {
+		t.Fatalf("the active session must keep its internal address: peer=%p err=%v", routed, err)
 	}
 
+	if err := repo.Promote(staged); err != nil {
+		t.Fatal(err)
+	}
+	if !existing.IsClosed() {
+		t.Fatal("promoting the new session must close the previous one")
+	}
+	if routed, err := repo.FindByDestinationIP(internalIP); err != nil || routed != staged {
+		t.Fatalf("the internal address must route to the new session: peer=%p err=%v", routed, err)
+	}
 }
 
 func TestGetOrCreateRegistrationQueue_SecondCallReusesQueue(t *testing.T) {

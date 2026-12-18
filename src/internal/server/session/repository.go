@@ -1,6 +1,7 @@
 package session
 
 import (
+	"log/slog"
 	"net/netip"
 	"sync"
 	"time"
@@ -33,27 +34,6 @@ func NewRepository() *Repository {
 	}
 }
 
-func (s *Repository) Add(peer *Peer) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	s.internalIpToPeer[peer.InternalAddr().Unmap()] = peer
-	if routeID, ok := peerRouteID(peer); ok {
-		s.routeIDToPeer[routeID] = peer
-	}
-
-	// Index allowed addresses for O(1) peer lookup (e.g. IPv6 address)
-	for addr := range peer.allowedAddrs {
-		s.allowedAddrToPeer[addr] = peer
-	}
-
-	// Track by public key for revocation support
-	if len(peer.clientPubKey) > 0 {
-		key := string(peer.clientPubKey)
-		s.pubKeyToPeers[key] = append(s.pubKeyToPeers[key], peer)
-	}
-}
-
 // Delete removes peer from repository and zeroes key material.
 //
 // LIFECYCLE INVARIANT: mark closed, close egress (stopping sender encryption),
@@ -65,15 +45,43 @@ func (s *Repository) Delete(peer *Peer) {
 	s.deleteLocked(peer)
 }
 
-func (s *Repository) GetByInternalAddrPort(addr netip.Addr) (*Peer, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	value, found := s.internalIpToPeer[addr.Unmap()]
-	if !found {
-		return nil, ErrNotFound
+func (s *Repository) Stage(peer *Peer) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	routeID, ok := peerRouteID(peer)
+	if ok {
+		s.routeIDToPeer[routeID] = peer
 	}
-	return value, nil
+	// Track by public key for revocation support
+	if len(peer.clientPubKey) > 0 {
+		key := string(peer.clientPubKey)
+		s.pubKeyToPeers[key] = append(s.pubKeyToPeers[key], peer)
+	}
+}
+
+func (s *Repository) Promote(peer *Peer) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if peer.IsClosed() {
+		return ErrInvalidPeer
+	}
+	if peer.IsPromoted() {
+		return nil
+	}
+	if old, ok := s.internalIpToPeer[peer.internalIP.Unmap()]; ok && old != peer {
+		slog.Info("replacing existing session", "internal_ip", old.internalIP.Unmap())
+		s.deleteLocked(old)
+	}
+	s.internalIpToPeer[peer.InternalAddr().Unmap()] = peer
+	if routeID, ok := peerRouteID(peer); ok {
+		s.routeIDToPeer[routeID] = peer
+	}
+	// Index allowed addresses for O(1) peer lookup (e.g. IPv6 address)
+	for addr := range peer.allowedAddrs {
+		s.allowedAddrToPeer[addr] = peer
+	}
+	peer.isPromoted.Store(true)
+	return nil
 }
 
 func (s *Repository) GetByRouteID(routeID uint64) (*Peer, bool) {
@@ -182,7 +190,10 @@ func (s *Repository) deleteLocked(peer *Peer) {
 	}
 
 	// Step 3: Remove from all maps
-	delete(s.internalIpToPeer, peer.InternalAddr().Unmap())
+	ip := peer.InternalAddr().Unmap()
+	if indexed, ok := s.internalIpToPeer[ip]; ok && indexed == peer {
+		delete(s.internalIpToPeer, ip)
+	}
 	if routeID, ok := peerRouteID(peer); ok {
 		if indexed := s.routeIDToPeer[routeID]; indexed == peer {
 			delete(s.routeIDToPeer, routeID)
@@ -248,8 +259,8 @@ func (s *Repository) ReapIdle(timeout time.Duration) int {
 
 	cutoff := time.Now().Add(-timeout)
 	var count int
-	for _, peer := range s.internalIpToPeer {
-		if peer.LastActivity().Before(cutoff) {
+	for _, peer := range s.routeIDToPeer {
+		if peer.LastActivity().Before(cutoff) && !peer.IsClosed() {
 			s.deleteLocked(peer)
 			count++
 		}

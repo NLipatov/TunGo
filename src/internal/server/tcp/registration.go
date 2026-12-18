@@ -62,9 +62,8 @@ type registrar struct {
 }
 
 type tcpRegistrationRepo interface {
-	Add(*session.Peer)
 	Delete(*session.Peer)
-	GetByInternalAddrPort(netip.Addr) (*session.Peer, error)
+	Stage(*session.Peer)
 }
 
 func newRegistrar(
@@ -133,21 +132,6 @@ func (r *registrar) registerClient(ctx context.Context, conn net.Conn) (*session
 		rekeyCoordinator = rekey.NewServerRekeyCoordinator(epochController, h)
 	}
 
-	// If session not found, or client is using a new (IP, port) address (e.g., after NAT rebinding), re-register the client.
-	existingPeer, getErr := r.sessionManager.GetByInternalAddrPort(internalIP)
-	if getErr == nil {
-		r.sessionManager.Delete(existingPeer)
-		slog.Info("replacing existing session", "internal_ip", internalIP)
-	} else if !errors.Is(getErr, session.ErrNotFound) {
-		_ = framedConn.Close()
-		return nil, nil, nil, fmt.Errorf(
-			"connection closed: %s (internal IP %s lookup failed: %v)",
-			conn.RemoteAddr(),
-			internalIP,
-			getErr,
-		)
-	}
-
 	// Extract authentication info from IK handshake result if available
 	var clientPubKey []byte
 	var allowedIPs []netip.Prefix
@@ -169,8 +153,7 @@ func (r *registrar) registerClient(ctx context.Context, conn net.Conn) (*session
 	peer := session.NewPeerWithAuth(
 		cryptoSession, rekeyCoordinator, internalIP, tcpAddr.AddrPort(), clientPubKey, allowedIPs, sender,
 	)
-	r.sessionManager.Add(peer)
-
+	r.sessionManager.Stage(peer)
 	return peer, sender, framedConn, nil
 }
 
