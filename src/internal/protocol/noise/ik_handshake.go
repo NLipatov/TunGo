@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/netip"
 	"slices"
 	"tungo/internal/protocol/securemem"
 	transport "tungo/internal/transport"
@@ -51,7 +50,6 @@ type IKHandshake struct {
 
 	// Authentication result (server-side)
 	authenticatedClientPubKey []byte
-	allowedIPs                []netip.Prefix
 
 	cookie []byte
 
@@ -115,11 +113,6 @@ func (h *IKHandshake) KeyServerToClient() []byte { return h.s2c }
 // ClientPubKey returns the authenticated client's static public key.
 func (h *IKHandshake) ClientPubKey() []byte {
 	return h.authenticatedClientPubKey
-}
-
-// AllowedIPs returns additional source prefixes authorized for the client.
-func (h *IKHandshake) AllowedIPs() []netip.Prefix {
-	return h.allowedIPs
 }
 
 func (h *IKHandshake) staticKeyPair(pattern HandshakePattern) (pub []byte, priv []byte, err error) {

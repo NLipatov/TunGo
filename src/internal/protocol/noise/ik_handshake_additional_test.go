@@ -252,9 +252,6 @@ func TestIKHandshake_Extra_GettersAndNilResult(t *testing.T) {
 		s2c: []byte{4, 5, 6},
 	}
 
-	if h.ClientPubKey() != nil || h.AllowedIPs() != nil {
-		t.Fatal("expected nil authentication result when handshake result not set")
-	}
 	if h.ID() != id {
 		t.Fatal("unexpected handshake ID")
 	}

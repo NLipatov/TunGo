@@ -43,7 +43,6 @@ type Peer struct {
 	externalIP   netip.AddrPort
 	clientPubKey []byte
 	allowedAddrs map[netip.Addr]struct{}
-	allowedNets  []netip.Prefix
 	closed       atomic.Bool
 	lastActivity atomic.Int64 // unix seconds
 	roamedAddr   atomic.Pointer[netip.AddrPort]
@@ -96,14 +95,12 @@ func newPeerWithAuth(
 	sender PeerSender,
 ) *Peer {
 	allowedAddrs := make(map[netip.Addr]struct{}, len(allowedIPs))
-	allowedNets := make([]netip.Prefix, 0, len(allowedIPs))
 	for _, prefix := range allowedIPs {
 		prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits())
 		if prefix.IsSingleIP() {
 			allowedAddrs[prefix.Addr()] = struct{}{}
 			continue
 		}
-		allowedNets = append(allowedNets, prefix)
 	}
 
 	p := &Peer{
@@ -114,7 +111,6 @@ func newPeerWithAuth(
 		externalIP:   externalIP,
 		clientPubKey: append([]byte(nil), clientPubKey...),
 		allowedAddrs: allowedAddrs,
-		allowedNets:  allowedNets,
 	}
 	p.lastActivity.Store(time.Now().Unix())
 	return p
@@ -154,11 +150,6 @@ func (p *Peer) IsSourceAllowed(srcIP netip.Addr) bool {
 	}
 	if _, ok := p.allowedAddrs[srcIP]; ok {
 		return true
-	}
-	for _, prefix := range p.allowedNets {
-		if prefix.Contains(srcIP) {
-			return true
-		}
 	}
 	return false
 }

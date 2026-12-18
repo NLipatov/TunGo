@@ -63,19 +63,19 @@ func (*blockingEgress) Close() error { return nil }
 func TestPeer_AuthAndLifecycle(t *testing.T) {
 	internal := netip.MustParseAddr("10.0.0.2")
 	external := netip.MustParseAddrPort("192.0.2.1:1000")
-	allowed := netip.MustParsePrefix("10.1.0.0/16")
+	ipv6 := netip.MustParseAddr("fd00::2")
 	crypto := &testCrypto{}
 	peer := newPeerWithAuth(
-		crypto, nil, internal, external, []byte{1, 2, 3}, []netip.Prefix{allowed}, &testEgress{},
+		crypto, nil, internal, external, []byte{1, 2, 3}, []netip.Prefix{netip.PrefixFrom(ipv6, 128)}, &testEgress{},
 	)
 
 	if peer.InternalAddr() != internal || peer.ExternalAddrPort() != external {
 		t.Fatal("peer addresses were not preserved")
 	}
-	if !peer.IsSourceAllowed(internal) || !peer.IsSourceAllowed(netip.MustParseAddr("10.1.2.3")) {
-		t.Fatal("expected internal and configured source addresses to be allowed")
+	if !peer.IsSourceAllowed(internal) || !peer.IsSourceAllowed(ipv6) {
+		t.Fatal("expected the internal IPv4 and IPv6 addresses to be allowed")
 	}
-	if peer.IsSourceAllowed(netip.MustParseAddr("10.2.0.1")) {
+	if peer.IsSourceAllowed(netip.MustParseAddr("10.0.0.3")) || peer.IsSourceAllowed(netip.MustParseAddr("fd00::3")) {
 		t.Fatal("unexpected source address allowed")
 	}
 	plaintext, _, err := peer.Decrypt([]byte("data"))
@@ -103,7 +103,7 @@ func TestRepository_AddRouteUpdateAndDelete(t *testing.T) {
 	egress := &testEgress{}
 	peer := newPeerWithAuth(
 		crypto, nil, internal, external, []byte("identity"),
-		[]netip.Prefix{netip.MustParsePrefix("10.10.0.0/16"), netip.MustParsePrefix("2001:db8::2/128")},
+		[]netip.Prefix{netip.MustParsePrefix("2001:db8::2/128")},
 		egress,
 	)
 	activate(t, repo, peer)
@@ -119,8 +119,6 @@ func TestRepository_AddRouteUpdateAndDelete(t *testing.T) {
 	if got, found := repo.GetByRouteID(42); !found || got != peer {
 		t.Fatalf("route ID lookup: peer=%p found=%v", got, found)
 	}
-	got, err = repo.FindByDestinationIP(netip.MustParseAddr("10.10.3.4"))
-	assertPeer(got, err)
 	got, err = repo.FindByDestinationIP(netip.MustParseAddr("2001:db8::2"))
 	assertPeer(got, err)
 

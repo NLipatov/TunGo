@@ -22,12 +22,8 @@ import (
 type handshake interface {
 	chacha20.KeyMaterial
 	ServerSideHandshake(noise.HandshakeTransport) (int, error)
-	rekeyHandshake
-}
-
-type authenticatedHandshake interface {
 	ClientPubKey() []byte
-	AllowedIPs() []netip.Prefix
+	rekeyHandshake
 }
 
 type rekeyHandshake interface {
@@ -128,12 +124,8 @@ func (r *registrar) registerClient(ctx context.Context, conn net.Conn) (*session
 	}
 
 	// Extract authentication info from IK handshake result if available
-	var clientPubKey []byte
 	var allowedIPs []netip.Prefix
-	if authenticated, ok := h.(authenticatedHandshake); ok {
-		clientPubKey = authenticated.ClientPubKey()
-		allowedIPs = authenticated.AllowedIPs()
-	}
+	clientPubKey := h.ClientPubKey()
 
 	// Add IPv6 address to allowedIPs for dual-stack support
 	if r.ipv6Subnet.IsValid() {

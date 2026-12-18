@@ -38,7 +38,10 @@ type udpRegHandshake struct {
 	err      error
 	id       [32]byte
 	c2s, s2c []byte
+	pubKey   []byte
 }
+
+func (h *udpRegHandshake) ClientPubKey() []byte { return h.pubKey }
 
 func (h *udpRegHandshake) ID() [32]byte              { return h.id }
 func (h *udpRegHandshake) KeyClientToServer() []byte { return h.c2s }
@@ -343,31 +346,6 @@ func TestRegisterClient_NegativeClientID_FailsAllocation(t *testing.T) {
 	}
 }
 
-type udpRegHandshakeResult struct {
-	pubKey     []byte
-	allowedIPs []netip.Prefix
-}
-
-func (r *udpRegHandshakeResult) ClientPubKey() []byte       { return r.pubKey }
-func (r *udpRegHandshakeResult) AllowedIPs() []netip.Prefix { return r.allowedIPs }
-
-// udpRegHandshakeWithResult extends udpRegHandshake with HandshakeWithResult.
-type udpRegHandshakeWithResult struct {
-	udpRegHandshake
-	result *udpRegHandshakeResult
-}
-
-func (h *udpRegHandshakeWithResult) ClientPubKey() []byte       { return h.result.ClientPubKey() }
-func (h *udpRegHandshakeWithResult) AllowedIPs() []netip.Prefix { return h.result.AllowedIPs() }
-
-type udpRegHandshakeWithResultFactory struct {
-	handshake *udpRegHandshakeWithResult
-}
-
-func (f *udpRegHandshakeWithResultFactory) NewHandshake() handshake {
-	return f.handshake
-}
-
 func registrationKeyN(i int) registrationKey {
 	ip := netip.AddrFrom4([4]byte{10, 0, byte(i >> 8), byte(i)})
 	return registrationKey{clientAddrPort: netip.AddrPortFrom(ip, 1234), serverAddr: netip.MustParseAddr("192.0.2.1")}
@@ -464,24 +442,22 @@ func TestRemoveRegistrationQueue_RemovesAndClosesOwnQueue(t *testing.T) {
 	}
 }
 
-func TestRegisterClient_HandshakeWithResult_IPv6(t *testing.T) {
+// A registered session keeps the client's key, so revoking the client in the
+// configuration closes it, and gets the client's IPv6 address.
+func TestRegisterClient_KeepsClientKeyAndIPv6(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	listener, key := registrationTestSockets(t)
 	repo := session.NewRepository()
 
-	hf := &udpRegHandshakeWithResultFactory{
-		handshake: &udpRegHandshakeWithResult{
-			udpRegHandshake: udpRegHandshake{
-				clientID: 1,
-				c2s:      make([]byte, 32),
-				s2c:      make([]byte, 32),
-			},
-			result: &udpRegHandshakeResult{
-				pubKey:     []byte("test-client-pub-key-32-bytes!!!!"),
-				allowedIPs: []netip.Prefix{netip.MustParsePrefix("192.168.100.0/24")},
-			},
+	pubKey := []byte("test-client-pub-key-32-bytes!!!!")
+	hf := &udpRegHandshakeFactory{
+		handshake: &udpRegHandshake{
+			clientID: 1,
+			c2s:      make([]byte, 32),
+			s2c:      make([]byte, 32),
+			pubKey:   pubKey,
 		},
 	}
 	cf := &udpRegCryptoFactory{
@@ -516,14 +492,12 @@ func TestRegisterClient_HandshakeWithResult_IPv6(t *testing.T) {
 		t.Fatal("expected a staged peer in repo")
 	}
 
-	// HandshakeWithResult allowedIPs (192.168.100.0/24) should be applied.
-	if !peer.IsSourceAllowed(netip.MustParseAddr("192.168.100.5")) {
-		t.Fatal("expected allowedIPs from handshake result to be applied")
-	}
-
 	// IPv6 allocation (fd00::2 for clientID=1) should be in allowedAddrs.
 	if !peer.IsSourceAllowed(netip.MustParseAddr("fd00::2")) {
 		t.Fatal("expected IPv6 address to be allowed")
+	}
+	if count := repo.TerminateByPubKey(pubKey); count != 1 || !peer.IsClosed() {
+		t.Fatalf("revoking the client key closed %d sessions, closed=%v; want the registered one", count, peer.IsClosed())
 	}
 }
 

@@ -23,8 +23,11 @@ type tcpRegHandshake struct {
 	clientID int
 	id       [32]byte
 	c2s, s2c []byte
+	pubKey   []byte
 	err      error
 }
+
+func (h *tcpRegHandshake) ClientPubKey() []byte { return h.pubKey }
 
 func (h *tcpRegHandshake) ID() [32]byte              { return h.id }
 func (h *tcpRegHandshake) KeyClientToServer() []byte { return h.c2s }
@@ -339,32 +342,6 @@ func TestRegisterClient_NegativeClientID_FailsAllocation(t *testing.T) {
 	}
 }
 
-type tcpRegHandshakeResult struct {
-	pubKey     []byte
-	allowedIPs []netip.Prefix
-}
-
-func (r *tcpRegHandshakeResult) ClientPubKey() []byte       { return r.pubKey }
-func (r *tcpRegHandshakeResult) AllowedIPs() []netip.Prefix { return r.allowedIPs }
-
-// tcpRegHandshakeWithResult extends tcpRegHandshake with HandshakeWithResult.
-type tcpRegHandshakeWithResult struct {
-	tcpRegHandshake
-	result *tcpRegHandshakeResult
-}
-
-func (h *tcpRegHandshakeWithResult) ClientPubKey() []byte       { return h.result.ClientPubKey() }
-func (h *tcpRegHandshakeWithResult) AllowedIPs() []netip.Prefix { return h.result.AllowedIPs() }
-
-// tcpRegHandshakeWithResultFactory returns a HandshakeWithResult mock.
-type tcpRegHandshakeWithResultFactory struct {
-	handshake *tcpRegHandshakeWithResult
-}
-
-func (f *tcpRegHandshakeWithResultFactory) NewHandshake() handshake {
-	return f.handshake
-}
-
 // tcpRegCookieHandshakeFactory returns ErrCookieRequired on the first
 // NewHandshake call, then a successful handshake on the second.
 type tcpRegCookieHandshakeFactory struct {
@@ -438,18 +415,16 @@ func TestRegisterClient_CookieRetry_SecondFailure_ClosesConn(t *testing.T) {
 	}
 }
 
-func TestRegisterClient_HandshakeWithResult_IPv6(t *testing.T) {
-	hf := &tcpRegHandshakeWithResultFactory{
-		handshake: &tcpRegHandshakeWithResult{
-			tcpRegHandshake: tcpRegHandshake{
-				clientID: 1,
-				c2s:      make([]byte, 32),
-				s2c:      make([]byte, 32),
-			},
-			result: &tcpRegHandshakeResult{
-				pubKey:     []byte("test-client-pub-key-32-bytes!!!!"),
-				allowedIPs: []netip.Prefix{netip.MustParsePrefix("192.168.100.0/24")},
-			},
+// A registered session keeps the client's key, so revoking the client in the
+// configuration closes it, and gets the client's IPv6 address.
+func TestRegisterClient_KeepsClientKeyAndIPv6(t *testing.T) {
+	pubKey := []byte("test-client-pub-key-32-bytes!!!!")
+	hf := &tcpRegHandshakeFactory{
+		handshake: &tcpRegHandshake{
+			clientID: 1,
+			c2s:      make([]byte, 32),
+			s2c:      make([]byte, 32),
+			pubKey:   pubKey,
 		},
 	}
 	cf := &tcpRegCryptoFactory{
@@ -476,14 +451,12 @@ func TestRegisterClient_HandshakeWithResult_IPv6(t *testing.T) {
 		t.Fatal("expected non-nil peer and transport")
 	}
 
-	// HandshakeWithResult allowedIPs (192.168.100.0/24) should be applied.
-	if !peer.IsSourceAllowed(netip.MustParseAddr("192.168.100.5")) {
-		t.Fatal("expected allowedIPs from handshake result to be applied")
-	}
-
 	// IPv6 allocation (fd00::2 for clientID=1) should be in allowedAddrs.
 	if !peer.IsSourceAllowed(netip.MustParseAddr("fd00::2")) {
 		t.Fatal("expected IPv6 address to be allowed")
+	}
+	if count := repo.TerminateByPubKey(pubKey); count != 1 || !peer.IsClosed() {
+		t.Fatalf("revoking the client key closed %d sessions, closed=%v; want the registered one", count, peer.IsClosed())
 	}
 }
 
