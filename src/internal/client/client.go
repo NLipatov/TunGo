@@ -30,6 +30,12 @@ var (
 	ErrTunSetupFailed = errors.New("tunnel setup failed")
 )
 
+// ResumeDetectedError reports the intervals and their gap that triggered a reconnect.
+type ResumeDetectedError resume.Measurement
+
+func (*ResumeDetectedError) Error() string { return ErrResumeDetected.Error() }
+func (*ResumeDetectedError) Unwrap() error { return ErrResumeDetected }
+
 const (
 	reconnectInterval = 500 * time.Millisecond
 )
@@ -131,12 +137,13 @@ func (c *Client) runSession(parentCtx context.Context) error {
 			return err
 		}
 		return ctx.Err()
-	case <-resume.Watch(ctx):
+	case measurement := <-resume.Watch(ctx):
 		cancel()
 		if err := <-done; errors.Is(err, ErrCleanupFailed) {
 			return err
 		}
-		return ErrResumeDetected
+		detected := ResumeDetectedError(measurement)
+		return &detected
 	case err := <-done:
 		cancel()
 		return err

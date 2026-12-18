@@ -23,6 +23,9 @@ type TunFactory = client.TunFactory
 type ConnectionError = client.ConnectionError
 type ConnectionStage = client.ConnectionStage
 
+// ResumeDetectedError carries the measured intervals and their gap in the reconnect diagnostic.
+type ResumeDetectedError = client.ResumeDetectedError
+
 const (
 	StageDial         = client.StageDial
 	StageTLS          = client.StageTLS

@@ -13,8 +13,8 @@ const (
 	maxGap   = 2 * time.Second
 )
 
-func Watch(ctx context.Context) <-chan struct{} {
-	out := make(chan struct{})
+func Watch(ctx context.Context) <-chan Measurement {
+	out := make(chan Measurement, 1)
 	ticker := time.NewTicker(interval)
 	sw := stopwatch.New()
 	go func() {
@@ -24,9 +24,14 @@ func Watch(ctx context.Context) <-chan struct{} {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				gap := sw.Elapsed() - interval
+				elapsed := sw.Elapsed()
+				gap := elapsed - interval
 				if gap > maxGap {
-					close(out)
+					out <- Measurement{
+						MonotonicElapsed: elapsed,
+						ExpectedTick:     interval,
+						Gap:              gap,
+					}
 					return
 				}
 				sw.Reset()
