@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"tungo/internal/config/settings"
 
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/server/session"
@@ -100,7 +101,7 @@ func startPeerSender(t *testing.T, writer io.WriteCloser, crypto interface {
 	Encrypt([]byte) ([]byte, error)
 }) *peerSender {
 	t.Helper()
-	sender := newPeerSender(writer, crypto)
+	sender := newPeerSender(writer, crypto, settings.DefaultEthernetMTU)
 	go sender.processSendQueue()
 	t.Cleanup(func() { _ = sender.Close() })
 	return sender
@@ -149,7 +150,7 @@ func TestPeerSender_SendReservesEpochPrefixAndKeepsOrder(t *testing.T) {
 
 func TestPeerSender_SendCopiesPayload(t *testing.T) {
 	writer := newRecordingWriteCloser()
-	sender := newPeerSender(writer, &plaintextCrypto{})
+	sender := newPeerSender(writer, &plaintextCrypto{}, settings.DefaultEthernetMTU)
 	payload := []byte("original")
 
 	if err := sender.Send(payload); err != nil {
@@ -166,7 +167,7 @@ func TestPeerSender_SendCopiesPayload(t *testing.T) {
 
 func TestPeerSender_BatchesQueuedFramesIntoOneWrite(t *testing.T) {
 	writer := newRecordingWriteCloser()
-	sender := newPeerSender(writer, &plaintextCrypto{})
+	sender := newPeerSender(writer, &plaintextCrypto{}, settings.DefaultEthernetMTU)
 	payloads := [][]byte{[]byte("first"), []byte("second"), []byte("third")}
 	for _, payload := range payloads {
 		if err := sender.Send(payload); err != nil {
@@ -193,8 +194,8 @@ func TestPeerSender_BatchesQueuedFramesIntoOneWrite(t *testing.T) {
 
 func TestPeerSender_BatchStaysWithinCapacity(t *testing.T) {
 	writer := newRecordingWriteCloser()
-	sender := newPeerSender(writer, &plaintextCrypto{})
-	payload := make([]byte, frameCap-chacha20.TCPOverhead)
+	sender := newPeerSender(writer, &plaintextCrypto{}, settings.DefaultEthernetMTU)
+	payload := make([]byte, settings.DefaultEthernetMTU)
 	const queued = 64
 	for range queued {
 		if err := sender.Send(payload); err != nil {
@@ -223,7 +224,7 @@ func TestPeerSender_BatchStaysWithinCapacity(t *testing.T) {
 }
 
 func TestPeerSender_SendDropsWithoutBlockingWhenQueueFull(t *testing.T) {
-	sender := newPeerSender(newRecordingWriteCloser(), &plaintextCrypto{})
+	sender := newPeerSender(newRecordingWriteCloser(), &plaintextCrypto{}, settings.DefaultEthernetMTU)
 
 	for range cap(sender.dataq) {
 		if err := sender.Send([]byte("x")); err != nil {
@@ -235,9 +236,30 @@ func TestPeerSender_SendDropsWithoutBlockingWhenQueueFull(t *testing.T) {
 	}
 }
 
+// The size limit follows the MTU given to the sender, not a fixed constant.
+func TestPeerSender_PayloadLimitFollowsMTU(t *testing.T) {
+	const mtu = 9000
+	writer := newRecordingWriteCloser()
+	sender := newPeerSender(writer, &plaintextCrypto{}, mtu)
+	go sender.processSendQueue()
+	t.Cleanup(func() { _ = sender.Close() })
+
+	if err := sender.Send(make([]byte, mtu)); err != nil {
+		t.Fatalf("Send of an MTU-sized payload: %v", err)
+	}
+	select {
+	case <-writer.writes:
+	case <-time.After(testWaitTimeout):
+		t.Fatal("MTU-sized payload was not written")
+	}
+	if err := sender.Send(make([]byte, mtu+1)); !errors.Is(err, io.ErrShortBuffer) {
+		t.Fatalf("Send above MTU error = %v, want %v", err, io.ErrShortBuffer)
+	}
+}
+
 func TestPeerSender_RejectsOversizedPayload(t *testing.T) {
-	sender := newPeerSender(newRecordingWriteCloser(), &plaintextCrypto{})
-	oversized := make([]byte, frameCap-chacha20.TCPOverhead+1)
+	sender := newPeerSender(newRecordingWriteCloser(), &plaintextCrypto{}, settings.DefaultEthernetMTU)
+	oversized := make([]byte, settings.DefaultEthernetMTU+1)
 
 	if err := sender.Send(oversized); !errors.Is(err, io.ErrShortBuffer) {
 		t.Fatalf("Send error = %v, want %v", err, io.ErrShortBuffer)
@@ -271,7 +293,7 @@ func TestPeerSender_ControlAfterRunsBeforeNextEncryption(t *testing.T) {
 
 func TestPeerSender_CloseUnblocksPendingWrite(t *testing.T) {
 	writer := newBlockingWriteCloser()
-	sender := newPeerSender(writer, &plaintextCrypto{})
+	sender := newPeerSender(writer, &plaintextCrypto{}, settings.DefaultEthernetMTU)
 	go sender.processSendQueue()
 
 	if err := sender.Send([]byte("x")); err != nil {
@@ -288,7 +310,7 @@ func TestPeerSender_CloseUnblocksPendingWrite(t *testing.T) {
 }
 
 func TestPeerSender_CloseIsIdempotent(t *testing.T) {
-	sender := newPeerSender(newRecordingWriteCloser(), &plaintextCrypto{})
+	sender := newPeerSender(newRecordingWriteCloser(), &plaintextCrypto{}, settings.DefaultEthernetMTU)
 	go sender.processSendQueue()
 
 	if err := sender.Close(); err != nil {
@@ -318,7 +340,7 @@ func TestPeerSender_FailureClosesTransport(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			writer := newRecordingWriteCloser()
 			writer.err = tt.err
-			sender := newPeerSender(writer, tt.crypto)
+			sender := newPeerSender(writer, tt.crypto, settings.DefaultEthernetMTU)
 			go sender.processSendQueue()
 
 			if err := sender.Send([]byte("x")); err != nil {

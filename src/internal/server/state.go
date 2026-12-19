@@ -51,7 +51,5 @@ func (r *Server) RevokeByPubKey(publicKey []byte) int {
 
 // Update replaces the peers accepted by new handshakes.
 func (r *Server) Update(peers []serverconfig.AllowedPeer) {
-	if r.allowedPeers != nil {
-		r.allowedPeers.Update(peers)
-	}
+	r.allowedPeers.Update(peers)
 }

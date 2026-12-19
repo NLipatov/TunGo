@@ -23,8 +23,8 @@ var (
 	// ErrPeerDisabled indicates the client is disabled in AllowedPeers.
 	ErrPeerDisabled = errors.New("peer disabled")
 
-	// ErrUnknownProtocol indicates an unknown protocol version.
-	ErrUnknownProtocol = errors.New("unknown protocol version")
+	// ErrUnsupportedHandshakePattern indicates an unknown handshake pattern.
+	ErrUnsupportedHandshakePattern = errors.New("unknown handshake pattern")
 
 	// ErrMsgTooShort indicates the message is too short.
 	ErrMsgTooShort = errors.New("message too short")
@@ -33,12 +33,11 @@ var (
 	// This error MUST be returned to external clients to prevent information leakage.
 	ErrHandshakeFailed = errors.New("handshake failed")
 
-	// ErrMissingClientKey indicates client keys are not configured.
-	ErrMissingClientKey = errors.New("client keys not configured")
+	// ErrMissingPSK indicates an initiator of a psk2 pattern without a preshared
+	// key. Pass 32 zero bytes when the client has no PSK configured.
+	ErrMissingPSK = errors.New("missing PSK")
 
-	// ErrMissingServerKey indicates server keys are not configured.
-	ErrMissingServerKey = errors.New("server keys not configured")
-
-	// ErrMissingAllowedPeers indicates AllowedPeers is not configured.
-	ErrMissingAllowedPeers = errors.New("allowed peers not configured")
+	// ErrUnexpectedPSK indicates a preshared key or its placement for a pattern
+	// without psk, e.g. IK; it would silently turn the handshake into IKpsk.
+	ErrUnexpectedPSK = errors.New("unexpected PSK")
 )

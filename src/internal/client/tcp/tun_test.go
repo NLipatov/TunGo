@@ -1,17 +1,23 @@
 package tcp
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"golang.org/x/crypto/chacha20poly1305"
 	"io"
 	"net/netip"
 	"testing"
 	"time"
+	"tungo/internal/protocol/servicepacket"
+	"tungo/internal/transport/fragment"
+	transport "tungo/internal/transport/tcp"
 
 	"tungo/internal/client/packetsender"
+	"tungo/internal/config/settings"
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/chacha20/rekey"
-	"tungo/internal/protocol/keys"
 	tunnelrekey "tungo/internal/protocol/rekey"
 )
 
@@ -24,15 +30,41 @@ type testRekeyController interface {
 	ObservePeerEpoch(uint16)
 }
 
+// fakeRekeyInitiator stands in for the Noise IKnoss+psk2 rekey initiator.
+// msg1Size > 0 pads msg1 to that size, e.g. to a real ML-KEM msg1.
+type fakeRekeyInitiator struct {
+	startErr  error
+	finishErr error
+	msg1Size  int
+}
+
+func (f *fakeRekeyInitiator) StartRekeyV3([]byte) ([]byte, error) {
+	if f.startErr != nil {
+		return nil, f.startErr
+	}
+	msg1 := []byte("noise-msg1")
+	for i := 0; len(msg1) < f.msg1Size; i++ {
+		msg1 = append(msg1, byte(i))
+	}
+	return msg1, nil
+}
+
+func (f *fakeRekeyInitiator) FinishRekeyV3([]byte) ([]byte, []byte, error) {
+	if f.finishErr != nil {
+		return nil, nil, f.finishErr
+	}
+	return bytes.Repeat([]byte{3}, 32), bytes.Repeat([]byte{4}, 32), nil
+}
+
 func newTestRekeyCoordinator(controller testRekeyController) *tunnelrekey.ClientRekeyCoordinator {
 	return tunnelrekey.NewClientRekeyCoordinator(
-		&keys.DefaultKeyDeriver{}, controller, nil, time.Hour, time.Now(),
+		controller, time.Hour, time.Now(), &fakeRekeyInitiator{},
 	)
 }
 
 func newDueTestRekeyCoordinator(controller testRekeyController) *tunnelrekey.ClientRekeyCoordinator {
 	return tunnelrekey.NewClientRekeyCoordinator(
-		&keys.DefaultKeyDeriver{}, controller, nil, time.Millisecond, time.Now().Add(-time.Second),
+		controller, time.Millisecond, time.Now().Add(-time.Second), &fakeRekeyInitiator{},
 	)
 }
 
@@ -76,16 +108,6 @@ func (m *TunHandlerMockCrypto) Encrypt(b []byte) ([]byte, error) {
 }
 func (m *TunHandlerMockCrypto) Decrypt([]byte) ([]byte, uint16, error) { return nil, 0, nil }
 
-type tunHandlerFailingKeyDeriver struct{ err error }
-
-func (d *tunHandlerFailingKeyDeriver) GenerateX25519KeyPair() ([]byte, [32]byte, error) {
-	return nil, [32]byte{}, d.err
-}
-
-func (d *tunHandlerFailingKeyDeriver) DeriveKey(_, _, _ []byte) ([]byte, error) {
-	return nil, nil
-}
-
 // helper
 func rdr(seq ...struct {
 	data []byte
@@ -105,7 +127,7 @@ func TestTunHandler_ContextDone(t *testing.T) {
 	cancel() // canceled before entering the loop
 
 	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
-	h := newTunHandler(ctx, rdr(), mockEgress(io.Discard, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl), nil)
+	h := newTunHandler(ctx, rdr(), mockEgress(io.Discard, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl), nil, settings.DefaultEthernetMTU)
 	if err := h.HandleTun(); err != nil {
 		t.Fatalf("want nil, got %v", err)
 	}
@@ -120,7 +142,7 @@ func TestTunHandler_EOF(t *testing.T) {
 		}{nil, io.EOF}),
 		mockEgress(io.Discard, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl),
 
-		nil)
+		nil, settings.DefaultEthernetMTU)
 
 	if err := h.HandleTun(); err != io.EOF {
 		t.Fatalf("want io.EOF, got %v", err)
@@ -137,7 +159,7 @@ func TestTunHandler_ReadError(t *testing.T) {
 		}{nil, readErr}),
 		mockEgress(io.Discard, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl),
 
-		nil)
+		nil, settings.DefaultEthernetMTU)
 
 	if err := h.HandleTun(); !errors.Is(err, readErr) {
 		t.Fatalf("want read error, got %v", err)
@@ -156,7 +178,7 @@ func TestTunHandler_EncryptError(t *testing.T) {
 		),
 		mockEgress(io.Discard, &TunHandlerMockCrypto{err: encErr}), newTestRekeyCoordinator(ctrl),
 
-		nil)
+		nil, settings.DefaultEthernetMTU)
 
 	if err := h.HandleTun(); !errors.Is(err, encErr) {
 		t.Fatalf("want encrypt error, got %v", err)
@@ -174,7 +196,7 @@ func TestTunHandler_WriteError(t *testing.T) {
 		}{[]byte{9, 9}, nil}),
 		mockEgress(w, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl),
 
-		nil)
+		nil, settings.DefaultEthernetMTU)
 
 	if err := h.HandleTun(); !errors.Is(err, wErr) {
 		t.Fatalf("want write error, got %v", err)
@@ -201,7 +223,7 @@ func TestTunHandler_HappyPath_SinglePacket_ThenEOF(t *testing.T) {
 		),
 		mockEgress(w, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl),
 
-		nil)
+		nil, settings.DefaultEthernetMTU)
 
 	if err := h.HandleTun(); err != io.EOF {
 		t.Fatalf("want io.EOF, got %v", err)
@@ -225,7 +247,7 @@ func TestTunHandler_ReadError_WhenContextCanceled_ReturnsNil(t *testing.T) {
 		}{nil, readErr}),
 		mockEgress(io.Discard, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl),
 
-		nil)
+		nil, settings.DefaultEthernetMTU)
 
 	// When ctx is canceled, the read error path should return nil.
 	if err := h.HandleTun(); err != nil {
@@ -249,7 +271,7 @@ func TestTunHandler_RekeyInitSentAfterPayload(t *testing.T) {
 		),
 		mockEgress(w, &TunHandlerMockCrypto{}), newDueTestRekeyCoordinator(ctrl),
 
-		nil)
+		nil, settings.DefaultEthernetMTU)
 
 	th := h
 
@@ -278,7 +300,7 @@ func TestTunHandler_RekeyInitSendError_Continues(t *testing.T) {
 		),
 		mockEgress(io.Discard, &TunHandlerMockCrypto{}), newDueTestRekeyCoordinator(ctrl),
 
-		nil)
+		nil, settings.DefaultEthernetMTU)
 
 	th := h
 
@@ -326,15 +348,14 @@ func TestTunHandler_RekeyInitPrepareError_Continues(t *testing.T) {
 		),
 		mockEgress(mockW, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl),
 
-		nil)
+		nil, settings.DefaultEthernetMTU)
 
 	th := h
 	th.rekeyInit = tunnelrekey.NewClientRekeyCoordinator(
-		&tunHandlerFailingKeyDeriver{err: errors.New("keygen fail")},
 		ctrl,
-		nil,
 		time.Millisecond,
 		time.Now().Add(-2*time.Second),
+		&fakeRekeyInitiator{startErr: errors.New("start rekey fail")},
 	)
 
 	if err := th.HandleTun(); err != io.EOF {
@@ -363,7 +384,7 @@ func TestTunHandler_ZeroLengthPayload_ThenEOF(t *testing.T) {
 		),
 		mockEgress(w, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl),
 
-		nil)
+		nil, settings.DefaultEthernetMTU)
 
 	if err := h.HandleTun(); err != io.EOF {
 		t.Fatalf("want io.EOF, got %v", err)
@@ -400,7 +421,7 @@ func TestTunHandler_ReadError_ContextCanceledDuringRead(t *testing.T) {
 		&tunBlockingReader{ctx: ctx},
 		mockEgress(io.Discard, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl),
 
-		nil)
+		nil, settings.DefaultEthernetMTU)
 
 	done := make(chan error, 1)
 	go func() { done <- h.HandleTun() }()
@@ -443,12 +464,104 @@ func TestTunHandler_SourceFilter_DropsNonVPN(t *testing.T) {
 		),
 		mockEgress(w, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl),
 
-		allowed)
+		allowed, settings.DefaultEthernetMTU)
 
 	if err := h.HandleTun(); err != io.EOF {
 		t.Fatalf("want io.EOF, got %v", err)
 	}
 	if w.writes != 1 {
 		t.Fatalf("writes=%d, want 1 (LAN packet should be dropped)", w.writes)
+	}
+}
+
+// tunReadSizeRecorder records the size of the buffer HandleTun reads into.
+type tunReadSizeRecorder struct{ sizes []int }
+
+func (r *tunReadSizeRecorder) Read(p []byte) (int, error) {
+	r.sizes = append(r.sizes, len(p))
+	return 0, io.EOF
+}
+
+// The TUN read buffer follows the configured MTU, not a fixed constant.
+func TestTunHandler_ReadBufferFollowsMTU(t *testing.T) {
+	for _, mtu := range []int{settings.DefaultMTU, settings.DefaultEthernetMTU, settings.MaximumMTU} {
+		reader := &tunReadSizeRecorder{}
+		ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
+		h := newTunHandler(context.Background(), reader,
+			mockEgress(io.Discard, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl), nil, mtu)
+
+		if err := h.HandleTun(); err != io.EOF {
+			t.Fatalf("mtu %d: want io.EOF, got %v", mtu, err)
+		}
+		if len(reader.sizes) != 1 || reader.sizes[0] != mtu {
+			t.Fatalf("mtu %d: read buffer sizes = %v, want [%d]", mtu, reader.sizes, mtu)
+		}
+	}
+}
+
+// frameCapture records every frame the packet sender writes.
+type frameCapture struct{ frames [][]byte }
+
+func (w *frameCapture) Write(p []byte) (int, error) {
+	w.frames = append(w.frames, bytes.Clone(p))
+	return len(p), nil
+}
+
+// A real RekeyInitV3 is larger than one MTU: it goes out as Fragment service
+// packets that each fit FrameBudget once encrypted and reassemble into the
+// original service packet.
+func TestTunHandler_SendsLargeRekeyInitAsFragments(t *testing.T) {
+	const kemMsg1Size = 4736 // Noise IKnoss+psk2+mlkem msg1 with an empty payload
+	for _, mtu := range []int{settings.MinimumIPv4MTU, settings.DefaultMTU, settings.MaximumMTU} {
+		t.Run(fmt.Sprintf("mtu_%d", mtu), func(t *testing.T) {
+			ctrl := rekey.NewStateMachine(dummyEpochManager{}, make([]byte, 32), make([]byte, 32))
+			coordinator := tunnelrekey.NewClientRekeyCoordinator(
+				ctrl, time.Hour, time.Now().Add(-time.Hour-time.Second), &fakeRekeyInitiator{msg1Size: kemMsg1Size},
+			)
+			w := &frameCapture{}
+			h := newTunHandler(context.Background(),
+				rdr(
+					struct {
+						data []byte
+						err  error
+					}{[]byte{0x45}, nil},
+					struct {
+						data []byte
+						err  error
+					}{nil, io.EOF},
+				),
+				mockEgress(w, &TunHandlerMockCrypto{}), coordinator, nil, mtu)
+
+			if err := h.HandleTun(); err != io.EOF {
+				t.Fatalf("want io.EOF, got %v", err)
+			}
+			// frames[0] is the data packet; the rest carry the rekey init.
+			rekeyFrames := w.frames[1:]
+			var assembler fragment.Assembler
+			var assembled []byte
+			for i, frame := range rekeyFrames {
+				// The mock crypto keeps the epoch prefix and leaves out the tag.
+				if size := len(frame) + chacha20poly1305.Overhead; size > transport.FrameBudget(mtu) {
+					t.Fatalf("frame %d is %d bytes once encrypted, exceeds %d", i, size, transport.FrameBudget(mtu))
+				}
+				packet := frame[chacha20.TCPEpochPrefixSize:]
+				if kind, _, ok := servicepacket.Parse(packet); !ok || kind != servicepacket.Fragment {
+					t.Fatalf("frame %d kind=%v ok=%v, want Fragment", i, kind, ok)
+				}
+				msg, done, err := assembler.Assemble(packet[servicepacket.HeaderLen:])
+				if err != nil {
+					t.Fatalf("frame %d: %v", i, err)
+				}
+				if done {
+					assembled = msg
+				}
+			}
+			if kind, _, ok := servicepacket.Parse(assembled); !ok || kind != servicepacket.RekeyInitV3 {
+				t.Fatalf("assembled kind=%v ok=%v, want RekeyInitV3", kind, ok)
+			}
+			if got := len(assembled) - servicepacket.HeaderLen; got != kemMsg1Size {
+				t.Fatalf("assembled msg1 is %d bytes, want %d", got, kemMsg1Size)
+			}
+		})
 	}
 }

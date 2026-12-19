@@ -11,6 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"tungo/internal/config/settings"
+	"tungo/internal/transport/tcp"
+
 	"github.com/coder/websocket"
 )
 
@@ -101,8 +104,11 @@ func newTestConn(
 }
 
 func newMockConn(ctx context.Context, conn socket, lAddr, rAddr net.Addr) *Conn {
-	return &Conn{ctx: ctx, conn: conn, lAddr: lAddr, rAddr: rAddr}
+	return &Conn{ctx: ctx, conn: conn, lAddr: lAddr, rAddr: rAddr, mtu: settings.DefaultEthernetMTU}
 }
+
+// maxMessagePayload is the largest WebSocket message newMockConn writes.
+var maxMessagePayload = tcp.FrameBudget(settings.DefaultEthernetMTU)
 
 func mustDeadlineSet(t *testing.T, ctx context.Context) {
 	t.Helper()

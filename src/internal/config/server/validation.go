@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"tungo/internal/config/settings"
+	"tungo/internal/protocol"
 )
 
 // validate checks the server configuration for valid interface names, enabled
@@ -140,10 +141,20 @@ func overlappingSubnets(subnets []netip.Prefix) bool {
 }
 
 func validateAllowedPeers(peers []AllowedPeer) error {
+	seenKeys := make(map[string]int)
 	seenClientIDs := make(map[int]int)
 	for i, peer := range peers {
-		if len(peer.PublicKey) != 32 {
-			return fmt.Errorf("peer %d: invalid public key length %d, expected 32", i, len(peer.PublicKey))
+		isKEM := len(peer.MLKEMPublicKey) == protocol.MLKEM1024PublicKeyLength &&
+			len(peer.PresharedKey) == protocol.PresharedKeyLength &&
+			len(peer.X25519PublicKey) == 0
+		isX25519 := len(peer.X25519PublicKey) == protocol.X25519PublicKeyLength &&
+			len(peer.MLKEMPublicKey) == 0 && len(peer.PresharedKey) == 0
+		if !isKEM && !isX25519 {
+			return fmt.Errorf(
+				"peer %d: expected X25519 PublicKey (32 bytes) "+
+					"or MLKEMPublicKey (1568 bytes) with PresharedKey (32 bytes)",
+				i,
+			)
 		}
 		if peer.ClientID <= 0 {
 			return fmt.Errorf("peer %d: invalid ClientID %d: must be > 0", i, peer.ClientID)
@@ -155,16 +166,14 @@ func validateAllowedPeers(peers []AllowedPeer) error {
 			)
 		}
 		seenClientIDs[peer.ClientID] = i
-	}
-
-	seenKeys := make(map[string]int)
-	for i, peer := range peers {
-		key := string(peer.PublicKey)
+		key := string(peer.X25519PublicKey)
+		if isKEM {
+			key = string(peer.MLKEMPublicKey)
+		}
 		if previous, exists := seenKeys[key]; exists {
 			return fmt.Errorf("duplicate public key: peer %d and peer %d", previous, i)
 		}
 		seenKeys[key] = i
 	}
-
 	return nil
 }

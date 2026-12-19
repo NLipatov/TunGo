@@ -21,11 +21,12 @@ import (
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/chacha20/tcp"
 	"tungo/internal/protocol/chacha20/udp"
-	"tungo/internal/protocol/keys"
 	"tungo/internal/protocol/noise"
 	"tungo/internal/protocol/rekey"
+	"tungo/internal/transport/fragment"
 	tcptransport "tungo/internal/transport/tcp"
-	"tungo/internal/transport/ws"
+	udptransport "tungo/internal/transport/udp"
+	wstransport "tungo/internal/transport/ws"
 	"unicode/utf8"
 
 	"github.com/coder/websocket"
@@ -41,11 +42,6 @@ type epochController interface {
 	ActivateSendEpoch(uint16)
 	ObservePeerEpoch(uint16)
 	CurrentKeys() (clientToServer, serverToClient []byte)
-}
-
-type rekeyV2Handshake interface {
-	StartRekeyV2(prologue []byte) ([]byte, error)
-	FinishRekeyV2(msg2 []byte) (c2s, s2c []byte, err error)
 }
 
 func (c *Client) connect(
@@ -67,12 +63,17 @@ func (c *Client) connect(
 			connectCtx, cancel := context.WithDeadline(ctx, deadline)
 			defer cancel()
 			endpoint := net.JoinHostPort(host, strconv.Itoa(active.TCPSettings.Port))
-			conn, err := dialTCP(connectCtx, endpoint)
+			conn, err := dialTCP(connectCtx, endpoint, active.TCPSettings.MTU)
 			if err != nil {
 				errs = append(errs, fmt.Errorf("unable to establish a TCP connection: %w", err))
 				continue
 			}
-			rwc, crypto, rekey, err := c.handshake(connectCtx, conn, active.Protocol)
+			rwc, crypto, rekey, err := c.handshake(
+				connectCtx,
+				conn,
+				tcptransport.FrameBudget(active.TCPSettings.MTU),
+				active.Protocol,
+			)
 			if err != nil {
 				errs = append(errs, err)
 				continue
@@ -95,13 +96,17 @@ func (c *Client) connect(
 				errs = append(errs, err)
 				continue
 			}
-			rwc, crypto, rekey, err := c.handshake(connectCtx, conn, active.Protocol)
+			_, crypto, rekey, err := c.handshake(
+				connectCtx,
+				conn,
+				udptransport.FragmentBudget(active.UDPSettings.MTU),
+				active.Protocol,
+			)
 			if err != nil {
 				errs = append(errs, err)
 				continue
 			}
-			return rwc, crypto, rekey, nil
-
+			return conn, crypto, rekey, nil
 		}
 	case settings.WS, settings.WSS:
 		scheme := "ws"
@@ -123,12 +128,24 @@ func (c *Client) connect(
 			connectCtx, cancel := context.WithDeadline(ctx, deadline)
 			defer cancel()
 			endpoint := net.JoinHostPort(host, strconv.Itoa(active.WSSettings.Port))
-			conn, err := dialWS(connectCtx, ctx, scheme, endpoint, active.WSSettings.Server.Domain)
+			conn, err := dialWS(
+				connectCtx,
+				ctx,
+				scheme,
+				endpoint,
+				active.WSSettings.Server.Domain,
+				active.WSSettings.MTU,
+			)
 			if err != nil {
 				errs = append(errs, err)
 				continue
 			}
-			rwc, crypto, rekey, err := c.handshake(connectCtx, conn, active.Protocol)
+			rwc, crypto, rekey, err := c.handshake(
+				connectCtx,
+				conn,
+				tcptransport.FrameBudget(active.WSSettings.MTU),
+				active.Protocol,
+			)
 			if err != nil {
 				errs = append(errs, err)
 				continue
@@ -186,6 +203,7 @@ func (c *Client) lookupDomainIP(ctx context.Context, s settings.Settings, ipFami
 func (c *Client) handshake(
 	ctx context.Context,
 	conn net.Conn,
+	budget int,
 	protocol settings.Protocol,
 ) (net.Conn, chacha20.Crypto, clientRekey, error) {
 	configuration, err := c.configurations.Active()
@@ -194,9 +212,10 @@ func (c *Client) handshake(
 		return nil, nil, nil, err
 	}
 	handshake := noise.NewIKHandshakeClient(
-		configuration.ClientPublicKey,
-		configuration.ClientPrivateKey,
-		configuration.X25519PublicKey,
+		configuration.ClientMLKEMPublicKey,
+		configuration.ClientMLKEMPrivateKey,
+		configuration.PresharedKey,
+		configuration.ServerMLKEMPublicKey,
 	)
 
 	var closeOnce sync.Once
@@ -205,7 +224,8 @@ func (c *Client) handshake(
 	}
 	cancelCloseOnContextDone := context.AfterFunc(ctx, closeAdapter)
 
-	if err = handshake.ClientSideHandshake(conn); err != nil {
+	fragmentReadWriter := fragment.NewReaderWriter(conn, conn, budget)
+	if err = handshake.ClientSideHandshake(fragmentReadWriter); err != nil {
 		cancelCloseOnContextDone()
 		closeAdapter()
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -235,16 +255,11 @@ func (c *Client) handshake(
 		closeAdapter()
 		return nil, nil, nil, fmt.Errorf("failed to create client crypto: %w", err)
 	}
-	var rehandshake rekeyV2Handshake
-	if handshake.Supports(noise.CapabilityRekeyV2) {
-		rehandshake = handshake
-	}
 	coordinator := rekey.NewClientRekeyCoordinator(
-		&keys.DefaultKeyDeriver{},
 		epochController,
-		rehandshake,
 		settings.DefaultRekeyInterval,
 		time.Now().UTC(),
+		handshake,
 	)
 	return conn, cr, coordinator, nil
 }
@@ -252,6 +267,7 @@ func (c *Client) handshake(
 func dialTCP(
 	ctx context.Context,
 	endpoint string,
+	mtu int,
 ) (net.Conn, error) {
 	dialer := &net.Dialer{}
 	conn, err := dialer.DialContext(ctx, "tcp", endpoint)
@@ -268,7 +284,7 @@ func dialTCP(
 	conn = tcptransport.WithReadDeadline(conn, settings.PingRestartTimeout)
 	return tcptransport.NewFramedConn(
 		conn,
-		settings.DefaultEthernetMTU+chacha20.TCPOverhead,
+		tcptransport.FrameBudget(mtu),
 	)
 }
 
@@ -287,6 +303,7 @@ func dialUDP(
 func dialWS(
 	establishCtx, connCtx context.Context,
 	scheme, endpoint, serverName string,
+	mtu int,
 ) (net.Conn, error) {
 	webSocketURL := fmt.Sprintf("%s://%s/ws", scheme, endpoint)
 	identityEndpoint := endpoint
@@ -420,8 +437,8 @@ func dialWS(
 	}
 
 	wrapped, wrapErr := tcptransport.NewFramedConn(
-		tcptransport.WithReadDeadline(ws.NewConn(connCtx, conn, nil, remoteAddr), settings.PingRestartTimeout),
-		settings.DefaultEthernetMTU+chacha20.TCPOverhead,
+		tcptransport.WithReadDeadline(wstransport.NewConn(connCtx, conn, nil, remoteAddr, mtu), settings.PingRestartTimeout),
+		tcptransport.FrameBudget(mtu),
 	)
 	if wrapErr != nil {
 		_ = conn.Close(websocket.StatusInternalError, "adapter wrap failed")

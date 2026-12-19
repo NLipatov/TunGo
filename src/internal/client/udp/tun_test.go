@@ -11,11 +11,17 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"tungo/internal/config/settings"
+
+	"golang.org/x/crypto/chacha20poly1305"
 
 	"tungo/internal/client/packetsender"
+	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/chacha20/rekey"
-	"tungo/internal/protocol/keys"
 	tunnelrekey "tungo/internal/protocol/rekey"
+	"tungo/internal/protocol/servicepacket"
+	"tungo/internal/transport/fragment"
+	transport "tungo/internal/transport/udp"
 )
 
 type testRekeyController interface {
@@ -27,15 +33,84 @@ type testRekeyController interface {
 	ObservePeerEpoch(uint16)
 }
 
+// fakeRekeyInitiator stands in for the Noise IKhfs rekey initiator.
+// Each StartRekeyV3 returns a distinct msg1, so a restarted handshake is visible.
+// msg1Size > 0 pads msg1 to that size, e.g. to a real IKhfs msg1.
+type fakeRekeyInitiator struct {
+	mu        sync.Mutex
+	starts    int
+	finishes  int
+	finishErr error
+	msg1Size  int
+}
+
+var (
+	fakeRekeyC2S = bytes.Repeat([]byte{3}, 32)
+	fakeRekeyS2C = bytes.Repeat([]byte{4}, 32)
+)
+
+func (f *fakeRekeyInitiator) StartRekeyV3([]byte) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.starts++
+	msg1 := fmt.Appendf(nil, "noise-msg1-%d", f.starts)
+	for i := 0; len(msg1) < f.msg1Size; i++ {
+		msg1 = append(msg1, byte(i))
+	}
+	return msg1, nil
+}
+
+// assembleSentServicePackets turns datagrams written through a passthrough
+// crypto back into the service packets the tun handler sent: every datagram
+// must carry a Fragment service frame after the route ID and nonce, and the
+// fragments are assembled as the server does.
+func assembleSentServicePackets(t *testing.T, datagrams [][]byte) [][]byte {
+	t.Helper()
+	var (
+		assembler fragment.Assembler
+		packets   [][]byte
+	)
+	for i, d := range datagrams {
+		frame := d[chacha20.UDPPayloadOffset:]
+		if kind, _, ok := servicepacket.Parse(frame); !ok || kind != servicepacket.Fragment {
+			t.Fatalf("datagram %d is not a Fragment service frame: %x", i, frame[:min(len(frame), 8)])
+		}
+		packet, done, err := assembler.Assemble(frame[servicepacket.HeaderLen:])
+		if err != nil {
+			t.Fatalf("Assemble(datagram %d) error = %v", i, err)
+		}
+		if done {
+			packets = append(packets, packet)
+		}
+	}
+	return packets
+}
+
+func (f *fakeRekeyInitiator) FinishRekeyV3([]byte) ([]byte, []byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.finishes++
+	if f.finishErr != nil {
+		return nil, nil, f.finishErr
+	}
+	return append([]byte(nil), fakeRekeyC2S...), append([]byte(nil), fakeRekeyS2C...), nil
+}
+
+func (f *fakeRekeyInitiator) counts() (starts, finishes int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.starts, f.finishes
+}
+
 func newTestRekeyCoordinator(controller testRekeyController) *tunnelrekey.ClientRekeyCoordinator {
 	return tunnelrekey.NewClientRekeyCoordinator(
-		&keys.DefaultKeyDeriver{}, controller, nil, time.Hour, time.Now(),
+		controller, time.Hour, time.Now(), &fakeRekeyInitiator{},
 	)
 }
 
 func newDueTestRekeyCoordinator(controller testRekeyController) *tunnelrekey.ClientRekeyCoordinator {
 	return tunnelrekey.NewClientRekeyCoordinator(
-		&keys.DefaultKeyDeriver{}, controller, nil, time.Millisecond, time.Now().Add(-time.Second),
+		controller, time.Millisecond, time.Now().Add(-time.Second), &fakeRekeyInitiator{},
 	)
 }
 
@@ -164,7 +239,7 @@ func TestHandleTun_ImmediateCancel(t *testing.T) {
 		return 0, nil
 	}}, packetsender.New(w, c), newTestRekeyCoordinator(ctrl),
 
-		nil)
+		nil, settings.DefaultMTU)
 
 	if err := h.HandleTun(); err != nil {
 		t.Fatalf("expected nil on immediate cancel, got %v", err)
@@ -179,7 +254,7 @@ func TestHandleTun_ReadError(t *testing.T) {
 		return 0, errRead
 	}}, packetsender.New(&fakeWriter{}, &tunhandlerTestRakeCrypto{}), newTestRekeyCoordinator(ctrl),
 
-		nil)
+		nil, settings.DefaultMTU)
 
 	if err := h.HandleTun(); err == nil || err.Error() != fmt.Sprintf("could not read a packet from TUN: %v", errRead) {
 		t.Fatalf("expected read error wrapped, got %v", err)
@@ -194,7 +269,7 @@ func TestHandleTun_EncryptError(t *testing.T) {
 		return len(dummyData), nil
 	}}
 	errEnc := errors.New("encrypt fail")
-	h := newTunHandler(ctx, reader, packetsender.New(&fakeWriter{}, &tunhandlerTestRakeCrypto{err: errEnc}), newTestRekeyCoordinator(rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))), nil)
+	h := newTunHandler(ctx, reader, packetsender.New(&fakeWriter{}, &tunhandlerTestRakeCrypto{err: errEnc}), newTestRekeyCoordinator(rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))), nil, settings.DefaultMTU)
 
 	if err := h.HandleTun(); err == nil || err.Error() != fmt.Sprintf("could not send packet to transport: %v", errEnc) {
 		t.Fatalf("expected encrypt error wrapped, got %v", err)
@@ -210,7 +285,7 @@ func TestHandleTun_WriteError(t *testing.T) {
 	}}
 	errWrite := errors.New("write fail")
 	writer := &fakeWriter{err: errWrite}
-	h := newTunHandler(ctx, reader, packetsender.New(writer, &tunhandlerTestRakeCrypto{prefix: []byte("x:")}), newTestRekeyCoordinator(rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))), nil)
+	h := newTunHandler(ctx, reader, packetsender.New(writer, &tunhandlerTestRakeCrypto{prefix: []byte("x:")}), newTestRekeyCoordinator(rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))), nil, settings.DefaultMTU)
 
 	if err := h.HandleTun(); err == nil || err.Error() != fmt.Sprintf("could not send packet to transport: %v", errWrite) {
 		t.Fatalf("expected write error wrapped, got %v", err)
@@ -237,7 +312,7 @@ func TestHandleTun_TransientWriteError_ContinuesLoop(t *testing.T) {
 	crypto := &tunhandlerTestRakeCrypto{prefix: []byte("e:")}
 	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
 
-	h := newTunHandler(ctx, reader, packetsender.New(writer, crypto), newTestRekeyCoordinator(ctrl), nil)
+	h := newTunHandler(ctx, reader, packetsender.New(writer, crypto), newTestRekeyCoordinator(ctrl), nil, settings.DefaultMTU)
 	err := h.HandleTun()
 
 	// Handler should return nil (context cancelled), not a write error.
@@ -270,7 +345,7 @@ func TestHandleTun_SuccessThenCancel(t *testing.T) {
 	writer := &fakeWriter{}
 	crypto := &tunhandlerTestRakeCrypto{prefix: []byte("pre-")}
 
-	h := newTunHandler(ctx, reader, packetsender.New(writer, crypto), newTestRekeyCoordinator(rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))), nil)
+	h := newTunHandler(ctx, reader, packetsender.New(writer, crypto), newTestRekeyCoordinator(rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))), nil, settings.DefaultMTU)
 
 	done := make(chan error)
 	go func() {
@@ -287,7 +362,7 @@ func TestHandleTun_SuccessThenCancel(t *testing.T) {
 	}
 
 	// verify written
-	zeros := make([]byte, udpPayloadOffset)
+	zeros := make([]byte, chacha20.UDPPayloadOffset)
 	want := append([]byte("pre-"), append(zeros, dummyData...)...)
 	if len(writer.data) != 1 || !bytes.Equal(writer.data[0], want) {
 		t.Errorf("expected written %v, got %v", want, writer.data)
@@ -303,7 +378,7 @@ func TestHandleTun_ReadErrorAfterCancel_ReturnsNil(t *testing.T) {
 		return 0, errors.New("read fail")
 	}}
 	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
-	h := newTunHandler(ctx, r, packetsender.New(&fakeWriter{}, &tunhandlerTestRakeCrypto{}), newTestRekeyCoordinator(ctrl), nil)
+	h := newTunHandler(ctx, r, packetsender.New(&fakeWriter{}, &tunhandlerTestRakeCrypto{}), newTestRekeyCoordinator(ctrl), nil, settings.DefaultMTU)
 
 	if err := h.HandleTun(); err != nil {
 		t.Fatalf("expected nil because ctx canceled, got %v", err)
@@ -321,7 +396,7 @@ func TestHandleTun_EncryptErrorAfterCancel_ReturnsNil(t *testing.T) {
 	}}
 	crypt := &tunHandlerTestCancelOnEncrypt{cancel: cancel, err: errors.New("enc fail")}
 	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
-	h := newTunHandler(ctx, r, packetsender.New(&fakeWriter{}, crypt), newTestRekeyCoordinator(ctrl), nil)
+	h := newTunHandler(ctx, r, packetsender.New(&fakeWriter{}, crypt), newTestRekeyCoordinator(ctrl), nil, settings.DefaultMTU)
 
 	if err := h.HandleTun(); err != nil {
 		t.Fatalf("expected nil because ctx canceled before encrypt error handling, got %v", err)
@@ -338,7 +413,7 @@ func TestHandleTun_WriteErrorAfterCancel_ReturnsNil(t *testing.T) {
 	}}
 	w := &tunHandlerTestCancelWriter{cancel: cancel}
 	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
-	h := newTunHandler(ctx, r, packetsender.New(w, &tunhandlerTestRakeCrypto{prefix: []byte("x:")}), newTestRekeyCoordinator(ctrl), nil)
+	h := newTunHandler(ctx, r, packetsender.New(w, &tunhandlerTestRakeCrypto{prefix: []byte("x:")}), newTestRekeyCoordinator(ctrl), nil, settings.DefaultMTU)
 
 	if err := h.HandleTun(); err != nil {
 		t.Fatalf("expected nil because ctx canceled before write error handling, got %v", err)
@@ -362,7 +437,7 @@ func TestHandleTun_ReadReturnsNAndEOF_OneWriteThenEOF(t *testing.T) {
 	}}
 	w := &fakeWriter{}
 	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
-	h := newTunHandler(ctx, r, packetsender.New(w, &tunhandlerTestRakeCrypto{prefix: []byte("pre-")}), newTestRekeyCoordinator(ctrl), nil)
+	h := newTunHandler(ctx, r, packetsender.New(w, &tunhandlerTestRakeCrypto{prefix: []byte("pre-")}), newTestRekeyCoordinator(ctrl), nil, settings.DefaultMTU)
 
 	err := h.HandleTun()
 	if err == nil || err.Error() != "could not read a packet from TUN: EOF" {
@@ -372,14 +447,14 @@ func TestHandleTun_ReadReturnsNAndEOF_OneWriteThenEOF(t *testing.T) {
 		t.Fatalf("expected exactly one write, got %d", len(w.data))
 	}
 	// payload layout: prefix || 12B nonce || [7,8,9]
-	zeros := make([]byte, udpPayloadOffset)
+	zeros := make([]byte, chacha20.UDPPayloadOffset)
 	want := append([]byte("pre-"), append(zeros, []byte{7, 8, 9}...)...)
 	if !bytes.Equal(w.data[0], want) {
 		t.Fatalf("written mismatch: got %v, want %v", w.data[0], want)
 	}
 }
 
-func TestHandleTun_ReusesPendingRekeyKey(t *testing.T) {
+func TestHandleTun_RetransmitsPendingRekeyInit(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -387,11 +462,10 @@ func TestHandleTun_ReusesPendingRekeyKey(t *testing.T) {
 	writer := &fakeWriter{}
 	crypto := &tunhandlerTestRakeCrypto{} // passthrough encrypt
 	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
-	coordinator := tunnelrekey.NewClientRekeyCoordinator(
-		&keys.DefaultKeyDeriver{}, ctrl, nil, 5*time.Millisecond, time.Now(),
-	)
+	initiator := &fakeRekeyInitiator{}
+	coordinator := tunnelrekey.NewClientRekeyCoordinator(ctrl, 5*time.Millisecond, time.Now(), initiator)
 
-	h := newTunHandler(ctx, reader, packetsender.New(writer, crypto), coordinator, nil)
+	h := newTunHandler(ctx, reader, packetsender.New(writer, crypto), coordinator, nil, settings.DefaultMTU)
 
 	done := make(chan struct{})
 	go func() {
@@ -406,27 +480,75 @@ func TestHandleTun_ReusesPendingRekeyKey(t *testing.T) {
 	cancel()
 	<-done
 
-	if len(writer.data) < 2 {
-		t.Fatalf("expected at least two rekey inits, got %d", len(writer.data))
+	inits := assembleSentServicePackets(t, writer.data)
+	if len(inits) < 2 {
+		t.Fatalf("expected at least two rekey inits, got %d", len(inits))
 	}
-
-	extractPub := func(pkt []byte) []byte {
-		start := udpPayloadOffset + 3
-		end := start + testRekeyPublicKeyLen
-		if len(pkt) < end {
-			t.Fatalf("rekey packet too short: %d bytes", len(pkt))
-		}
-		buf := make([]byte, testRekeyPublicKeyLen)
-		copy(buf, pkt[start:end])
-		return buf
+	// The server answers only a byte-identical retry while its transaction is
+	// open. Every send uses a fresh fragment id, so compare assembled packets.
+	if !bytes.Equal(inits[0], inits[1]) {
+		t.Fatalf("rekey init retry differs: %q vs %q", inits[0], inits[1])
 	}
-
-	pk1 := extractPub(writer.data[0])
-	pk2 := extractPub(writer.data[1])
-	if !bytes.Equal(pk1, pk2) {
-		t.Fatalf("expected rekey init to reuse pending key, got different public keys")
+	if starts, _ := initiator.counts(); starts != 1 {
+		t.Fatalf("StartRekeyV3 calls=%d, want 1", starts)
 	}
+}
 
+// A real RekeyInitV3 does not fit one datagram: it goes out as Fragment
+// frames that each fit the datagram budget for the MTU once encrypted, and
+// assemble back into the original service packet.
+func TestHandleTun_SendsLargeRekeyInitAsFragments(t *testing.T) {
+	const kemMsg1Size = 4736 // Noise IKnoss+psk2+mlkem msg1 with an empty payload
+	for _, mtu := range []int{settings.MinimumIPv4MTU, settings.DefaultMTU, settings.MaximumMTU} {
+		t.Run(fmt.Sprintf("mtu_%d", mtu), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			reader := &fakeReader{readFunc: func(p []byte) (int, error) { return 0, nil }}
+			writer := &fakeWriter{}
+			ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
+			initiator := &fakeRekeyInitiator{msg1Size: kemMsg1Size}
+			// Due now; the next retry is an hour away, so exactly one send happens.
+			coordinator := tunnelrekey.NewClientRekeyCoordinator(ctrl, time.Hour, time.Now().Add(-time.Hour-time.Second), initiator)
+			h := newTunHandler(ctx, reader, packetsender.New(writer, &tunhandlerTestRakeCrypto{}), coordinator, nil, mtu)
+
+			done := make(chan struct{})
+			go func() {
+				_ = h.HandleTun()
+				close(done)
+			}()
+			budget := transport.FragmentBudget(mtu)
+			want := (kemMsg1Size + servicepacket.HeaderLen + transport.ServicePacketBudget(mtu) - fragment.FragmentHeaderSize - 1) /
+				(transport.ServicePacketBudget(mtu) - fragment.FragmentHeaderSize)
+			deadline := time.Now().Add(time.Second)
+			for writer.packetCount() < want && time.Now().Before(deadline) {
+				time.Sleep(5 * time.Millisecond)
+			}
+			cancel()
+			<-done
+
+			if len(writer.data) < 2 {
+				t.Fatalf("got %d datagrams, want the rekey init split into at least 2", len(writer.data))
+			}
+			for i, d := range writer.data {
+				// d holds route-id, nonce and payload; the passthrough crypto
+				// leaves out the AEAD tag the real one appends.
+				if size := len(d) + chacha20poly1305.Overhead; size > budget {
+					t.Fatalf("datagram %d is %d bytes once encrypted, exceeds budget %d", i, size, budget)
+				}
+			}
+			inits := assembleSentServicePackets(t, writer.data)
+			if len(inits) != 1 {
+				t.Fatalf("assembled %d rekey inits, want 1", len(inits))
+			}
+			if kind, _, ok := servicepacket.Parse(inits[0]); !ok || kind != servicepacket.RekeyInitV3 {
+				t.Fatalf("assembled packet kind = %v (ok=%v), want RekeyInitV3", kind, ok)
+			}
+			if got := len(inits[0]) - servicepacket.HeaderLen; got != kemMsg1Size {
+				t.Fatalf("assembled msg1 is %d bytes, want %d", got, kemMsg1Size)
+			}
+		})
+	}
 }
 
 func TestHandleTun_RekeyInitSendError_DoesNotFail(t *testing.T) {
@@ -446,10 +568,10 @@ func TestHandleTun_RekeyInitSendError_DoesNotFail(t *testing.T) {
 	ctrl := rekey.NewStateMachine(dummyEpochManager{}, make([]byte, 32), make([]byte, 32))
 	egress := &tunHandlerFailingControlEgress{}
 	coordinator := tunnelrekey.NewClientRekeyCoordinator(
-		&keys.DefaultKeyDeriver{}, ctrl, nil, time.Millisecond, time.Now().Add(-time.Second),
+		ctrl, time.Millisecond, time.Now().Add(-time.Second), &fakeRekeyInitiator{},
 	)
 
-	h := newTunHandler(ctx, reader, egress, coordinator, nil)
+	h := newTunHandler(ctx, reader, egress, coordinator, nil, settings.DefaultMTU)
 
 	if err := h.HandleTun(); err != nil {
 		t.Fatalf("expected nil after rekey init send error and cancel, got %v", err)
@@ -490,7 +612,7 @@ func TestHandleTun_SourceFilter_DropsNonVPN(t *testing.T) {
 	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
 	allowed := map[netip.Addr]struct{}{netip.MustParseAddr("10.0.0.2"): {}}
 
-	h := newTunHandler(context.Background(), reader, packetsender.New(writer, crypto), newTestRekeyCoordinator(ctrl), allowed)
+	h := newTunHandler(context.Background(), reader, packetsender.New(writer, crypto), newTestRekeyCoordinator(ctrl), allowed, settings.DefaultMTU)
 	if err := h.HandleTun(); err == nil || err.Error() != fmt.Sprintf("could not read a packet from TUN: %v", io.EOF) {
 		t.Fatalf("want wrapped EOF, got %v", err)
 	}

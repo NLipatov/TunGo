@@ -76,22 +76,22 @@ func TestCrypto_EncryptDecrypt_RoundTrip(t *testing.T) {
 	// Client encrypts → server decrypts.
 	buf := make(
 		[]byte,
-		RouteIDLength+chacha20poly1305.NonceSize+len(payload),
-		RouteIDLength+chacha20poly1305.NonceSize+len(payload)+chacha20poly1305.Overhead,
+		chacha20.UDPPayloadOffset+len(payload),
+		chacha20.UDPOverhead+len(payload),
 	)
-	copy(buf[RouteIDLength+chacha20poly1305.NonceSize:], payload)
+	copy(buf[chacha20.UDPPayloadOffset:], payload)
 
 	encrypted, err := client.Encrypt(buf)
 	if err != nil {
 		t.Fatalf("Encrypt failed: %v", err)
 	}
-	if want := RouteIDLength + chacha20poly1305.NonceSize + len(payload) + chacha20poly1305.Overhead; len(encrypted) != want {
+	if want := chacha20.UDPOverhead + len(payload); len(encrypted) != want {
 		t.Fatalf("encrypted length = %d, want UDP layout length %d", len(encrypted), want)
 	}
-	if routeID := binary.BigEndian.Uint64(encrypted[:RouteIDLength]); routeID != client.RouteID() {
+	if routeID := binary.BigEndian.Uint64(encrypted[:chacha20.UDPRouteIDSize]); routeID != client.RouteID() {
 		t.Fatalf("route id = %#x, want %#x", routeID, client.RouteID())
 	}
-	if counter := binary.BigEndian.Uint64(encrypted[NonceOffset : NonceOffset+8]); counter != 1 {
+	if counter := binary.BigEndian.Uint64(encrypted[chacha20.UDPRouteIDSize:]); counter != 1 {
 		t.Fatalf("nonce counter = %d, want 1", counter)
 	}
 
@@ -125,10 +125,10 @@ func TestCrypto_StageEpoch_UsesCanonicalDirections(t *testing.T) {
 		t.Helper()
 		buf := make(
 			[]byte,
-			RouteIDLength+chacha20poly1305.NonceSize+len(payload),
-			RouteIDLength+chacha20poly1305.NonceSize+len(payload)+chacha20poly1305.Overhead,
+			chacha20.UDPPayloadOffset+len(payload),
+			chacha20.UDPOverhead+len(payload),
 		)
-		copy(buf[RouteIDLength+chacha20poly1305.NonceSize:], payload)
+		copy(buf[chacha20.UDPPayloadOffset:], payload)
 		encrypted, err := sender.Encrypt(buf)
 		if err != nil {
 			t.Fatalf("Encrypt: %v", err)
@@ -151,7 +151,7 @@ func TestCrypto_StageEpoch_UsesCanonicalDirections(t *testing.T) {
 
 func TestCrypto_Decrypt_TooShort(t *testing.T) {
 	c := makeCrypto(t)
-	_, _, err := c.Decrypt(make([]byte, MinPacketSize-1))
+	_, _, err := c.Decrypt(make([]byte, chacha20.UDPOverhead-1))
 	if err == nil {
 		t.Fatal("expected error for short ciphertext")
 	}
@@ -161,9 +161,9 @@ func TestCrypto_Decrypt_UnknownEpoch(t *testing.T) {
 	c := makeCrypto(t)
 
 	// Craft a packet with matching route-id and unknown epoch.
-	buf := make([]byte, MinPacketSize)
-	binary.BigEndian.PutUint64(buf[:RouteIDLength], c.RouteID())
-	binary.BigEndian.PutUint16(buf[EpochOffset:EpochOffset+2], 99)
+	buf := make([]byte, chacha20.UDPOverhead)
+	binary.BigEndian.PutUint64(buf[:chacha20.UDPRouteIDSize], c.RouteID())
+	binary.BigEndian.PutUint16(buf[chacha20.UDPRouteIDSize+core.NonceEpochOffset:], 99)
 
 	_, _, err := c.Decrypt(buf)
 	if !errors.Is(err, ErrUnknownEpoch) {
@@ -178,8 +178,8 @@ func TestCrypto_Encrypt_SendEpochSessionMissing(t *testing.T) {
 
 	buf := make(
 		[]byte,
-		RouteIDLength+chacha20poly1305.NonceSize+10,
-		RouteIDLength+chacha20poly1305.NonceSize+10+chacha20poly1305.Overhead,
+		chacha20.UDPPayloadOffset+10,
+		chacha20.UDPOverhead+10,
 	)
 	_, err := c.Encrypt(buf)
 	if err == nil {
@@ -320,8 +320,8 @@ func TestCrypto_Decrypt_UnknownRouteID(t *testing.T) {
 	recvCipher, _ := chacha20poly1305.New(key)
 	c := NewCrypto(sessionID, sendCipher, recvCipher, false)
 
-	packet := make([]byte, MinPacketSize)
-	binary.BigEndian.PutUint64(packet[:RouteIDLength], 0x9988776655443322)
+	packet := make([]byte, chacha20.UDPOverhead)
+	binary.BigEndian.PutUint64(packet[:chacha20.UDPRouteIDSize], 0x9988776655443322)
 
 	_, _, err := c.Decrypt(packet)
 	if !errors.Is(err, ErrUnknownRouteID) {

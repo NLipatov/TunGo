@@ -26,7 +26,7 @@ func TestIKHandshake_CookieBoundToTransportAddress(t *testing.T) {
 		t.Run(endpoint, func(t *testing.T) {
 			peer := netip.MustParseAddrPort(endpoint)
 			raw := &cookieCaptureConn{peer: net.TCPAddrFromAddrPort(peer)}
-			framed, err := tcptransport.NewFramedConn(tcptransport.WithReadDeadline(raw, time.Second), 2048)
+			framed, err := tcptransport.NewFramedConn(tcptransport.WithReadDeadline(raw, time.Second), testFrameCap)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -75,26 +75,29 @@ func checkTransportCookie(t *testing.T, conn HandshakeTransport, wantIP netip.Ad
 	}
 	load := NewLoadMonitor(1)
 	load.handshakesPerSecond.Store(2)
-	handshake := &IKHandshake{serverPubKey: bytes.Repeat([]byte{1}, 32), cookieManager: manager, loadMonitor: load}
-	message := make([]byte, MinTotalSize)
-	if err := handshake.enforceCookieIfNeeded(conn, message); !errors.Is(err, ErrCookieRequired) {
+	handshake := &IKHandshake{serverX25519PubKey: bytes.Repeat([]byte{1}, 32), cookieManager: manager, loadMonitor: load}
+	env, err := unsealMsg1(sealMsg1(testNoiseMsg(), handshake.serverX25519PubKey, nil, NoiseIK), handshake.serverX25519PubKey, NoiseIK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := handshake.enforceCookieIfNeeded(conn, conn.RemoteAddr(), env.msg1, env.mac1, env.mac2, env.pattern); !errors.Is(err, ErrCookieRequired) {
 		t.Fatalf("cookie challenge result = %v", err)
 	}
-	cookie, err := DecryptCookieReply(readReply(), ExtractClientEphemeral(message), handshake.serverPubKey)
+	cookie, err := DecryptCookieReply(readReply(), ExtractClientEphemeral(env.msg1), handshake.serverX25519PubKey, NoiseIK)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !manager.ValidateCookie(wantIP, cookie) {
+	if !acceptsCookie(manager, wantIP, cookie) {
 		t.Fatalf("cookie not bound to %s", wantIP)
 	}
-	if manager.ValidateCookie(netip.MustParseAddr("203.0.113.99"), cookie) {
+	if acceptsCookie(manager, netip.MustParseAddr("203.0.113.99"), cookie) {
 		t.Fatal("cookie accepted for unrelated IP")
 	}
-	validMessage, err := AppendMACs(make([]byte, MinMsg1Size), handshake.serverPubKey, cookie)
+	retry, err := unsealMsg1(sealMsg1(testNoiseMsg(), handshake.serverX25519PubKey, cookie, NoiseIK), handshake.serverX25519PubKey, NoiseIK)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := handshake.enforceCookieIfNeeded(conn, validMessage); err != nil {
+	if err := handshake.enforceCookieIfNeeded(conn, conn.RemoteAddr(), retry.msg1, retry.mac1, retry.mac2, retry.pattern); err != nil {
 		t.Fatalf("valid cookie retry rejected: %v", err)
 	}
 }

@@ -7,8 +7,10 @@ import (
 	"net/netip"
 	"time"
 
+	"tungo/internal/client/control"
 	"tungo/internal/client/packetsender"
 	"tungo/internal/protocol/chacha20"
+	"tungo/internal/transport/fragment"
 	udptransport "tungo/internal/transport/udp"
 )
 
@@ -18,7 +20,9 @@ type sender interface {
 
 type rekeySession interface {
 	rekeyInitiator
-	transportRekey
+	ObservePeerEpoch(epoch uint16)
+	ActivateSendEpoch(epoch uint16)
+	HandleRekeyAck(epoch uint16, plaindata []byte) (ok bool, err error)
 }
 
 // Client moves packets between a TUN device and a UDP transport.
@@ -41,11 +45,13 @@ func New(
 	crypto chacha20.Crypto,
 	rekey rekeySession,
 	allowedSources map[netip.Addr]struct{},
+	mtu int,
 ) *Client {
-	udpTransport := udptransport.NewClientConn(conn, writeDeadline)
+	udpTransport := udptransport.NewClientConn(conn, writeDeadline, mtu)
 	outbound := packetsender.New(udpTransport, crypto)
-	tunHandler := newTunHandler(ctx, tun, outbound, rekey, allowedSources)
-	transportHandler := newTransportHandler(ctx, udpTransport, tun, crypto, rekey, outbound)
+	tunHandler := newTunHandler(ctx, tun, outbound, rekey, allowedSources, mtu)
+	serviceHandler := control.NewHandler(&fragment.Assembler{}, rekey)
+	transportHandler := newTransportHandler(ctx, udpTransport, tun, crypto, outbound, rekey, serviceHandler, mtu)
 
 	return &Client{
 		ctx:       ctx,

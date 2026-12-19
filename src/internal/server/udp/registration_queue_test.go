@@ -191,7 +191,8 @@ func TestRegistrationQueue_Table(t *testing.T) {
 					wg.Add(1)
 					go func(i int) {
 						defer wg.Done()
-						q.enqueue([]byte{byte(i + 1)})
+						// 0x10+i: whole packets, never the fragment tag.
+						q.enqueue([]byte{byte(0x10 + i)})
 					}(i)
 				}
 

@@ -15,8 +15,6 @@ import (
 
 	"tungo/internal/config/settings"
 	"tungo/internal/protocol/chacha20"
-	"tungo/internal/protocol/keys"
-	"tungo/internal/protocol/noise"
 	transport "tungo/internal/transport/tcp"
 )
 
@@ -50,15 +48,6 @@ func TestRunSessionEstablishedTunnelCleanup(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = listener.Close() })
-			deriver := &keys.DefaultKeyDeriver{}
-			serverPublic, serverPrivate, err := deriver.GenerateX25519KeyPair()
-			if err != nil {
-				t.Fatal(err)
-			}
-			clientPublic, clientPrivate, err := deriver.GenerateX25519KeyPair()
-			if err != nil {
-				t.Fatal(err)
-			}
 			client := newTestClient(t)
 			configuration := clientTestConfiguration()
 			// Keep the name distinct from configured interfaces and other test processes.
@@ -68,16 +57,12 @@ func TestRunSessionEstablishedTunnelCleanup(t *testing.T) {
 			}
 			configuration.TCPSettings.TunName = tunName
 			configuration.TCPSettings.Port = listener.Addr().(*net.TCPAddr).Port
-			configuration.ClientPublicKey = clientPublic
-			configuration.ClientPrivateKey = clientPrivate[:]
-			configuration.X25519PublicKey = serverPublic
+			handshake := testKEMIdentity(t, &configuration)
 			importClientConfiguration(t, client.configurations, "server", configuration)
 			if err := client.configurations.Activate("server"); err != nil {
 				t.Fatal(err)
 			}
 
-			handshake := noise.NewIKHandshakeServer(serverPublic, serverPrivate[:],
-				newTestAllowedPeers([]testPeer{{PublicKey: clientPublic, Enabled: true, ClientID: 1}}), nil, nil)
 			type handshakeResult struct {
 				conn *net.TCPConn
 				err  error
@@ -93,7 +78,7 @@ func TestRunSessionEstablishedTunnelCleanup(t *testing.T) {
 				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 				framed, err := transport.NewFramedConn(conn, settings.DefaultEthernetMTU+chacha20.TCPOverhead)
 				if err == nil {
-					_, err = handshake.ServerSideHandshake(framed)
+					_, err = handshake.ServerSideHandshake(serverHandshakeConn(framed))
 				}
 				established <- handshakeResult{conn: conn.(*net.TCPConn), err: err}
 			}()

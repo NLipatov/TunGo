@@ -12,22 +12,17 @@ import (
 )
 
 type Configuration struct {
-	ClientID        int               `json:"ClientID"`
-	TCPSettings     settings.Settings `json:"TCPSettings"`
-	UDPSettings     settings.Settings `json:"UDPSettings"`
-	WSSettings      settings.Settings `json:"WSSettings"`
-	X25519PublicKey []byte            `json:"X25519PublicKey"`
-	Protocol        settings.Protocol `json:"Protocol"`
-
-	// Client identity for Noise IK handshake.
-	// ClientPublicKey MUST match the PublicKey in server's AllowedPeers entry.
-	ClientPublicKey []byte `json:"ClientPublicKey"`
-
-	// ClientPrivateKey is the client's X25519 static private key (32 bytes).
-	// MUST derive ClientPublicKey when processed with X25519.
-	ClientPrivateKey []byte   `json:"ClientPrivateKey"`
-	TunnelRoutesV4   []string `json:"TunnelRoutesV4"`
-	TunnelRoutesV6   []string `json:"TunnelRoutesV6"`
+	ClientID              int               `json:"ClientID"`
+	TCPSettings           settings.Settings `json:"TCPSettings"`
+	UDPSettings           settings.Settings `json:"UDPSettings"`
+	WSSettings            settings.Settings `json:"WSSettings"`
+	ServerMLKEMPublicKey  []byte            `json:"ServerMLKEMPublicKey"`
+	ClientMLKEMPublicKey  []byte            `json:"ClientMLKEMPublicKey"`
+	ClientMLKEMPrivateKey []byte            `json:"ClientMLKEMPrivateKey"`
+	PresharedKey          []byte            `json:"PresharedKey"`
+	Protocol              settings.Protocol `json:"Protocol"`
+	TunnelRoutesV4        []string          `json:"TunnelRoutesV4"`
+	TunnelRoutesV6        []string          `json:"TunnelRoutesV6"`
 }
 
 func (c *Configuration) applyDefaults() error {

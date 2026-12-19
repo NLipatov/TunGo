@@ -7,11 +7,13 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"tungo/internal/client/control"
 	"tungo/internal/config/settings"
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/chacha20/rekey"
-	"tungo/internal/protocol/keys"
+	tunnelrekey "tungo/internal/protocol/rekey"
 	"tungo/internal/protocol/servicepacket"
+	"tungo/internal/transport/fragment"
 
 	"golang.org/x/crypto/chacha20poly1305"
 )
@@ -71,6 +73,26 @@ func (r testTransportRekey) ObservePeerEpoch(epoch uint16) {
 	}
 }
 
+// MaybeBuildRekeyInit never starts a rekey: transport tests drive only the
+// receive path.
+func (testTransportRekey) MaybeBuildRekeyInit(time.Time, []byte) ([]byte, bool, error) {
+	return nil, false, nil
+}
+
+// newTestTransportHandlerWith wires a transport handler with the service
+// handler the client builds, over rekey.
+func newTestTransportHandlerWith(
+	ctx context.Context,
+	reader io.Reader,
+	writer io.Writer,
+	crypto chacha20.Crypto,
+	egress sender,
+	rekey rekeySession,
+	mtu int,
+) *transportHandler {
+	return newTransportHandler(ctx, reader, writer, crypto, egress, rekey, control.NewHandler(&fragment.Assembler{}, rekey), mtu)
+}
+
 func (r testTransportRekey) HandleRekeyAck(epoch uint16, packet []byte) (bool, error) {
 	if r.ack == nil {
 		return false, nil
@@ -87,11 +109,17 @@ func newTestTransportHandler(
 	ack testRekeyAckHandler,
 	egress sender,
 ) *transportHandler {
-	if epoch == nil && ack == nil {
-		return newTransportHandler(ctx, reader, writer, crypto, nil, egress)
+	if egress == nil {
+		egress = discardEgress{}
 	}
-	return newTransportHandler(ctx, reader, writer, crypto, testTransportRekey{epoch: epoch, ack: ack}, egress)
+	// The rekey session is a required dependency; the fake ignores whatever a test leaves unset.
+	return newTestTransportHandlerWith(ctx, reader, writer, crypto, egress, testTransportRekey{epoch: epoch, ack: ack}, settings.DefaultEthernetMTU)
 }
+
+// discardEgress is a sender for tests that do not inspect outgoing packets.
+type discardEgress struct{}
+
+func (discardEgress) Send([]byte) error { return nil }
 
 type dummyEpochManager struct {
 	epoch uint16
@@ -238,18 +266,36 @@ func TestTransportHandler_Happy_ThenEOF(t *testing.T) {
 	}
 }
 
-func TestTransportHandler_RekeyAck_Handled(t *testing.T) {
-	for _, kind := range []servicepacket.HeaderType{servicepacket.RekeyAck, servicepacket.RekeyAckV2} {
-		name := "v1"
-		if kind == servicepacket.RekeyAckV2 {
-			name = "v2"
-		}
-		t.Run(name, func(t *testing.T) {
-			ackPayload := make([]byte, testRekeyPacketLen)
-			_ = servicepacket.Encode(kind, ackPayload)
-			cipher := make([]byte, chacha20poly1305.Overhead+len(ackPayload))
+func testServicePacket(kind servicepacket.HeaderType) []byte {
+	packet := make([]byte, testRekeyPacketLen)
+	_, _ = servicepacket.Put(packet, kind, nil)
+	return packet
+}
+
+// Service frames are consumed by the control plane and never reach TUN; only
+// RekeyAckV3 is applied. A regular IP packet is the control case.
+func TestTransportHandler_ServiceFramesNeverReachTUN(t *testing.T) {
+	ipv4 := make([]byte, 20)
+	ipv4[0] = 0x45
+
+	for _, tc := range []struct {
+		name      string
+		payload   []byte
+		ackCalls  int
+		tunWrites int
+	}{
+		{"v3 ack is applied", testServicePacket(servicepacket.RekeyAckV3), 1, 0},
+		{"legacy v1 ack is dropped", testServicePacket(servicepacket.RekeyAck), 0, 0},
+		{"legacy v2 ack is dropped", testServicePacket(servicepacket.RekeyAckV2), 0, 0},
+		{"pong is dropped", testServicePacket(servicepacket.Pong), 0, 0},
+		{"unknown service type is dropped", testServicePacket(servicepacket.HeaderType(0xEE)), 0, 0},
+		{"ip packet goes to TUN", ipv4, 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cipher := make([]byte, chacha20poly1305.Overhead+len(tc.payload))
 			ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
 			rekeyAck := &TransportHandlerMockRekeyAck{}
+			tun := &TransportHandlerMockWriter{}
 			h := newTestTransportHandler(context.Background(),
 				rdr(
 					struct {
@@ -261,14 +307,17 @@ func TestTransportHandler_RekeyAck_Handled(t *testing.T) {
 						err  error
 					}{nil, io.EOF},
 				),
-				io.Discard,
-				&TransportHandlerMockCrypto{decOut: ackPayload}, ctrl, rekeyAck, nil)
+				tun,
+				&TransportHandlerMockCrypto{decOut: tc.payload}, ctrl, rekeyAck, nil)
 
 			if err := h.HandleTransport(); err != io.EOF {
-				t.Fatalf("want io.EOF after rekey ack, got %v", err)
+				t.Fatalf("want io.EOF, got %v", err)
 			}
-			if rekeyAck.calls != 1 {
-				t.Fatalf("rekey ack calls=%d, want 1", rekeyAck.calls)
+			if rekeyAck.calls != tc.ackCalls {
+				t.Fatalf("rekey ack calls=%d, want %d", rekeyAck.calls, tc.ackCalls)
+			}
+			if tun.writes != tc.tunWrites {
+				t.Fatalf("TUN writes=%d, want %d", tun.writes, tc.tunWrites)
 			}
 		})
 	}
@@ -276,7 +325,7 @@ func TestTransportHandler_RekeyAck_Handled(t *testing.T) {
 
 func TestTransportHandler_RekeyAck_NilHandler(t *testing.T) {
 	ackPayload := make([]byte, testRekeyPacketLen)
-	_ = servicepacket.Encode(servicepacket.RekeyAck, ackPayload)
+	_, _ = servicepacket.Put(ackPayload, servicepacket.RekeyAckV3, nil)
 
 	cipher := make([]byte, chacha20poly1305.Overhead+len(ackPayload))
 
@@ -324,7 +373,7 @@ func TestTransportHandler_TCPDecryptErrorAfterCancel(t *testing.T) {
 
 func TestTransportHandler_EpochExhausted_ReturnsError(t *testing.T) {
 	epochPayload := make([]byte, 3)
-	_ = servicepacket.Encode(servicepacket.EpochExhausted, epochPayload)
+	_, _ = servicepacket.Put(epochPayload, servicepacket.EpochExhausted, nil)
 
 	cipher := make([]byte, chacha20poly1305.Overhead+len(epochPayload))
 
@@ -338,21 +387,14 @@ func TestTransportHandler_EpochExhausted_ReturnsError(t *testing.T) {
 		&TransportHandlerMockCrypto{decOut: epochPayload}, ctrl, nil, nil)
 
 	err := h.HandleTransport()
-	if !errors.Is(err, errEpochExhausted) {
+	if !errors.Is(err, chacha20.ErrEpochExhausted) {
 		t.Fatalf("want ErrEpochExhausted, got %v", err)
 	}
 }
 
 func TestTransportHandler_HandleRekeyAck_EpochExhausted(t *testing.T) {
-	keyDeriver := &keys.DefaultKeyDeriver{}
-	serverPub, _, err := keyDeriver.GenerateX25519KeyPair()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	ackPayload := make([]byte, testRekeyPacketLen)
-	_ = servicepacket.Encode(servicepacket.RekeyAck, ackPayload)
-	copy(ackPayload[3:], serverPub)
+	ackPayload := make([]byte, servicepacket.HeaderLen+len("noise-msg2"))
+	_, _ = servicepacket.Put(ackPayload, servicepacket.RekeyAckV3, []byte("noise-msg2"))
 
 	cipher := make([]byte, chacha20poly1305.Overhead+len(ackPayload))
 
@@ -374,8 +416,9 @@ func TestTransportHandler_HandleRekeyAck_EpochExhausted(t *testing.T) {
 
 		nil)
 
-	err = h.HandleTransport()
-	if !errors.Is(err, errEpochExhausted) {
+	// Applying the ack hits epoch exhaustion: the error ends the session as is.
+	err := h.HandleTransport()
+	if !errors.Is(err, chacha20.ErrEpochExhausted) {
 		t.Fatalf("want ErrEpochExhausted on epoch exhaustion, got %v", err)
 	}
 }
@@ -441,15 +484,41 @@ func TestTransportHandler_NewTransportHandler_InitializesRecvTime(t *testing.T) 
 	}
 }
 
-func TestTransportHandler_HandleRekeyAck_ErrorDoesNotBubble(t *testing.T) {
+// A failed ack means client and server epochs diverged: the server already
+// staged the epoch, the client cannot install it. The transport ends the
+// session and the client reconnects with a fresh handshake.
+func TestTransportHandler_FailedRekeyFinishEndsSession(t *testing.T) {
+	finishErr := errors.New("finish rekey failed")
 	ctrl := rekey.NewStateMachine(dummyEpochManager{}, make([]byte, 32), make([]byte, 32))
-	h := newTestTransportHandler(context.Background(), rdr(), io.Discard, &TransportHandlerMockCrypto{}, ctrl, nil, nil)
-	impl := h
+	coordinator := tunnelrekey.NewClientRekeyCoordinator(
+		ctrl, time.Millisecond, time.Now().Add(-time.Second), &fakeRekeyInitiator{finishErr: finishErr},
+	)
+	if _, ok, err := coordinator.MaybeBuildRekeyInit(time.Now(), make([]byte, testRekeyPacketLen)); err != nil || !ok {
+		t.Fatalf("seed pending rekey: ok=%v err=%v", ok, err)
+	}
 
-	shortAck := make([]byte, 3)
-	_ = servicepacket.Encode(servicepacket.RekeyAck, shortAck)
-	if err := impl.handleRekeyAck(0, shortAck); err != nil {
-		t.Fatalf("expected nil on ack install/apply error, got %v", err)
+	ack := testServicePacket(servicepacket.RekeyAckV3)
+	cipher := make([]byte, chacha20poly1305.Overhead+len(ack))
+	tun := &TransportHandlerMockWriter{}
+	h := newTestTransportHandler(context.Background(),
+		rdr(
+			struct {
+				data []byte
+				err  error
+			}{cipher, nil},
+			struct {
+				data []byte
+				err  error
+			}{cipher, nil},
+		),
+		tun,
+		&TransportHandlerMockCrypto{decOut: ack}, ctrl, coordinator, nil)
+
+	if err := h.HandleTransport(); !errors.Is(err, finishErr) {
+		t.Fatalf("want the failed finish to end the session, got %v", err)
+	}
+	if tun.writes != 0 {
+		t.Fatalf("failed ack must not reach TUN, got %d writes", tun.writes)
 	}
 }
 
@@ -544,7 +613,7 @@ func TestTransportHandler_ReadError_ContextCanceledDuringRead(t *testing.T) {
 
 func TestTransportHandler_Pong_Consumed(t *testing.T) {
 	pongPayload := make([]byte, 3)
-	_ = servicepacket.Encode(servicepacket.Pong, pongPayload)
+	_, _ = servicepacket.Put(pongPayload, servicepacket.Pong, nil)
 
 	cipher := make([]byte, chacha20poly1305.Overhead+len(pongPayload))
 
@@ -566,5 +635,43 @@ func TestTransportHandler_Pong_Consumed(t *testing.T) {
 	// Pong is consumed silently; handler continues to next read which is EOF.
 	if err := h.HandleTransport(); err != io.EOF {
 		t.Fatalf("want io.EOF after Pong, got %v", err)
+	}
+}
+
+// transportDecryptRecorder records the frame sizes passed to Decrypt.
+type transportDecryptRecorder struct {
+	TransportHandlerMockCrypto
+	sizes []int
+}
+
+func (m *transportDecryptRecorder) Decrypt(frame []byte) ([]byte, uint16, error) {
+	m.sizes = append(m.sizes, len(frame))
+	return m.TransportHandlerMockCrypto.Decrypt(frame)
+}
+
+// A full-size frame for the configured MTU reaches Decrypt whole: the read
+// buffer follows the MTU instead of a fixed constant.
+func TestTransportHandler_FullSizeFrameFollowsMTU(t *testing.T) {
+	const mtu = settings.MaximumMTU
+	frame := make([]byte, mtu+chacha20.TCPOverhead)
+	crypto := &transportDecryptRecorder{TransportHandlerMockCrypto: TransportHandlerMockCrypto{decOut: []byte{9}}}
+	h := newTestTransportHandlerWith(context.Background(),
+		rdr(
+			struct {
+				data []byte
+				err  error
+			}{frame, nil},
+			struct {
+				data []byte
+				err  error
+			}{nil, io.EOF},
+		),
+		&TransportHandlerMockWriter{}, crypto, discardEgress{}, testTransportRekey{}, mtu)
+
+	if err := h.HandleTransport(); err != io.EOF {
+		t.Fatalf("want io.EOF, got %v", err)
+	}
+	if len(crypto.sizes) != 1 || crypto.sizes[0] != len(frame) {
+		t.Fatalf("decrypted frame sizes = %v, want [%d]", crypto.sizes, len(frame))
 	}
 }

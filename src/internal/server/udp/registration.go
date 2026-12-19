@@ -7,9 +7,9 @@ import (
 	"net"
 	"net/netip"
 	"sync"
-	"time"
 
 	"tungo/internal/config/addressing"
+	"tungo/internal/config/settings"
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/noise"
 	"tungo/internal/protocol/rekey"
@@ -20,16 +20,12 @@ import (
 type handshake interface {
 	chacha20.KeyMaterial
 	ServerSideHandshake(noise.HandshakeTransport) (int, error)
-}
-
-type authenticatedHandshake interface {
 	ClientPubKey() []byte
-	AllowedIPs() []netip.Prefix
+	rekeyHandshake
 }
 
-type rekeyV2Handshake interface {
-	Supports(noise.Capability) bool
-	RespondRekeyV2(prologue, msg1 []byte) (msg2, c2s, s2c []byte, err error)
+type rekeyHandshake interface {
+	RespondRekey(prologue, msg1 []byte, pattern noise.HandshakePattern) (msg2, c2s, s2c []byte, err error)
 }
 
 type epochController interface {
@@ -46,9 +42,6 @@ type newCrypto func(chacha20.KeyMaterial, bool) (chacha20.Crypto, epochControlle
 
 const (
 	registrationQueueCapacity = 16
-	// handshakeTimeout bounds how long we keep a registration goroutine alive
-	// in case the client stalls or disappears.
-	handshakeTimeout = 10 * time.Second
 	// maxConcurrentRegistrations limits the number of simultaneous handshakes
 	// to prevent memory exhaustion from spoofed source addresses.
 	maxConcurrentRegistrations = 1000
@@ -67,7 +60,7 @@ type registrar struct {
 	ctx context.Context
 
 	listenerConn *net.UDPConn
-	sessionRepo  udpRegistrationRepo
+	sessionRepo  *session.Repository
 
 	newHandshake newHandshake
 	newCrypto    newCrypto
@@ -77,18 +70,14 @@ type registrar struct {
 
 	mu            sync.Mutex
 	registrations map[registrationKey]*registrationQueue
-}
-
-type udpRegistrationRepo interface {
-	Add(*session.Peer)
-	Delete(*session.Peer)
-	GetByInternalAddrPort(netip.Addr) (*session.Peer, error)
+	ringBuffer    []*registrationQueue
+	ringBufferCur int
 }
 
 func newRegistrar(
 	ctx context.Context,
 	listenerConn *net.UDPConn,
-	sessionRepo udpRegistrationRepo,
+	sessionRepo *session.Repository,
 	newHandshake newHandshake,
 	newCrypto newCrypto,
 	interfaceSubnet netip.Prefix,
@@ -103,16 +92,12 @@ func newRegistrar(
 		interfaceSubnet: interfaceSubnet,
 		ipv6Subnet:      ipv6Subnet,
 		registrations:   make(map[registrationKey]*registrationQueue),
+		ringBuffer:      make([]*registrationQueue, maxConcurrentRegistrations),
 	}
 }
 
 func (r *registrar) enqueuePacket(key registrationKey, packet []byte) {
 	q, isNew := r.getOrCreateRegistrationQueue(key)
-	if q == nil {
-		// At registration capacity - silently drop to prevent DoS amplification.
-		// Legitimate clients will retry; attackers waste resources.
-		return
-	}
 	q.enqueue(packet)
 	if isNew {
 		go r.registerClient(key, q)
@@ -125,9 +110,10 @@ func (r *registrar) closeAll() {
 	for _, q := range r.registrations {
 		queues = append(queues, q)
 	}
-	r.registrations = make(map[registrationKey]*registrationQueue)
+	clear(r.registrations)
+	clear(r.ringBuffer)
+	r.ringBufferCur = 0
 	r.mu.Unlock()
-
 	for _, q := range queues {
 		q.Close()
 	}
@@ -136,42 +122,34 @@ func (r *registrar) closeAll() {
 func (r *registrar) getOrCreateRegistrationQueue(key registrationKey) (*registrationQueue, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-
 	if q, ok := r.registrations[key]; ok {
 		return q, false
 	}
-
-	// Enforce maximum concurrent registrations to prevent memory exhaustion
-	// from spoofed source addresses.
-	if len(r.registrations) >= maxConcurrentRegistrations {
-		// At capacity - reject new registration attempts.
-		// Return nil queue; caller must handle gracefully.
-		return nil, false
-	}
-
 	q := newRegistrationQueue(registrationQueueCapacity)
 	r.registrations[key] = q
+	if r.ringBuffer[r.ringBufferCur] != nil {
+		r.ringBuffer[r.ringBufferCur].Close()
+	}
+	r.ringBuffer[r.ringBufferCur] = q
+	r.ringBufferCur = (r.ringBufferCur + 1) % len(r.ringBuffer)
 	return q, true
 }
 
-func (r *registrar) removeRegistrationQueue(key registrationKey) {
+func (r *registrar) removeRegistrationQueue(key registrationKey, queue *registrationQueue) {
 	r.mu.Lock()
 	q, ok := r.registrations[key]
-	if ok {
+	if ok && q == queue {
+		q.Close()
 		delete(r.registrations, key)
 	}
 	r.mu.Unlock()
-
-	if ok {
-		q.Close()
-	}
 }
 
 func (r *registrar) registerClient(key registrationKey, queue *registrationQueue) {
-	defer r.removeRegistrationQueue(key)
+	defer r.removeRegistrationQueue(key, queue)
 	clientAddrPort := key.clientAddrPort
 
-	ctx, cancel := context.WithTimeout(r.ctx, handshakeTimeout)
+	ctx, cancel := context.WithTimeout(r.ctx, settings.HandshakeTimeBudget)
 	defer cancel()
 
 	go func() {
@@ -193,40 +171,32 @@ func (r *registrar) registerClient(key registrationKey, queue *registrationQueue
 			break
 		}
 		if errors.Is(handshakeErr, noise.ErrCookieRequired) && attempt == 0 {
-			slog.Warn("UDP cookie sent, awaiting retry", "client", clientAddrPort.Addr().AsSlice())
+			slog.Warn("UDP cookie sent, awaiting retry", "client", clientAddrPort.Addr().Unmap())
 			continue
 		}
-		slog.Warn("UDP host failed registration", "client", clientAddrPort.Addr().AsSlice(), "err", handshakeErr)
+		slog.Warn("UDP host failed registration", "client", clientAddrPort.Addr().Unmap(), "err", handshakeErr)
 		return
 	}
 
 	internalIP, allocErr := addressing.AllocateClientIP(r.interfaceSubnet, clientID)
 	if allocErr != nil {
-		slog.Error("UDP host IP allocation failed", "client", clientAddrPort.Addr().AsSlice(), "err", allocErr)
+		slog.Error("UDP host IP allocation failed", "client", clientAddrPort.Addr().Unmap(), "err", allocErr)
 		return
 	}
 
 	cryptoSession, epochController, err := r.newCrypto(h, true)
 	if err != nil {
-		slog.Error("failed to init UDP crypto session", "client", clientAddrPort.Addr().AsSlice(), "err", err)
+		slog.Error("failed to init UDP crypto session", "client", clientAddrPort.Addr().Unmap(), "err", err)
 		return
 	}
 	var rekeyCoordinator *rekey.ServerRekeyCoordinator
 	if epochController != nil {
-		var rehandshake rekeyV2Handshake
-		if capable, ok := h.(rekeyV2Handshake); ok && capable.Supports(noise.CapabilityRekeyV2) {
-			rehandshake = capable
-		}
-		rekeyCoordinator = rekey.NewServerRekeyCoordinator(epochController, rehandshake)
+		rekeyCoordinator = rekey.NewServerRekeyCoordinator(epochController, h)
 	}
 
 	// Extract authentication info from IK handshake result if available
-	var clientPubKey []byte
 	var allowedIPs []netip.Prefix
-	if authenticated, ok := h.(authenticatedHandshake); ok {
-		clientPubKey = authenticated.ClientPubKey()
-		allowedIPs = authenticated.AllowedIPs()
-	}
+	clientPubKey := h.ClientPubKey()
 
 	// Add IPv6 address to allowedIPs for dual-stack support
 	if r.ipv6Subnet.IsValid() {
@@ -236,16 +206,9 @@ func (r *registrar) registerClient(key registrationKey, queue *registrationQueue
 		}
 	}
 
-	// Evict stale session for the same internal IP (e.g. client reconnect after NAT rebinding).
-	existingPeer, getErr := r.sessionRepo.GetByInternalAddrPort(internalIP)
-	if getErr == nil {
-		r.sessionRepo.Delete(existingPeer)
-		slog.Info("UDP replacing existing session", "internal_ip", internalIP)
-	}
-
 	peer := session.NewPeerWithAuth(
 		cryptoSession, rekeyCoordinator, internalIP, clientAddrPort, clientPubKey, allowedIPs, newPeerSender(regTransport, cryptoSession),
 	)
-	r.sessionRepo.Add(peer)
+	r.sessionRepo.Stage(peer)
 	slog.Info("UDP client registered", "client", clientAddrPort.Addr(), "internal_ip", internalIP)
 }

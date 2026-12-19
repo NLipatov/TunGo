@@ -41,9 +41,10 @@ func validClientConfiguration() clientconfig.Configuration {
 			Encryption:  settings.ChaCha20Poly1305,
 			DialTimeout: settings.HumanReadableDuration(5 * time.Second),
 		},
-		ClientPublicKey:  make([]byte, 32),
-		ClientPrivateKey: make([]byte, 32),
-		X25519PublicKey:  make([]byte, 32),
+		ServerMLKEMPublicKey:  make([]byte, 1568),
+		ClientMLKEMPublicKey:  make([]byte, 1568),
+		ClientMLKEMPrivateKey: make([]byte, 64),
+		PresharedKey:          make([]byte, 32),
 	}
 }
 

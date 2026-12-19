@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"tungo/internal/config/settings"
+	"tungo/internal/protocol"
 )
 
 func validTestConfiguration() Configuration {
@@ -27,10 +28,11 @@ func validTestConfiguration() Configuration {
 			},
 			Protocol: settings.UDP,
 		},
-		X25519PublicKey:  make([]byte, 32),
-		ClientPublicKey:  make([]byte, 32),
-		ClientPrivateKey: make([]byte, 32),
-		Protocol:         settings.UDP,
+		ServerMLKEMPublicKey:  make([]byte, protocol.MLKEM1024PublicKeyLength),
+		ClientMLKEMPublicKey:  make([]byte, protocol.MLKEM1024PublicKeyLength),
+		ClientMLKEMPrivateKey: make([]byte, protocol.MLKEM1024PrivateKeyLength),
+		PresharedKey:          make([]byte, protocol.PresharedKeyLength),
+		Protocol:              settings.UDP,
 	}
 }
 

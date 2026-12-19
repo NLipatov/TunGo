@@ -1,6 +1,7 @@
 package servicepacket
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"testing"
@@ -11,6 +12,7 @@ func TestParse(t *testing.T) {
 		name     string
 		packet   []byte
 		wantType HeaderType
+		wantBody []byte
 		wantOK   bool
 	}{
 		{name: "empty", packet: nil},
@@ -21,49 +23,89 @@ func TestParse(t *testing.T) {
 			name:     "header without body",
 			packet:   []byte{Prefix, VersionV1, byte(Ping)},
 			wantType: Ping,
+			wantBody: []byte{},
 			wantOK:   true,
 		},
 		{
 			name:     "header with arbitrary body",
-			packet:   append([]byte{Prefix, VersionV1, byte(RekeyInit)}, make([]byte, 256)...),
+			packet:   append([]byte{Prefix, VersionV1, byte(RekeyInit)}, 1, 2, 3),
 			wantType: RekeyInit,
+			wantBody: []byte{1, 2, 3},
 			wantOK:   true,
 		},
 		{
 			name:     "unknown type is a valid v1 header",
 			packet:   []byte{Prefix, VersionV1, 0xFF},
 			wantType: HeaderType(0xFF),
+			wantBody: []byte{},
 			wantOK:   true,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			gotType, gotOK := Parse(tt.packet)
-			if gotType != tt.wantType || gotOK != tt.wantOK {
-				t.Fatalf("Parse() = (%v, %v), want (%v, %v)", gotType, gotOK, tt.wantType, tt.wantOK)
+			gotType, gotBody, gotOK := Parse(tt.packet)
+			if gotType != tt.wantType || gotOK != tt.wantOK || !bytes.Equal(gotBody, tt.wantBody) {
+				t.Fatalf("Parse() = (%v, %v, %v), want (%v, %v, %v)",
+					gotType, gotBody, gotOK, tt.wantType, tt.wantBody, tt.wantOK)
 			}
 		})
 	}
 }
 
-func TestEncode(t *testing.T) {
-	body := []byte{1, 2, 3, 4}
-	packet := append(make([]byte, 3), body...)
+// The body returned by Parse is a view into the packet, not a copy.
+func TestParse_BodyAliasesPacket(t *testing.T) {
+	packet := []byte{Prefix, VersionV1, byte(Ping), 7}
+	_, body, _ := Parse(packet)
+	body[0] = 9
+	if packet[HeaderLen] != 9 {
+		t.Fatal("Parse body must alias the packet")
+	}
+}
 
-	if err := Encode(HeaderType(0xFF), packet); err != nil {
+func TestPut(t *testing.T) {
+	body := []byte{1, 2, 3, 4}
+	dst := make([]byte, HeaderLen+len(body)+5)
+
+	n, err := Put(dst, HeaderType(0xFF), body)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if packet[0] != Prefix || packet[1] != VersionV1 || packet[2] != 0xFF {
-		t.Fatalf("invalid encoded header: %v", packet[:3])
+	if n != HeaderLen+len(body) {
+		t.Fatalf("Put() = %d, want %d", n, HeaderLen+len(body))
 	}
-	if got := packet[3:]; string(got) != string(body) {
-		t.Fatalf("Encode changed body: got %v, want %v", got, body)
+	kind, got, ok := Parse(dst[:n])
+	if !ok || kind != 0xFF || !bytes.Equal(got, body) {
+		t.Fatalf("Parse(Put()) = (%v, %v, %v), want (0xFF, %v, true)", kind, got, ok, body)
+	}
+}
+
+func TestPut_EmptyBody(t *testing.T) {
+	dst := make([]byte, HeaderLen)
+	n, err := Put(dst, Ping, nil)
+	if err != nil || n != HeaderLen {
+		t.Fatalf("Put() = %d, %v, want %d, nil", n, err, HeaderLen)
+	}
+	if kind, _, ok := Parse(dst); !ok || kind != Ping {
+		t.Fatalf("Parse(Put()) = (%v, %v), want (Ping, true)", kind, ok)
+	}
+}
+
+// A short buffer is an error, never a truncated packet.
+func TestPut_ShortBuffer(t *testing.T) {
+	for _, size := range []int{0, HeaderLen - 1, HeaderLen, HeaderLen + 3} {
+		dst := make([]byte, size)
+		if _, err := Put(dst, RekeyInit, []byte{1, 2, 3, 4}); !errors.Is(err, io.ErrShortBuffer) {
+			t.Fatalf("size %d: Put() error = %v, want %v", size, err, io.ErrShortBuffer)
+		}
+		if !bytes.Equal(dst, make([]byte, size)) {
+			t.Fatalf("size %d: a failed Put must not write", size)
+		}
 	}
 }
 
 func TestEncodeShortBuffer(t *testing.T) {
-	if err := Encode(Ping, make([]byte, 2)); !errors.Is(err, io.ErrShortBuffer) {
-		t.Fatalf("Encode() error = %v, want %v", err, io.ErrShortBuffer)
+	if err := encode(Ping, make([]byte, 2)); !errors.Is(err, io.ErrShortBuffer) {
+		t.Fatalf("encode() error = %v, want %v", err, io.ErrShortBuffer)
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"tungo/internal/config/settings"
+	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/chacha20/rekey"
 )
 
@@ -54,6 +55,7 @@ func TestNew_SendsTunPacketsOverUDPConn(t *testing.T) {
 		&tunhandlerTestRakeCrypto{prefix: []byte("e:")},
 		newTestRekeyCoordinator(ctrl),
 		map[netip.Addr]struct{}{vpnAddr: {}},
+		settings.DefaultMTU,
 	)
 
 	done := make(chan error, 1)
@@ -68,7 +70,7 @@ func TestNew_SendsTunPacketsOverUDPConn(t *testing.T) {
 		t.Fatalf("server Read() error = %v", err)
 	}
 	got := buf[:n]
-	if wantLen := len("e:") + udpPayloadOffset + len(packet); len(got) != wantLen ||
+	if wantLen := len("e:") + chacha20.UDPPayloadOffset + len(packet); len(got) != wantLen ||
 		!bytes.HasPrefix(got, []byte("e:")) || !bytes.HasSuffix(got, packet) {
 		t.Fatalf("server received %x, want encrypted header and payload %x", got, packet)
 	}
@@ -92,14 +94,16 @@ func newBlockingTestClient() (*Client, context.CancelFunc) {
 		nil,
 		nil,
 		nil,
+		settings.DefaultMTU,
 	)
-	transport := newTransportHandler(
+	transport := newTestTransportHandlerWith(
 		ctx,
 		&fakeReader{readFunc: blockedRead},
 		&fakeWriter{},
 		&thTestCrypto{},
-		nil,
-		nil,
+		discardEgress{},
+		testTransportRekey{},
+		settings.DefaultMTU,
 	)
 	return &Client{ctx: ctx, tun: tun, transport: transport}, cancel
 }

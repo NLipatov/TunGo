@@ -7,6 +7,7 @@ import (
 	"time"
 
 	serverconfig "tungo/internal/config/server"
+	"tungo/internal/protocol"
 
 	"github.com/fsnotify/fsnotify"
 )
@@ -126,10 +127,18 @@ func (w *configWatcher) loadCurrentState() map[string]peerAccessState {
 
 	peers := make(map[string]peerAccessState, len(conf.AllowedPeers))
 	for _, peer := range conf.AllowedPeers {
-		key := string(peer.PublicKey)
-		peers[key] = peerAccessState{
-			enabled:  peer.Enabled,
-			clientID: peer.ClientID,
+		if len(peer.MLKEMPublicKey) == protocol.MLKEM1024PublicKeyLength {
+			key := string(peer.MLKEMPublicKey)
+			peers[key] = peerAccessState{
+				enabled:  peer.Enabled,
+				clientID: peer.ClientID,
+			}
+		} else if len(peer.X25519PublicKey) == protocol.X25519PublicKeyLength {
+			key := string(peer.X25519PublicKey)
+			peers[key] = peerAccessState{
+				enabled:  peer.Enabled,
+				clientID: peer.ClientID,
+			}
 		}
 	}
 	return peers
@@ -146,12 +155,20 @@ func (w *configWatcher) checkAndRevoke(prevPeers map[string]peerAccessState) map
 	}
 
 	// Build current state map
-	currentPeers := make(map[string]peerAccessState, len(conf.AllowedPeers))
+	peers := make(map[string]peerAccessState, len(conf.AllowedPeers))
 	for _, peer := range conf.AllowedPeers {
-		key := string(peer.PublicKey)
-		currentPeers[key] = peerAccessState{
-			enabled:  peer.Enabled,
-			clientID: peer.ClientID,
+		if len(peer.MLKEMPublicKey) == protocol.MLKEM1024PublicKeyLength {
+			key := string(peer.MLKEMPublicKey)
+			peers[key] = peerAccessState{
+				enabled:  peer.Enabled,
+				clientID: peer.ClientID,
+			}
+		} else if len(peer.X25519PublicKey) == protocol.X25519PublicKeyLength {
+			key := string(peer.X25519PublicKey)
+			peers[key] = peerAccessState{
+				enabled:  peer.Enabled,
+				clientID: peer.ClientID,
+			}
 		}
 	}
 
@@ -162,10 +179,8 @@ func (w *configWatcher) checkAndRevoke(prevPeers map[string]peerAccessState) map
 		if !prevState.enabled {
 			continue // Was already disabled, nothing to revoke
 		}
-
-		currentState, exists := currentPeers[pubKeyStr]
+		currentState, exists := peers[pubKeyStr]
 		shouldRevoke := !exists || !currentState.enabled || currentState.clientID != prevState.clientID
-
 		if shouldRevoke {
 			pubKey := []byte(pubKeyStr)
 			count := w.runtime.RevokeByPubKey(pubKey)
@@ -178,9 +193,9 @@ func (w *configWatcher) checkAndRevoke(prevPeers map[string]peerAccessState) map
 	// Update runtime AllowedPeers map (enables new peers to connect without restart)
 	w.runtime.Update(conf.AllowedPeers)
 
-	if len(currentPeers) != len(prevPeers) {
-		slog.Info("ConfigWatcher AllowedPeers changed", "previous", len(prevPeers), "current", len(currentPeers))
+	if len(peers) != len(prevPeers) {
+		slog.Info("ConfigWatcher AllowedPeers changed", "previous", len(prevPeers), "current", len(peers))
 	}
 
-	return currentPeers
+	return peers
 }

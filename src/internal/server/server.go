@@ -18,6 +18,9 @@ import (
 	"tungo/internal/server/tcp"
 	"tungo/internal/server/udp"
 	"tungo/internal/trafficstats"
+	"tungo/internal/transport/fragment"
+	tcptransport "tungo/internal/transport/tcp"
+	udptransport "tungo/internal/transport/udp"
 	"tungo/internal/transport/ws"
 	servertun "tungo/internal/tun/server"
 
@@ -188,14 +191,20 @@ func (s *Server) newTCPTunnel(
 		ctx, tun, listener, sessionManager,
 		func() *noise.IKHandshake {
 			return noise.NewIKHandshakeServer(
+				s.configuration.MLKEMPublicKey,
+				s.configuration.MLKEMPrivateKey,
 				s.configuration.X25519PublicKey,
 				s.configuration.X25519PrivateKey,
 				s.allowedPeers,
 				s.cookieManager,
 				s.loadMonitor,
+				func(w io.Writer) io.Writer {
+					return fragment.NewWriter(w, tcptransport.FrameBudget(workerSettings.MTU))
+				},
 			)
 		},
 		workerSettings.IPv4Subnet, workerSettings.IPv6Subnet,
+		workerSettings.MTU,
 	)
 	return server, nil
 }
@@ -217,7 +226,7 @@ func (s *Server) newWSTunnel(
 		return nil, fmt.Errorf("failed to listen TCP: %w", tcpListenerErr)
 	}
 
-	wsListener, wsListenerErr := ws.NewListener(ctx, tcpListener)
+	wsListener, wsListenerErr := ws.NewListener(ctx, tcpListener, workerSettings.MTU)
 	if wsListenerErr != nil {
 		_ = tcpListener.Close()
 		return nil, fmt.Errorf("failed to listen WebSocket: %w", wsListenerErr)
@@ -230,14 +239,20 @@ func (s *Server) newWSTunnel(
 		ctx, tun, wsListener, sessionManager,
 		func() *noise.IKHandshake {
 			return noise.NewIKHandshakeServer(
+				s.configuration.MLKEMPublicKey,
+				s.configuration.MLKEMPrivateKey,
 				s.configuration.X25519PublicKey,
 				s.configuration.X25519PrivateKey,
 				s.allowedPeers,
 				s.cookieManager,
 				s.loadMonitor,
+				func(w io.Writer) io.Writer {
+					return fragment.NewWriter(w, tcptransport.FrameBudget(workerSettings.MTU))
+				},
 			)
 		},
 		workerSettings.IPv4Subnet, workerSettings.IPv6Subnet,
+		workerSettings.MTU,
 	)
 	return server, nil
 }
@@ -262,14 +277,20 @@ func (s *Server) newUDPTunnel(
 		ctx, tun, conn, sessionManager,
 		func() *noise.IKHandshake {
 			return noise.NewIKHandshakeServer(
+				s.configuration.MLKEMPublicKey,
+				s.configuration.MLKEMPrivateKey,
 				s.configuration.X25519PublicKey,
 				s.configuration.X25519PrivateKey,
 				s.allowedPeers,
 				s.cookieManager,
 				s.loadMonitor,
+				func(w io.Writer) io.Writer {
+					return fragment.NewWriter(w, udptransport.FragmentBudget(workerSettings.MTU))
+				},
 			)
 		},
 		workerSettings.IPv4Subnet, workerSettings.IPv6Subnet,
+		workerSettings.MTU,
 	)
 	if err != nil {
 		_ = conn.Close()

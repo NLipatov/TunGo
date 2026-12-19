@@ -121,7 +121,7 @@ func TestDialWebSocket_ProxyTLS(t *testing.T) {
 
 			establishCtx, establishCancel := context.WithCancel(ctx)
 			defer establishCancel()
-			conn, err := dialWS(establishCtx, ctx, "wss", "origin.test:443", "origin.test")
+			conn, err := dialWS(establishCtx, ctx, "wss", "origin.test:443", "origin.test", settings.DefaultEthernetMTU)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -372,7 +372,7 @@ func TestDialWS_ProxyCancellation(t *testing.T) {
 			roots := x509.NewCertPool()
 			roots.AddCert(root)
 			proxyTestTransport(t, proxyURL, roots)
-			conn, err := dialWS(ctx, t.Context(), "wss", "origin.test:443", "")
+			conn, err := dialWS(ctx, t.Context(), "wss", "origin.test:443", "", settings.DefaultEthernetMTU)
 			if conn != nil {
 				_ = conn.Close()
 			}
@@ -398,7 +398,7 @@ func TestDialWS_ProxyRejected(t *testing.T) {
 	proxyTestTransport(t, proxyURL, nil)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	conn, err := dialWS(ctx, ctx, "wss", "origin.test:443", "")
+	conn, err := dialWS(ctx, ctx, "wss", "origin.test:443", "", settings.DefaultEthernetMTU)
 	if conn != nil {
 		_ = conn.Close()
 	}
@@ -446,7 +446,7 @@ func TestDialWS_ProxyCertificates(t *testing.T) {
 					roots.AddCert(proxyRoot)
 				}
 				proxyTestTransport(t, proxyURL, roots)
-				conn, err := dialWS(ctx, ctx, "wss", "origin.test:443", "")
+				conn, err := dialWS(ctx, ctx, "wss", "origin.test:443", "", settings.DefaultEthernetMTU)
 				if conn != nil {
 					_ = conn.Close()
 				}
@@ -504,7 +504,7 @@ func TestDialWebSocket_ProxyBypass(t *testing.T) {
 		}
 		return nil, nil // Same contract as a NO_PROXY match.
 	}
-	conn, err := dialWS(ctx, ctx, "wss", target, "localhost")
+	conn, err := dialWS(ctx, ctx, "wss", target, "localhost", settings.DefaultEthernetMTU)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -776,7 +776,7 @@ func TestDialWS_RedirectKeepsProxy(t *testing.T) {
 			http.DefaultTransport.(*http.Transport).Proxy = func(r *http.Request) (*url.URL, error) {
 				return selectProxy(r.URL)
 			}
-			conn, err := dialWS(ctx, ctx, "wss", "origin.test:443", "")
+			conn, err := dialWS(ctx, ctx, "wss", "origin.test:443", "", settings.DefaultEthernetMTU)
 			if conn != nil {
 				_ = conn.Close()
 			}
@@ -813,7 +813,7 @@ func TestDialWS_IDNProxyLookup(t *testing.T) {
 			t.Cleanup(func() { net.DefaultResolver = previousResolver })
 			proxyURL := &url.URL{Scheme: scheme, Host: "прокси.test:3128"}
 			proxyTestTransport(t, proxyURL, nil)
-			conn, err := dialWS(ctx, ctx, "wss", "origin.test:443", "")
+			conn, err := dialWS(ctx, ctx, "wss", "origin.test:443", "", settings.DefaultEthernetMTU)
 			if conn != nil {
 				_ = conn.Close()
 			}

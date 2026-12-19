@@ -6,6 +6,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"tungo/internal/config/settings"
 )
 
 type testCrypto struct {
@@ -63,19 +65,19 @@ func (*blockingEgress) Close() error { return nil }
 func TestPeer_AuthAndLifecycle(t *testing.T) {
 	internal := netip.MustParseAddr("10.0.0.2")
 	external := netip.MustParseAddrPort("192.0.2.1:1000")
-	allowed := netip.MustParsePrefix("10.1.0.0/16")
+	ipv6 := netip.MustParseAddr("fd00::2")
 	crypto := &testCrypto{}
 	peer := newPeerWithAuth(
-		crypto, nil, internal, external, []byte{1, 2, 3}, []netip.Prefix{allowed}, &testEgress{},
+		crypto, nil, internal, external, []byte{1, 2, 3}, []netip.Prefix{netip.PrefixFrom(ipv6, 128)}, &testEgress{},
 	)
 
 	if peer.InternalAddr() != internal || peer.ExternalAddrPort() != external {
 		t.Fatal("peer addresses were not preserved")
 	}
-	if !peer.IsSourceAllowed(internal) || !peer.IsSourceAllowed(netip.MustParseAddr("10.1.2.3")) {
-		t.Fatal("expected internal and configured source addresses to be allowed")
+	if !peer.IsSourceAllowed(internal) || !peer.IsSourceAllowed(ipv6) {
+		t.Fatal("expected the internal IPv4 and IPv6 addresses to be allowed")
 	}
-	if peer.IsSourceAllowed(netip.MustParseAddr("10.2.0.1")) {
+	if peer.IsSourceAllowed(netip.MustParseAddr("10.0.0.3")) || peer.IsSourceAllowed(netip.MustParseAddr("fd00::3")) {
 		t.Fatal("unexpected source address allowed")
 	}
 	plaintext, _, err := peer.Decrypt([]byte("data"))
@@ -103,10 +105,10 @@ func TestRepository_AddRouteUpdateAndDelete(t *testing.T) {
 	egress := &testEgress{}
 	peer := newPeerWithAuth(
 		crypto, nil, internal, external, []byte("identity"),
-		[]netip.Prefix{netip.MustParsePrefix("10.10.0.0/16"), netip.MustParsePrefix("2001:db8::2/128")},
+		[]netip.Prefix{netip.MustParsePrefix("2001:db8::2/128")},
 		egress,
 	)
-	repo.Add(peer)
+	activate(t, repo, peer)
 
 	assertPeer := func(got *Peer, err error) {
 		t.Helper()
@@ -114,13 +116,11 @@ func TestRepository_AddRouteUpdateAndDelete(t *testing.T) {
 			t.Fatalf("lookup: peer=%p err=%v", got, err)
 		}
 	}
-	got, err := repo.GetByInternalAddrPort(internal)
+	got, err := repo.FindByDestinationIP(internal)
 	assertPeer(got, err)
 	if got, found := repo.GetByRouteID(42); !found || got != peer {
 		t.Fatalf("route ID lookup: peer=%p found=%v", got, found)
 	}
-	got, err = repo.FindByDestinationIP(netip.MustParseAddr("10.10.3.4"))
-	assertPeer(got, err)
 	got, err = repo.FindByDestinationIP(netip.MustParseAddr("2001:db8::2"))
 	assertPeer(got, err)
 
@@ -136,7 +136,7 @@ func TestRepository_AddRouteUpdateAndDelete(t *testing.T) {
 	if !egress.closed || !crypto.zeroized || !peer.IsClosed() {
 		t.Fatalf("delete did not close and zeroize peer: egress=%v crypto=%v peer=%v", egress.closed, crypto.zeroized, peer.IsClosed())
 	}
-	if _, err := repo.GetByInternalAddrPort(internal); !errors.Is(err, ErrNotFound) {
+	if _, err := repo.FindByDestinationIP(internal); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("deleted peer lookup error = %v", err)
 	}
 	if _, found := repo.GetByRouteID(42); found {
@@ -148,7 +148,7 @@ func TestRepository_DeleteWaitsForDecrypt(t *testing.T) {
 	crypto := &testCrypto{decryptCh: make(chan struct{}), releaseCh: make(chan struct{})}
 	peer := NewPeer(crypto, nil, netip.MustParseAddr("10.0.0.2"), netip.MustParseAddrPort("192.0.2.1:1"), nil)
 	repo := NewRepository()
-	repo.Add(peer)
+	activate(t, repo, peer)
 
 	decryptDone := make(chan struct{})
 	go func() {
@@ -181,7 +181,7 @@ func TestRepository_DeleteWaitsForSend(t *testing.T) {
 		crypto, nil, netip.MustParseAddr("10.0.0.2"), netip.MustParseAddrPort("192.0.2.1:1"), egress,
 	)
 	repo := NewRepository()
-	repo.Add(peer)
+	activate(t, repo, peer)
 
 	sendDone := make(chan struct{})
 	go func() {
@@ -210,16 +210,183 @@ func TestRepository_DeleteWaitsForSend(t *testing.T) {
 func TestRepository_RevocationAndIdleReaping(t *testing.T) {
 	repo := NewRepository()
 	pubKey := []byte("client-key")
-	active := NewPeerWithAuth(nil, nil, netip.MustParseAddr("10.0.0.2"), netip.MustParseAddrPort("192.0.2.1:1"), pubKey, nil, nil)
-	idle := NewPeerWithAuth(nil, nil, netip.MustParseAddr("10.0.0.3"), netip.MustParseAddrPort("192.0.2.2:2"), []byte("other"), nil, nil)
+	active := NewPeerWithAuth(&routeCrypto{id: 1}, nil, netip.MustParseAddr("10.0.0.2"), netip.MustParseAddrPort("192.0.2.1:1"), pubKey, nil, nil)
+	idle := NewPeerWithAuth(&routeCrypto{id: 2}, nil, netip.MustParseAddr("10.0.0.3"), netip.MustParseAddrPort("192.0.2.2:2"), []byte("other"), nil, nil)
 	idle.lastActivity.Store(time.Now().Add(-time.Hour).Unix())
-	repo.Add(active)
-	repo.Add(idle)
+	activate(t, repo, active)
+	activate(t, repo, idle)
 
 	if count := repo.ReapIdle(time.Minute); count != 1 || !idle.IsClosed() {
 		t.Fatalf("reaped=%d idleClosed=%v", count, idle.IsClosed())
 	}
 	if count := repo.TerminateByPubKey(pubKey); count != 1 || !active.IsClosed() {
 		t.Fatalf("revoked=%d activeClosed=%v", count, active.IsClosed())
+	}
+}
+
+// activate registers a peer the way a transport does: staged at registration,
+// promoted by its first authenticated packet.
+func activate(t *testing.T, repo *Repository, peer *Peer) {
+	t.Helper()
+	repo.Stage(peer)
+	repo.Promote(peer)
+}
+
+func newRoutedPeer(routeID uint64, internal string, pubKey []byte) *Peer {
+	return NewPeerWithAuth(&routeCrypto{id: routeID}, nil, netip.MustParseAddr(internal),
+		netip.MustParseAddrPort("192.0.2.1:1"), pubKey, nil, &testEgress{})
+}
+
+// staleness ages a peer past StaleSessionAge.
+func staleness(peer *Peer) {
+	peer.lastActivity.Store(time.Now().Add(-settings.StaleSessionAge - 2*time.Second).Unix())
+}
+
+// A client's first session has nothing to protect, so it is promoted at once.
+func TestRepository_StagePromotesWithoutOwner(t *testing.T) {
+	repo := NewRepository()
+	peer := newRoutedPeer(1, "10.0.0.2", []byte("key"))
+	repo.Stage(peer)
+
+	if !peer.IsPromoted() {
+		t.Fatal("a session without an owner of its address must be promoted at once")
+	}
+	if got, err := repo.FindByDestinationIP(netip.MustParseAddr("10.0.0.2")); err != nil || got != peer {
+		t.Fatalf("the session must own its internal address: peer=%p err=%v", got, err)
+	}
+}
+
+// A new session replaces a silent one at once: the client reconnected after
+// its old session died.
+func TestRepository_StageReplacesSilentOwner(t *testing.T) {
+	repo := NewRepository()
+	old := newRoutedPeer(1, "10.0.0.2", []byte("key"))
+	activate(t, repo, old)
+	staleness(old)
+	current := newRoutedPeer(2, "10.0.0.2", []byte("key"))
+	repo.Stage(current)
+
+	if !current.IsPromoted() || !old.IsClosed() {
+		t.Fatalf("a silent session must be replaced at once: promoted=%v oldClosed=%v", current.IsPromoted(), old.IsClosed())
+	}
+	if got, err := repo.FindByDestinationIP(netip.MustParseAddr("10.0.0.2")); err != nil || got != current {
+		t.Fatalf("the internal address must route to the new session: peer=%p err=%v", got, err)
+	}
+}
+
+// While the owner of the address is active, a new session may be a replay:
+// it is found by its route ID but owns no route until it is promoted.
+func TestRepository_StageWaitsWhileOwnerIsActive(t *testing.T) {
+	repo := NewRepository()
+	owner := newRoutedPeer(1, "10.0.0.2", []byte("key"))
+	activate(t, repo, owner)
+	peer := newRoutedPeer(2, "10.0.0.2", []byte("key"))
+	repo.Stage(peer)
+
+	if got, found := repo.GetByRouteID(2); !found || got != peer {
+		t.Fatal("a staged peer must be found by its route ID")
+	}
+	if got, err := repo.FindByDestinationIP(netip.MustParseAddr("10.0.0.2")); err != nil || got != owner {
+		t.Fatalf("the active session must keep its internal address: peer=%p err=%v", got, err)
+	}
+	if peer.IsPromoted() || owner.IsClosed() {
+		t.Fatalf("an active owner must not be replaced at registration: promoted=%v ownerClosed=%v", peer.IsPromoted(), owner.IsClosed())
+	}
+
+	repo.Promote(peer)
+	if got, err := repo.FindByDestinationIP(netip.MustParseAddr("10.0.0.2")); err != nil || got != peer {
+		t.Fatalf("a promoted peer must own its internal address: peer=%p err=%v", got, err)
+	}
+}
+
+// A session that keeps receiving stays protected however old it is.
+func TestRepository_ActivityKeepsOwnerProtected(t *testing.T) {
+	repo := NewRepository()
+	owner := newRoutedPeer(1, "10.0.0.2", []byte("key"))
+	activate(t, repo, owner)
+	staleness(owner)
+	owner.TouchActivity()
+	peer := newRoutedPeer(2, "10.0.0.2", []byte("key"))
+	repo.Stage(peer)
+
+	if peer.IsPromoted() || owner.IsClosed() {
+		t.Fatal("a session that just received a packet must not be replaced at registration")
+	}
+}
+
+// Promoting a new session of a client replaces its previous session.
+func TestRepository_PromoteReplacesPreviousOwner(t *testing.T) {
+	repo := NewRepository()
+	key := []byte("key")
+	old := newRoutedPeer(1, "10.0.0.2", key)
+	activate(t, repo, old)
+	current := newRoutedPeer(2, "10.0.0.2", key)
+	repo.Stage(current)
+
+	repo.Promote(current)
+
+	if !old.IsClosed() {
+		t.Fatal("the previous session must be closed")
+	}
+	if _, found := repo.GetByRouteID(1); found {
+		t.Fatal("the previous session must leave the route ID index")
+	}
+	if got, err := repo.FindByDestinationIP(netip.MustParseAddr("10.0.0.2")); err != nil || got != current {
+		t.Fatalf("the internal address must route to the new session: peer=%p err=%v", got, err)
+	}
+	if count := repo.TerminateByPubKey(key); count != 1 {
+		t.Fatalf("revocation closed %d sessions, want 1: the public key index holds stale or duplicate entries", count)
+	}
+}
+
+// A staged peer that never proves itself, such as one built from a replayed
+// msg1, must not touch the active session of the same client when it goes.
+func TestRepository_RemovingStagedPeerKeepsActiveRoute(t *testing.T) {
+	for name, remove := range map[string]func(*Repository, *Peer){
+		"delete":    func(repo *Repository, peer *Peer) { repo.Delete(peer) },
+		"idle reap": func(repo *Repository, _ *Peer) { repo.ReapIdle(time.Minute) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			repo := NewRepository()
+			active := newRoutedPeer(1, "10.0.0.2", []byte("key"))
+			activate(t, repo, active)
+			staged := newRoutedPeer(2, "10.0.0.2", []byte("key"))
+			staged.lastActivity.Store(time.Now().Add(-time.Hour).Unix())
+			repo.Stage(staged)
+
+			remove(repo, staged)
+
+			if !staged.IsClosed() {
+				t.Fatal("the staged peer must be removed")
+			}
+			if active.IsClosed() {
+				t.Fatal("the active session must stay open")
+			}
+			if got, err := repo.FindByDestinationIP(netip.MustParseAddr("10.0.0.2")); err != nil || got != active {
+				t.Fatalf("the internal address must still route to the active session: peer=%p err=%v", got, err)
+			}
+		})
+	}
+}
+
+// A client revoked between its handshake and its first packet must not get a
+// session.
+func TestRepository_RevokedStagedPeerIsNotPromoted(t *testing.T) {
+	repo := NewRepository()
+	owner := newRoutedPeer(1, "10.0.0.2", []byte("owner-key"))
+	activate(t, repo, owner)
+	key := []byte("key")
+	peer := newRoutedPeer(2, "10.0.0.2", key)
+	repo.Stage(peer)
+
+	if count := repo.TerminateByPubKey(key); count != 1 {
+		t.Fatalf("revocation closed %d sessions, want the staged one", count)
+	}
+	repo.Promote(peer)
+	if peer.IsPromoted() {
+		t.Fatal("a revoked peer must not be promoted")
+	}
+	if got, err := repo.FindByDestinationIP(netip.MustParseAddr("10.0.0.2")); err != nil || got != owner {
+		t.Fatalf("a revoked peer must not take the internal address: peer=%p err=%v", got, err)
 	}
 }

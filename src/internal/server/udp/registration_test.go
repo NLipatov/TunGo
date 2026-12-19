@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 	"tungo/internal/protocol/chacha20"
@@ -23,10 +24,13 @@ func (udpRegEpochManager) PromoteSendEpoch(uint16)                {}
 func (udpRegEpochManager) RetirePreviousEpoch() bool              { return true }
 
 // udpRegCrypto is a mock crypto.
-type udpRegCrypto struct{}
+// udpRegCrypto is a mock crypto; like the UDP crypto it has a route ID, by
+// which a staged peer is found.
+type udpRegCrypto struct{ routeID uint64 }
 
 func (udpRegCrypto) Encrypt(b []byte) ([]byte, error)         { return b, nil }
 func (udpRegCrypto) Decrypt(b []byte) ([]byte, uint16, error) { return b, 0, nil }
+func (c udpRegCrypto) RouteID() uint64                        { return c.routeID }
 
 // udpRegHandshake is a mock handshake that reads from registration queue.
 type udpRegHandshake struct {
@@ -34,7 +38,10 @@ type udpRegHandshake struct {
 	err      error
 	id       [32]byte
 	c2s, s2c []byte
+	pubKey   []byte
 }
+
+func (h *udpRegHandshake) ClientPubKey() []byte { return h.pubKey }
 
 func (h *udpRegHandshake) ID() [32]byte              { return h.id }
 func (h *udpRegHandshake) KeyClientToServer() []byte { return h.c2s }
@@ -55,6 +62,10 @@ func (h *udpRegHandshake) ServerSideHandshake(transport noise.HandshakeTransport
 		return 0, h.err
 	}
 	return h.clientID, nil
+}
+
+func (*udpRegHandshake) RespondRekey(_, _ []byte, _ noise.HandshakePattern) ([]byte, []byte, []byte, error) {
+	return nil, nil, nil, errors.New("rekey is not used by registration tests")
 }
 
 type udpRegHandshakeFactory struct {
@@ -144,8 +155,13 @@ func TestCloseAll_ClearsRegistrations(t *testing.T) {
 	ctx := context.Background()
 	r := newRegistrar(ctx, nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
 
-	r.getOrCreateRegistrationQueue(registrationKey{clientAddrPort: netip.MustParseAddrPort("192.168.1.1:1234"), serverAddr: netip.MustParseAddr("192.0.2.1")})
-	r.getOrCreateRegistrationQueue(registrationKey{clientAddrPort: netip.MustParseAddrPort("192.168.1.2:5678"), serverAddr: netip.MustParseAddr("192.0.2.1")})
+	q1, _ := r.getOrCreateRegistrationQueue(registrationKey{clientAddrPort: netip.MustParseAddrPort("192.168.1.1:1234"), serverAddr: netip.MustParseAddr("192.0.2.1")})
+	q2, _ := r.getOrCreateRegistrationQueue(registrationKey{clientAddrPort: netip.MustParseAddrPort("192.168.1.2:5678"), serverAddr: netip.MustParseAddr("192.0.2.1")})
+	defer func() {
+		if !queueClosed(q1) || !queueClosed(q2) {
+			t.Fatal("closeAll must close every queue")
+		}
+	}()
 
 	if registrationCount(r) != 2 {
 		t.Fatalf("expected 2 registrations, got %d", registrationCount(r))
@@ -155,6 +171,13 @@ func TestCloseAll_ClearsRegistrations(t *testing.T) {
 
 	if registrationCount(r) != 0 {
 		t.Fatalf("expected 0 registrations after CloseAll, got %d", registrationCount(r))
+	}
+	r.mu.Lock()
+	cursor := r.ringBufferCur
+	ringEmpty := !slices.ContainsFunc(r.ringBuffer, func(q *registrationQueue) bool { return q != nil })
+	r.mu.Unlock()
+	if cursor != 0 || !ringEmpty {
+		t.Fatalf("closeAll must reset the ring: cursor=%d empty=%v", cursor, ringEmpty)
 	}
 }
 
@@ -225,14 +248,15 @@ func TestRegisterClient_Success(t *testing.T) {
 		t.Fatal("timeout waiting for RegisterClient to complete")
 	}
 
-	// Verify session was added.
+	// The client has no other session, so its first one takes its internal
+	// address at once.
 	ip := netip.MustParseAddr("10.0.0.2") // AllocateClientIP(10.0.0.0/24, 1) → 10.0.0.2
-	peer, err := repo.GetByInternalAddrPort(ip)
-	if err != nil {
-		t.Fatalf("expected peer in repo: %v", err)
+	peer, found := repo.GetByRouteID(0)
+	if !found {
+		t.Fatal("expected the session to be registered")
 	}
-	if peer == nil {
-		t.Fatal("expected non-nil peer")
+	if routed, err := repo.FindByDestinationIP(ip); !peer.IsPromoted() || err != nil || routed != peer {
+		t.Fatalf("a first session must own its internal address at once: promoted=%v peer=%p err=%v", peer.IsPromoted(), routed, err)
 	}
 }
 
@@ -271,10 +295,8 @@ func TestRegisterClient_CryptoFactoryError_FailsGracefully(t *testing.T) {
 		t.Fatal("timeout waiting for RegisterClient to complete")
 	}
 
-	// No session should have been added due to crypto error
-	ip := netip.MustParseAddr("10.0.0.2")
-	_, err := repo.GetByInternalAddrPort(ip)
-	if err == nil {
+	// No session should have been staged due to crypto error
+	if _, found := repo.GetByRouteID(0); found {
 		t.Fatal("expected no session in repo after crypto error")
 	}
 }
@@ -318,82 +340,124 @@ func TestRegisterClient_NegativeClientID_FailsAllocation(t *testing.T) {
 		t.Fatal("timeout waiting for RegisterClient to complete")
 	}
 
-	// No session should be added due to allocation failure.
-	_, err := repo.GetByInternalAddrPort(netip.MustParseAddr("10.0.0.1"))
-	if err == nil {
+	// No session should be staged due to allocation failure.
+	if _, found := repo.GetByRouteID(0); found {
 		t.Fatal("expected no session in repo after allocation failure")
 	}
 }
 
-type udpRegHandshakeResult struct {
-	pubKey     []byte
-	allowedIPs []netip.Prefix
+func registrationKeyN(i int) registrationKey {
+	ip := netip.AddrFrom4([4]byte{10, 0, byte(i >> 8), byte(i)})
+	return registrationKey{clientAddrPort: netip.AddrPortFrom(ip, 1234), serverAddr: netip.MustParseAddr("192.0.2.1")}
 }
 
-func (r *udpRegHandshakeResult) ClientPubKey() []byte       { return r.pubKey }
-func (r *udpRegHandshakeResult) AllowedIPs() []netip.Prefix { return r.allowedIPs }
-
-// udpRegHandshakeWithResult extends udpRegHandshake with HandshakeWithResult.
-type udpRegHandshakeWithResult struct {
-	udpRegHandshake
-	result *udpRegHandshakeResult
+func queueClosed(q *registrationQueue) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.closed
 }
 
-func (h *udpRegHandshakeWithResult) ClientPubKey() []byte       { return h.result.ClientPubKey() }
-func (h *udpRegHandshakeWithResult) AllowedIPs() []netip.Prefix { return h.result.AllowedIPs() }
-
-type udpRegHandshakeWithResultFactory struct {
-	handshake *udpRegHandshakeWithResult
-}
-
-func (f *udpRegHandshakeWithResultFactory) NewHandshake() handshake {
-	return f.handshake
-}
-
-func TestEnqueuePacket_AtCapacity_SilentDrop(t *testing.T) {
-	ctx := context.Background()
-	r := newRegistrar(ctx, nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
-
-	// Fill up to maxConcurrentRegistrations using direct queue creation.
-	for i := 0; i < maxConcurrentRegistrations; i++ {
-		ip := netip.AddrFrom4([4]byte{10, 0, byte(i >> 8), byte(i)})
-		addr := netip.AddrPortFrom(ip, 1234)
-		key := registrationKey{clientAddrPort: addr, serverAddr: netip.MustParseAddr("192.0.2.1")}
-		r.getOrCreateRegistrationQueue(key)
+// A full table evicts its oldest registration instead of refusing new ones,
+// so junk from spoofed addresses cannot lock out real clients.
+func TestGetOrCreateRegistrationQueue_FullTableEvictsOldest(t *testing.T) {
+	r := newRegistrar(context.Background(), nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
+	queues := make([]*registrationQueue, maxConcurrentRegistrations)
+	for i := range queues {
+		queues[i], _ = r.getOrCreateRegistrationQueue(registrationKeyN(i))
 	}
 
-	if registrationCount(r) != maxConcurrentRegistrations {
-		t.Fatalf("expected %d registrations, got %d", maxConcurrentRegistrations, registrationCount(r))
+	newest, isNew := r.getOrCreateRegistrationQueue(registrationKeyN(maxConcurrentRegistrations))
+	if !isNew || newest == nil || queueClosed(newest) {
+		t.Fatal("a full table must still accept a new registration")
+	}
+	if !queueClosed(queues[0]) {
+		t.Fatal("the oldest registration must be evicted")
+	}
+	for i, q := range queues[1:] {
+		if queueClosed(q) {
+			t.Fatalf("registration %d was evicted out of order", i+1)
+		}
 	}
 
-	// EnqueuePacket for a new address should be silently dropped.
-	excess := netip.MustParseAddrPort("255.255.255.255:9999")
-	r.enqueuePacket(registrationKey{clientAddrPort: excess, serverAddr: netip.MustParseAddr("192.0.2.1")}, []byte("should-be-dropped"))
+	// The cursor moves on: the next new registration evicts the next oldest.
+	r.getOrCreateRegistrationQueue(registrationKeyN(maxConcurrentRegistrations + 1))
+	if !queueClosed(queues[1]) || queueClosed(queues[2]) {
+		t.Fatal("the second new registration must evict the second oldest")
+	}
 
-	// No new queue should have been created.
-	if registrationCount(r) != maxConcurrentRegistrations {
-		t.Fatalf("expected %d registrations after drop, got %d", maxConcurrentRegistrations, registrationCount(r))
+	// An evicted registration leaves the map when its goroutine exits.
+	r.removeRegistrationQueue(registrationKeyN(0), queues[0])
+	r.removeRegistrationQueue(registrationKeyN(1), queues[1])
+	if got := registrationCount(r); got != maxConcurrentRegistrations {
+		t.Fatalf("registrations = %d, want %d", got, maxConcurrentRegistrations)
 	}
 }
 
-func TestRegisterClient_HandshakeWithResult_IPv6(t *testing.T) {
+// A packet for an existing registration does not take a ring slot.
+func TestGetOrCreateRegistrationQueue_ExistingKeyDoesNotEvict(t *testing.T) {
+	r := newRegistrar(context.Background(), nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
+	first, _ := r.getOrCreateRegistrationQueue(registrationKeyN(0))
+	for i := 1; i < maxConcurrentRegistrations; i++ {
+		r.getOrCreateRegistrationQueue(registrationKeyN(i))
+	}
+	for range maxConcurrentRegistrations {
+		r.getOrCreateRegistrationQueue(registrationKeyN(maxConcurrentRegistrations - 1))
+	}
+	if queueClosed(first) {
+		t.Fatal("repeated packets of one registration must not evict others")
+	}
+}
+
+// The goroutine of an old registration must not remove or close a newer
+// registration of the same endpoint pair when it exits.
+func TestRemoveRegistrationQueue_KeepsNewerRegistrationOfSameKey(t *testing.T) {
+	r := newRegistrar(context.Background(), nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
+	key := registrationKeyN(0)
+	old, _ := r.getOrCreateRegistrationQueue(key)
+	r.closeAll()
+	newer, isNew := r.getOrCreateRegistrationQueue(key)
+	if !isNew || newer == old {
+		t.Fatal("expected a new registration for the same key")
+	}
+
+	r.removeRegistrationQueue(key, old)
+
+	if registrationCount(r) != 1 {
+		t.Fatal("the newer registration was removed from the map")
+	}
+	if queueClosed(newer) {
+		t.Fatal("the newer registration was closed")
+	}
+}
+
+func TestRemoveRegistrationQueue_RemovesAndClosesOwnQueue(t *testing.T) {
+	r := newRegistrar(context.Background(), nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
+	key := registrationKeyN(0)
+	q, _ := r.getOrCreateRegistrationQueue(key)
+
+	r.removeRegistrationQueue(key, q)
+
+	if registrationCount(r) != 0 || !queueClosed(q) {
+		t.Fatal("a registration must leave the map and close its queue")
+	}
+}
+
+// A registered session keeps the client's key, so revoking the client in the
+// configuration closes it, and gets the client's IPv6 address.
+func TestRegisterClient_KeepsClientKeyAndIPv6(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	listener, key := registrationTestSockets(t)
 	repo := session.NewRepository()
 
-	hf := &udpRegHandshakeWithResultFactory{
-		handshake: &udpRegHandshakeWithResult{
-			udpRegHandshake: udpRegHandshake{
-				clientID: 1,
-				c2s:      make([]byte, 32),
-				s2c:      make([]byte, 32),
-			},
-			result: &udpRegHandshakeResult{
-				pubKey:     []byte("test-client-pub-key-32-bytes!!!!"),
-				allowedIPs: []netip.Prefix{netip.MustParsePrefix("192.168.100.0/24")},
-			},
+	pubKey := []byte("test-client-pub-key-32-bytes!!!!")
+	hf := &udpRegHandshakeFactory{
+		handshake: &udpRegHandshake{
+			clientID: 1,
+			c2s:      make([]byte, 32),
+			s2c:      make([]byte, 32),
+			pubKey:   pubKey,
 		},
 	}
 	cf := &udpRegCryptoFactory{
@@ -423,20 +487,17 @@ func TestRegisterClient_HandshakeWithResult_IPv6(t *testing.T) {
 	}
 
 	// Verify session has auth data.
-	ip := netip.MustParseAddr("10.0.0.2")
-	peer, err := repo.GetByInternalAddrPort(ip)
-	if err != nil {
-		t.Fatalf("expected peer in repo: %v", err)
-	}
-
-	// HandshakeWithResult allowedIPs (192.168.100.0/24) should be applied.
-	if !peer.IsSourceAllowed(netip.MustParseAddr("192.168.100.5")) {
-		t.Fatal("expected allowedIPs from handshake result to be applied")
+	peer, found := repo.GetByRouteID(0)
+	if !found {
+		t.Fatal("expected a staged peer in repo")
 	}
 
 	// IPv6 allocation (fd00::2 for clientID=1) should be in allowedAddrs.
 	if !peer.IsSourceAllowed(netip.MustParseAddr("fd00::2")) {
 		t.Fatal("expected IPv6 address to be allowed")
+	}
+	if count := repo.TerminateByPubKey(pubKey); count != 1 || !peer.IsClosed() {
+		t.Fatalf("revoking the client key closed %d sessions, closed=%v; want the registered one", count, peer.IsClosed())
 	}
 }
 
@@ -509,21 +570,18 @@ func TestRegisterClient_CookieRetry_Success(t *testing.T) {
 		t.Fatal("timeout waiting for RegisterClient to complete")
 	}
 
-	// Verify session was added after cookie retry.
-	ip := netip.MustParseAddr("10.0.0.2")
-	peer, err := repo.GetByInternalAddrPort(ip)
-	if err != nil {
-		t.Fatalf("expected peer in repo after cookie retry: %v", err)
-	}
-	if peer == nil {
-		t.Fatal("expected non-nil peer")
+	// Verify session was staged after cookie retry.
+	if _, found := repo.GetByRouteID(0); !found {
+		t.Fatal("expected a staged peer in repo after cookie retry")
 	}
 	if hf.calls != 2 {
 		t.Fatalf("expected 2 handshake attempts (cookie + retry), got %d", hf.calls)
 	}
 }
 
-func TestRegisterClient_ReplacesExistingSession(t *testing.T) {
+// Registration must not touch the client's active session: only the new
+// session's first authenticated packet replaces it.
+func TestRegisterClient_KeepsExistingSessionUntilPromoted(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -547,35 +605,44 @@ func TestRegisterClient_ReplacesExistingSession(t *testing.T) {
 		rekey.NewStateMachine(udpRegEpochManager{}, []byte("old-c2s"), []byte("old-s2c")),
 		nil,
 	)
-	repo.Add(session.NewPeerWithAuth(
-		udpRegCrypto{}, staleRekey, internalIP, netip.MustParseAddrPort("192.168.1.10:1234"), nil, nil,
+	existing := session.NewPeerWithAuth(
+		udpRegCrypto{routeID: 1}, staleRekey, internalIP, netip.MustParseAddrPort("192.168.1.10:1234"), nil, nil,
 		newPeerSender(io.Discard, udpRegCrypto{}),
-	))
+	)
+	repo.Stage(existing)
+	repo.Promote(existing)
 
 	q, _ := r.getOrCreateRegistrationQueue(key)
-
 	done := make(chan struct{})
 	go func() {
 		r.registerClient(key, q)
 		close(done)
 	}()
-
 	q.enqueue([]byte("client-hello"))
-
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("timeout waiting for RegisterClient to complete")
 	}
 
-	peer, err := repo.GetByInternalAddrPort(internalIP)
-	if err != nil {
-		t.Fatalf("expected replacement peer in repo: %v", err)
+	staged, found := repo.GetByRouteID(0)
+	if !found {
+		t.Fatal("expected the new session to be staged")
 	}
-	if peer == nil {
-		t.Fatal("expected non-nil replacement peer")
+	if existing.IsClosed() {
+		t.Fatal("registration must not close the active session")
+	}
+	if routed, err := repo.FindByDestinationIP(internalIP); err != nil || routed != existing {
+		t.Fatalf("the active session must keep its internal address: peer=%p err=%v", routed, err)
 	}
 
+	repo.Promote(staged)
+	if !existing.IsClosed() {
+		t.Fatal("promoting the new session must close the previous one")
+	}
+	if routed, err := repo.FindByDestinationIP(internalIP); err != nil || routed != staged {
+		t.Fatalf("the internal address must route to the new session: peer=%p err=%v", routed, err)
+	}
 }
 
 func TestGetOrCreateRegistrationQueue_SecondCallReusesQueue(t *testing.T) {
@@ -615,7 +682,7 @@ func TestGetOrCreateRegistrationQueue_SecondCallReusesQueue(t *testing.T) {
 	if !isNew4 || q4 == q1 {
 		t.Fatal("handshakes to different local IPs must use different queues")
 	}
-	r.removeRegistrationQueue(key)
+	r.removeRegistrationQueue(key, q1)
 	if _, err := q1.ReadInto(make([]byte, 1)); err != io.EOF {
 		t.Fatalf("removed queue read error = %v, want EOF", err)
 	}
