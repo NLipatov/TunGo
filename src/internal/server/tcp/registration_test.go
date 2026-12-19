@@ -202,17 +202,11 @@ func TestRegisterClient_Success(t *testing.T) {
 	if transport == nil {
 		t.Fatal("expected non-nil transport")
 	}
-	// A registered peer is staged: it routes nothing until its first
-	// authenticated packet promotes it. AllocateClientIP(10.0.0.0/24, 1) → 10.0.0.2
+	// The client has no other session, so its first one takes its internal
+	// address at once. AllocateClientIP(10.0.0.0/24, 1) → 10.0.0.2
 	ip := netip.MustParseAddr("10.0.0.2")
-	if _, err := repo.FindByDestinationIP(ip); !errors.Is(err, session.ErrNotFound) {
-		t.Fatalf("a registered peer must not own its internal address before promotion: err=%v", err)
-	}
-	if err := repo.Promote(peer); err != nil {
-		t.Fatalf("promote: %v", err)
-	}
-	if found, err := repo.FindByDestinationIP(ip); err != nil || found != peer {
-		t.Fatalf("a promoted peer must own its internal address: peer=%p err=%v", found, err)
+	if found, err := repo.FindByDestinationIP(ip); !peer.IsPromoted() || err != nil || found != peer {
+		t.Fatalf("a first session must own its internal address at once: promoted=%v peer=%p err=%v", peer.IsPromoted(), found, err)
 	}
 }
 
@@ -248,9 +242,7 @@ func TestRegisterClient_KeepsExistingSessionUntilPromoted(t *testing.T) {
 		tcpRegCrypto{}, nil, ip, netip.MustParseAddrPort("192.168.1.100:9999"), startPeerSender(t, oldWriter, tcpRegCrypto{}),
 	)
 	repo.Stage(existingPeer)
-	if err := repo.Promote(existingPeer); err != nil {
-		t.Fatal(err)
-	}
+	repo.Promote(existingPeer)
 
 	reg := newRegistrar(hf.NewHandshake, cf.FromHandshake, repo, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultEthernetMTU)
 	conn := &tcpRegConn{
@@ -270,9 +262,7 @@ func TestRegisterClient_KeepsExistingSessionUntilPromoted(t *testing.T) {
 		t.Fatalf("the active session must keep its internal address: peer=%p err=%v", found, err)
 	}
 
-	if err := repo.Promote(peer); err != nil {
-		t.Fatal(err)
-	}
+	repo.Promote(peer)
 	if !oldWriter.closed || !existingPeer.IsClosed() {
 		t.Fatal("promoting the new session must close the previous one")
 	}

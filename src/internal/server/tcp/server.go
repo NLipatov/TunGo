@@ -142,9 +142,7 @@ func (s *Server) handleFrame(
 		return err
 	}
 	if !peer.IsPromoted() {
-		if err := s.peers.Promote(peer); err != nil {
-			return err
-		}
+		s.peers.Promote(peer)
 	}
 	peer.TouchActivity()
 	peer.ObservePeerEpoch(epoch)

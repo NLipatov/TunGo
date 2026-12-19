@@ -5,6 +5,8 @@ import (
 	"net/netip"
 	"sync"
 	"time"
+
+	"tungo/internal/config/settings"
 )
 
 // Repository is a thread-safe session repository.
@@ -55,16 +57,23 @@ func (s *Repository) Stage(peer *Peer) {
 		key := string(peer.clientPubKey)
 		s.pubKeyToPeers[key] = append(s.pubKeyToPeers[key], peer)
 	}
+	old, ok := s.ip2Peer[peer.internalIP.Unmap()]
+	// if old peer found and its session is active
+	if ok && time.Since(old.LastActivity()) < settings.StaleSessionAge {
+		return
+	}
+	s.promoteLocked(peer)
 }
 
-func (s *Repository) Promote(peer *Peer) error {
+func (s *Repository) Promote(peer *Peer) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if peer.IsClosed() {
-		return ErrInvalidPeer
-	}
-	if peer.IsPromoted() {
-		return nil
+	s.promoteLocked(peer)
+}
+
+func (s *Repository) promoteLocked(peer *Peer) {
+	if peer.IsClosed() || peer.IsPromoted() {
+		return
 	}
 	// Index internal address for O(1) peer lookup (e.g. primary IPv4 address)
 	if old, ok := s.ip2Peer[peer.internalIP.Unmap()]; ok && old != peer {
@@ -80,7 +89,6 @@ func (s *Repository) Promote(peer *Peer) error {
 		s.routeIDToPeer[routeID] = peer
 	}
 	peer.isPromoted.Store(true)
-	return nil
 }
 
 func (s *Repository) GetByRouteID(routeID uint64) (*Peer, bool) {

@@ -42,9 +42,7 @@ func TestServerRevokesSessionsAcrossProtocols(t *testing.T) {
 		nil, nil, netip.MustParseAddr("10.0.0.2"), netip.MustParseAddrPort("192.0.2.1:1"), key, nil, nil,
 	)
 	first.Stage(active)
-	if err := first.Promote(active); err != nil {
-		t.Fatal(err)
-	}
+	first.Promote(active)
 	second.Stage(session.NewPeerWithAuth(
 		nil, nil, netip.MustParseAddr("10.0.0.3"), netip.MustParseAddrPort("192.0.2.2:2"), key, nil, nil,
 	))

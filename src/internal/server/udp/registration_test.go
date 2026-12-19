@@ -248,15 +248,15 @@ func TestRegisterClient_Success(t *testing.T) {
 		t.Fatal("timeout waiting for RegisterClient to complete")
 	}
 
-	// The session is staged: found by its route ID, but owning no route to
-	// its internal address until its first authenticated packet.
+	// The client has no other session, so its first one takes its internal
+	// address at once.
 	ip := netip.MustParseAddr("10.0.0.2") // AllocateClientIP(10.0.0.0/24, 1) → 10.0.0.2
 	peer, found := repo.GetByRouteID(0)
-	if !found || peer.IsPromoted() {
-		t.Fatalf("expected a staged peer: found=%v", found)
+	if !found {
+		t.Fatal("expected the session to be registered")
 	}
-	if _, err := repo.FindByDestinationIP(ip); !errors.Is(err, session.ErrNotFound) {
-		t.Fatalf("a staged peer must not own its internal address: err=%v", err)
+	if routed, err := repo.FindByDestinationIP(ip); !peer.IsPromoted() || err != nil || routed != peer {
+		t.Fatalf("a first session must own its internal address at once: promoted=%v peer=%p err=%v", peer.IsPromoted(), routed, err)
 	}
 }
 
@@ -610,9 +610,7 @@ func TestRegisterClient_KeepsExistingSessionUntilPromoted(t *testing.T) {
 		newPeerSender(io.Discard, udpRegCrypto{}),
 	)
 	repo.Stage(existing)
-	if err := repo.Promote(existing); err != nil {
-		t.Fatal(err)
-	}
+	repo.Promote(existing)
 
 	q, _ := r.getOrCreateRegistrationQueue(key)
 	done := make(chan struct{})
@@ -638,9 +636,7 @@ func TestRegisterClient_KeepsExistingSessionUntilPromoted(t *testing.T) {
 		t.Fatalf("the active session must keep its internal address: peer=%p err=%v", routed, err)
 	}
 
-	if err := repo.Promote(staged); err != nil {
-		t.Fatal(err)
-	}
+	repo.Promote(staged)
 	if !existing.IsClosed() {
 		t.Fatal("promoting the new session must close the previous one")
 	}

@@ -118,9 +118,7 @@ func TestRegisterClient_ReplayedMsg1DoesNotReplaceActiveSession(t *testing.T) {
 	msg1 := recorded.bytes()
 	// The real client's first packet decrypts under the session keys, which
 	// promotes its session, as handleFrame does.
-	if err := repo.Promote(legit); err != nil {
-		t.Fatalf("promote the real client's session: %v", err)
-	}
+	repo.Promote(legit)
 
 	// An observer replays the recorded msg1 on its own connection.
 	replayServerEnd, replayerEnd := net.Pipe()

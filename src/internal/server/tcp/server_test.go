@@ -12,6 +12,8 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 	"tungo/internal/transport/fragment"
 	tcptransport "tungo/internal/transport/tcp"
 
@@ -278,6 +280,9 @@ func TestServer_HandleFrameDecryptsAuthorizesAndWritesTun(t *testing.T) {
 	)
 	tun := &onePacketTun{}
 	peers := session.NewRepository()
+	// An active session of the client keeps the new one staged until it
+	// proves itself.
+	activatePeer(t, peers, session.NewPeer(&plaintextCrypto{}, nil, internal, netip.MustParseAddrPort("192.0.2.9:9"), nil))
 	peers.Stage(peer)
 	server := &Server{tun: tun, peers: peers}
 	sender := newPeerSender(newRecordingWriteCloser(), &plaintextCrypto{}, settings.DefaultEthernetMTU)
@@ -480,7 +485,32 @@ func TestServer_AssemblesFragmentedRekeyInit(t *testing.T) {
 func activatePeer(t *testing.T, peers *session.Repository, peer *session.Peer) {
 	t.Helper()
 	peers.Stage(peer)
-	if err := peers.Promote(peer); err != nil {
-		t.Fatalf("promote: %v", err)
-	}
+	peers.Promote(peer)
+}
+
+// Every frame that decrypts refreshes the session's activity, so a busy TCP
+// session stays protected from a replayed handshake however old it is.
+func TestServer_HandleFrameRefreshesActivity(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		internal := netip.MustParseAddr("10.0.0.2")
+		active := session.NewPeer(
+			&plaintextCrypto{plaintext: ipv4Packet(internal, netip.MustParseAddr("1.1.1.1"))},
+			nil, internal, netip.MustParseAddrPort("192.0.2.1:1"), nil,
+		)
+		peers := session.NewRepository()
+		activatePeer(t, peers, active)
+		server := &Server{tun: &onePacketTun{}, peers: peers}
+		sender := newPeerSender(newRecordingWriteCloser(), &plaintextCrypto{}, settings.DefaultEthernetMTU)
+
+		time.Sleep(settings.StaleSessionAge + 2*time.Second)
+		if err := server.handleFrame(active, sender, make([]byte, chacha20.TCPEpochPrefixSize+16)); err != nil {
+			t.Fatal(err)
+		}
+		replayed := session.NewPeer(&plaintextCrypto{}, nil, internal, netip.MustParseAddrPort("192.0.2.2:2"), nil)
+		peers.Stage(replayed)
+
+		if replayed.IsPromoted() || active.IsClosed() {
+			t.Fatal("a session that just received a frame must not be replaced at registration")
+		}
+	})
 }

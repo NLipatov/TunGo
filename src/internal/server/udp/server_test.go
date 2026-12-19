@@ -174,6 +174,9 @@ func TestServer_HandleDatagramLooksUpPeerByRouteID(t *testing.T) {
 	}
 	peer := session.NewPeer(crypto, nil, internal, external, nil)
 	peers := session.NewRepository()
+	// An active session of the client keeps the new one staged until it
+	// proves itself.
+	activatePeer(t, peers, session.NewPeer(&passthroughCrypto{routeID: routeID + 100}, nil, internal, external, nil))
 	peers.Stage(peer)
 	tun := &testTun{}
 	server := &Server{tun: tun, peers: peers}
@@ -233,6 +236,8 @@ func TestServer_HandleDatagramDropsUndecryptablePacketOfKnownPeer(t *testing.T) 
 	external := netip.MustParseAddrPort("192.0.2.1:51820")
 	peer := session.NewPeer(failingCrypto{routeID: routeID}, nil, netip.MustParseAddr("10.0.0.2"), external, nil)
 	peers := session.NewRepository()
+	owner := session.NewPeer(&passthroughCrypto{routeID: routeID + 100}, nil, netip.MustParseAddr("10.0.0.2"), external, nil)
+	activatePeer(t, peers, owner)
 	peers.Stage(peer)
 	tun := &testTun{}
 	server := &Server{tun: tun, peers: peers}
@@ -253,8 +258,8 @@ func TestServer_HandleDatagramDropsUndecryptablePacketOfKnownPeer(t *testing.T) 
 	if peer.IsPromoted() {
 		t.Fatal("an undecryptable packet must not promote the peer")
 	}
-	if _, err := peers.FindByDestinationIP(netip.MustParseAddr("10.0.0.2")); !errors.Is(err, session.ErrNotFound) {
-		t.Fatalf("an unproven peer must not own its internal address: err=%v", err)
+	if routed, err := peers.FindByDestinationIP(netip.MustParseAddr("10.0.0.2")); err != nil || routed != owner {
+		t.Fatalf("an unproven peer must not take the internal address: peer=%p err=%v", routed, err)
 	}
 }
 
@@ -533,7 +538,5 @@ func TestServer_RekeyAckV3FragmentsFitDatagramBudget(t *testing.T) {
 func activatePeer(t *testing.T, peers *session.Repository, peer *session.Peer) {
 	t.Helper()
 	peers.Stage(peer)
-	if err := peers.Promote(peer); err != nil {
-		t.Fatalf("promote: %v", err)
-	}
+	peers.Promote(peer)
 }
