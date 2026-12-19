@@ -1,7 +1,6 @@
 package session
 
 import (
-	"errors"
 	"net/netip"
 	"sync"
 	"sync/atomic"
@@ -11,8 +10,6 @@ import (
 	"tungo/internal/protocol/keys"
 	"tungo/internal/transport/fragment"
 )
-
-var ErrPeerClosed = errors.New("peer closed")
 
 // PeerSender is the egress path of a Peer.
 //
