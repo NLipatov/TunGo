@@ -146,6 +146,7 @@ func (s *Server) handleFrame(
 			return err
 		}
 	}
+	peer.TouchActivity()
 	peer.ObservePeerEpoch(epoch)
 	if handled, err := s.handleService(peer, sender, epoch, plaintext, frame); handled {
 		return err
