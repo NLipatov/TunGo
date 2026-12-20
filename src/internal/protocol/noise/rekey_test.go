@@ -149,11 +149,11 @@ func TestHandshake_FailedRekeyV3ClearsPendingState(t *testing.T) {
 // advertising Rekey V2, then Rekey V2 as a Noise IK rehandshake. New clients
 // use IKnoss+psk2, so this stands in for old clients the server still supports.
 type legacyIKClient struct {
-	t         *testing.T
-	kp        noiselib.DHKey
-	serverPub []byte
-	c2s, s2c  []byte
-	pending   *noiselib.HandshakeState
+	t            *testing.T
+	kp           noiselib.DHKey
+	serverPubKey []byte
+	c2s, s2c     []byte
+	pending      *noiselib.HandshakeState
 }
 
 func (c *legacyIKClient) newState(prologue []byte) *noiselib.HandshakeState {
@@ -163,7 +163,7 @@ func (c *legacyIKClient) newState(prologue []byte) *noiselib.HandshakeState {
 		Pattern:       noiselib.HandshakeIK,
 		Initiator:     true,
 		StaticKeypair: c.kp,
-		PeerStatic:    c.serverPub,
+		PeerStatic:    c.serverPubKey,
 		Prologue:      prologue,
 	})
 	if err != nil {
@@ -197,7 +197,7 @@ func (c *legacyIKClient) FinishRekeyV2(msg2 []byte) ([]byte, []byte, error) {
 // serverKP is the server's X25519 pair.
 func completeLegacyRekeyV2Handshake(t *testing.T, server *Handshake, clientKP, serverKP noiselib.DHKey) *legacyIKClient {
 	t.Helper()
-	client := &legacyIKClient{t: t, kp: clientKP, serverPub: serverKP.Public}
+	client := &legacyIKClient{t: t, kp: clientKP, serverPubKey: serverKP.Public}
 	hs := client.newState(nil)
 	msg1, _, _, err := hs.WriteMessage(nil, []byte{byte(CapabilityRekeyV2)})
 	if err != nil {

@@ -9,13 +9,13 @@ import (
 var supportedPatterns = []HandshakePattern{NoiseIK, NoiseIKnossPSK}
 
 func TestSealMsg1_Layout(t *testing.T) {
-	serverPub := testServerPubKey(1)
+	serverPubKey := testServerPubKey(1)
 	cookie := make([]byte, CookieSize)
 	cookie[0] = 9
 
 	for _, pattern := range supportedPatterns {
 		msg1 := testNoiseMsgFor(pattern)
-		sealed := sealMsg1(msg1, serverPub, cookie, pattern)
+		sealed := sealMsg1(msg1, serverPubKey, cookie, pattern)
 
 		if len(sealed) != patternSize+len(msg1)+MAC1Size+MAC2Size {
 			t.Fatalf("pattern %d: sealed length %d", pattern, len(sealed))
@@ -28,7 +28,7 @@ func TestSealMsg1_Layout(t *testing.T) {
 			t.Fatalf("pattern %d: msg1 must follow the pattern byte unchanged", pattern)
 		}
 		mac1 := body[len(msg1) : len(msg1)+MAC1Size]
-		if !bytes.Equal(mac1, ComputeMAC1(msg1, serverPub, pattern)) {
+		if !bytes.Equal(mac1, ComputeMAC1(msg1, serverPubKey, pattern)) {
 			t.Fatalf("pattern %d: MAC1 must follow msg1", pattern)
 		}
 		mac2 := body[len(msg1)+MAC1Size:]
@@ -41,12 +41,12 @@ func TestSealMsg1_Layout(t *testing.T) {
 // Without a cookie MAC2 is random: a MAC computed from an empty cookie would
 // be recomputable by any observer and fingerprint the protocol.
 func TestSealMsg1_WithoutCookie_MAC2Random(t *testing.T) {
-	serverPub := testServerPubKey(1)
+	serverPubKey := testServerPubKey(1)
 	msg1 := testNoiseMsg()
-	mac1 := ComputeMAC1(msg1, serverPub, NoiseIKnossPSK)
+	mac1 := ComputeMAC1(msg1, serverPubKey, NoiseIKnossPSK)
 
-	first := sealMsg1(msg1, serverPub, nil, NoiseIKnossPSK)
-	second := sealMsg1(msg1, serverPub, nil, NoiseIKnossPSK)
+	first := sealMsg1(msg1, serverPubKey, nil, NoiseIKnossPSK)
+	second := sealMsg1(msg1, serverPubKey, nil, NoiseIKnossPSK)
 	firstMAC2 := first[len(first)-MAC2Size:]
 	secondMAC2 := second[len(second)-MAC2Size:]
 
@@ -62,13 +62,13 @@ func TestSealMsg1_WithoutCookie_MAC2Random(t *testing.T) {
 }
 
 func TestUnsealMsg1_RoundTrip(t *testing.T) {
-	serverPub := testServerPubKey(1)
+	serverPubKey := testServerPubKey(1)
 	cookie := make([]byte, CookieSize)
 	cookie[0] = 9
 
 	for _, pattern := range supportedPatterns {
 		msg1 := testNoiseMsgFor(pattern)
-		env, err := unsealMsg1(sealMsg1(msg1, serverPub, cookie, pattern), serverPub, pattern)
+		env, err := unsealMsg1(sealMsg1(msg1, serverPubKey, cookie, pattern), serverPubKey, pattern)
 		if err != nil {
 			t.Fatalf("pattern %d: unexpected error: %v", pattern, err)
 		}
@@ -85,27 +85,27 @@ func TestUnsealMsg1_RoundTrip(t *testing.T) {
 }
 
 func TestUnsealMsg1_InvalidMAC1(t *testing.T) {
-	serverPub := testServerPubKey(1)
+	serverPubKey := testServerPubKey(1)
 	msg1 := testNoiseMsg()
 
 	t.Run("wrong server key", func(t *testing.T) {
-		sealed := sealMsg1(msg1, serverPub, nil, NoiseIK)
+		sealed := sealMsg1(msg1, serverPubKey, nil, NoiseIK)
 		if _, err := unsealMsg1(sealed, testServerPubKey(2), NoiseIK); err != ErrInvalidMAC1 {
 			t.Fatalf("expected ErrInvalidMAC1, got %v", err)
 		}
 	})
 	t.Run("corrupted msg1", func(t *testing.T) {
-		sealed := sealMsg1(msg1, serverPub, nil, NoiseIK)
+		sealed := sealMsg1(msg1, serverPubKey, nil, NoiseIK)
 		sealed[patternSize]++
-		if _, err := unsealMsg1(sealed, serverPub, NoiseIK); err != ErrInvalidMAC1 {
+		if _, err := unsealMsg1(sealed, serverPubKey, NoiseIK); err != ErrInvalidMAC1 {
 			t.Fatalf("expected ErrInvalidMAC1, got %v", err)
 		}
 	})
 	t.Run("pattern relabeled", func(t *testing.T) {
 		// The pattern is bound into the MAC1 key, so relabeling breaks MAC1.
-		sealed := sealMsg1(testNoiseMsgFor(NoiseIKnossPSK), serverPub, nil, NoiseIK)
+		sealed := sealMsg1(testNoiseMsgFor(NoiseIKnossPSK), serverPubKey, nil, NoiseIK)
 		sealed[0] = byte(NoiseIKnossPSK)
-		if _, err := unsealMsg1(sealed, serverPub, NoiseIKnossPSK); err != ErrInvalidMAC1 {
+		if _, err := unsealMsg1(sealed, serverPubKey, NoiseIKnossPSK); err != ErrInvalidMAC1 {
 			t.Fatalf("expected ErrInvalidMAC1, got %v", err)
 		}
 	})
@@ -114,7 +114,7 @@ func TestUnsealMsg1_InvalidMAC1(t *testing.T) {
 // The envelope must hold at least the pattern's ephemeral key: a shorter one
 // is rejected before MAC1, a long enough one reaches the MAC1 check.
 func TestUnsealMsg1_MinimumSizeFollowsPattern(t *testing.T) {
-	serverPub := testServerPubKey(1)
+	serverPubKey := testServerPubKey(1)
 	for _, pattern := range supportedPatterns {
 		size, err := ephemeralKeySize(pattern)
 		if err != nil {
@@ -123,10 +123,10 @@ func TestUnsealMsg1_MinimumSizeFollowsPattern(t *testing.T) {
 		minimum := make([]byte, envelopeOverhead+size)
 		minimum[0] = byte(pattern)
 
-		if _, err := unsealMsg1(minimum[:len(minimum)-1], serverPub, pattern); !errors.Is(err, ErrMsgTooShort) {
+		if _, err := unsealMsg1(minimum[:len(minimum)-1], serverPubKey, pattern); !errors.Is(err, ErrMsgTooShort) {
 			t.Fatalf("pattern %d: one byte short: error = %v, want %v", pattern, err, ErrMsgTooShort)
 		}
-		if _, err := unsealMsg1(minimum, serverPub, pattern); !errors.Is(err, ErrInvalidMAC1) {
+		if _, err := unsealMsg1(minimum, serverPubKey, pattern); !errors.Is(err, ErrInvalidMAC1) {
 			t.Fatalf("pattern %d: minimum size: error = %v, want %v", pattern, err, ErrInvalidMAC1)
 		}
 	}

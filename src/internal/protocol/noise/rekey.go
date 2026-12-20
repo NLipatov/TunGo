@@ -17,7 +17,7 @@ func (h *Handshake) StartRekeyV3(prologue []byte) (msg1 []byte, err error) {
 		Private: h.clientPrivKey,
 		Public:  h.clientPubKey,
 	},
-		h.peerPubKey,
+		h.serverPubKey,
 		prologue,
 		nil, // ts is only sent in the initial handshake; the tunnel AEAD already rejects rekey replays
 		h.psk,
@@ -38,7 +38,7 @@ func (h *Handshake) RespondRekey(prologue, msg1 []byte, pattern HandshakePattern
 	s2c []byte,
 	err error,
 ) {
-	serverPubKey, serverPrivKey, err := h.staticKeyPair(pattern)
+	serverPubKey, serverPrivKey, err := h.serverStaticKeyPair(pattern)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -50,15 +50,15 @@ func (h *Handshake) RespondRekey(prologue, msg1 []byte, pattern HandshakePattern
 		prologue,
 		msg1,
 		pattern,
-		func(peerStaticPub, payload []byte) (peer serverconfig.AllowedPeer, reply []byte, err error) {
-			peer, found := h.allowedPeers.Lookup(peerStaticPub)
+		func(clientPubKey, payload []byte) (peer serverconfig.AllowedPeer, reply []byte, err error) {
+			peer, found := h.allowedPeers.Lookup(clientPubKey)
 			if !found {
 				return serverconfig.AllowedPeer{}, nil, ErrUnknownPeer
 			}
 			if !peer.Enabled {
 				return serverconfig.AllowedPeer{}, nil, ErrPeerDisabled
 			}
-			if !bytes.Equal(peerStaticPub, h.authenticatedClientPubKey) {
+			if !bytes.Equal(clientPubKey, h.authenticatedClientPubKey) {
 				return serverconfig.AllowedPeer{}, nil, ErrUnknownPeer
 			}
 			return peer, nil, nil
@@ -79,7 +79,7 @@ func (h *Handshake) FinishRekeyV3(msg2 []byte) (c2s, s2c []byte, err error) {
 	}
 	h.pendingRekey = nil
 	defer zeroizeLocalEphemeral(state)
-	_, material, err := finish(state, h.peerPubKey, msg2)
+	_, material, err := finish(state, h.serverPubKey, msg2)
 	if err != nil {
 		return nil, nil, err
 	}

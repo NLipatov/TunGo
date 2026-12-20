@@ -161,14 +161,14 @@ func TestCookieReply_KeySeparatedByPattern(t *testing.T) {
 		t.Fatal(err)
 	}
 	clientIP := netip.MustParseAddr("10.0.0.5")
-	ephemeral := make([]byte, IKEphemeralSize)
+	clientEphemeral := make([]byte, IKEphemeralSize)
 	serverPubKey := testServerPubKey(1)
 
-	reply, err := cm.CreateCookieReply(clientIP, ephemeral, serverPubKey, NoiseIK)
+	reply, err := cm.CreateCookieReply(clientIP, clientEphemeral, serverPubKey, NoiseIK)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := DecryptCookieReply(reply, ephemeral, serverPubKey, NoiseIKnossPSK); err == nil {
+	if _, err := DecryptCookieReply(reply, clientEphemeral, serverPubKey, NoiseIKnossPSK); err == nil {
 		t.Fatal("an IK cookie reply must not decrypt as IKnoss+psk2")
 	}
 }

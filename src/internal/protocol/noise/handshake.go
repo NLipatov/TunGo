@@ -24,7 +24,7 @@ type HandshakeTransport interface {
 type AllowedPeersLookup interface {
 	// Lookup returns peer authz data for the given public key.
 	// found=false means unknown peer.
-	Lookup(pubKey []byte) (peer serverConfig.AllowedPeer, found bool)
+	Lookup(clientPubKey []byte) (peer serverConfig.AllowedPeer, found bool)
 }
 
 type Handshake struct {
@@ -45,7 +45,7 @@ type Handshake struct {
 	clientPubKey  []byte
 	clientPrivKey []byte
 	psk           []byte
-	peerPubKey    []byte // Server's public key (client perspective)
+	serverPubKey  []byte
 
 	// Authentication result (server-side)
 	authenticatedClientPubKey []byte
@@ -101,7 +101,7 @@ func NewHandshakeClient(
 		clientPubKey:  clientPubKey,
 		clientPrivKey: clientPrivKey,
 		psk:           psk,
-		peerPubKey:    serverPubKey,
+		serverPubKey:  serverPubKey,
 	}
 }
 
@@ -114,7 +114,7 @@ func (h *Handshake) ClientPubKey() []byte {
 	return h.authenticatedClientPubKey
 }
 
-func (h *Handshake) staticKeyPair(pattern HandshakePattern) (pub []byte, priv []byte, err error) {
+func (h *Handshake) serverStaticKeyPair(pattern HandshakePattern) (pubKey []byte, privKey []byte, err error) {
 	switch pattern {
 	case NoiseIK:
 		return h.serverX25519PubKey, h.serverX25519PrivKey, nil
@@ -125,19 +125,19 @@ func (h *Handshake) staticKeyPair(pattern HandshakePattern) (pub []byte, priv []
 }
 
 func (h *Handshake) ServerSideHandshake(conn HandshakeTransport) (int, error) {
-	raw, err := readMsg(conn)
+	sealedMsg1, err := readMsg(conn)
 	if err != nil {
 		return 0, fmt.Errorf("noise: read msg1: %w", err)
 	}
-	if len(raw) == 0 {
+	if len(sealedMsg1) == 0 {
 		return 0, fmt.Errorf("noise: empty msg1")
 	}
-	pattern := HandshakePattern(raw[0])
-	serverStaticPub, serverStaticPriv, err := h.staticKeyPair(pattern)
+	pattern := HandshakePattern(sealedMsg1[0])
+	serverPubKey, serverPrivKey, err := h.serverStaticKeyPair(pattern)
 	if err != nil {
 		return 0, fmt.Errorf("noise: could not get server key pair: %w", err)
 	}
-	msg1Envelope, err := unsealMsg1(raw, serverStaticPub, pattern)
+	msg1Envelope, err := unsealMsg1(sealedMsg1, serverPubKey, pattern)
 	if err != nil {
 		return 0, fmt.Errorf("noise: unseal msg1: %w", err)
 	}
@@ -151,14 +151,14 @@ func (h *Handshake) ServerSideHandshake(conn HandshakeTransport) (int, error) {
 		return 0, err
 	}
 	outcome, err := respond(noiselib.DHKey{
-		Private: serverStaticPriv,
-		Public:  serverStaticPub,
+		Private: serverPrivKey,
+		Public:  serverPubKey,
 	},
 		nil,
 		msg1,
 		pattern,
-		func(peerStaticPub, payload []byte) (peer serverConfig.AllowedPeer, reply []byte, err error) {
-			peer, found := h.allowedPeers.Lookup(peerStaticPub)
+		func(clientPubKey, payload []byte) (peer serverConfig.AllowedPeer, reply []byte, err error) {
+			peer, found := h.allowedPeers.Lookup(clientPubKey)
 			if !found {
 				return serverConfig.AllowedPeer{}, nil, ErrUnknownPeer
 			}
@@ -182,7 +182,7 @@ func (h *Handshake) ServerSideHandshake(conn HandshakeTransport) (int, error) {
 }
 
 func (h *Handshake) enforceCookieIfNeeded(
-	conn io.Writer,
+	writer io.Writer,
 	remoteAddr net.Addr,
 	msg1, mac1, mac2 []byte,
 	pattern HandshakePattern,
@@ -190,7 +190,7 @@ func (h *Handshake) enforceCookieIfNeeded(
 	if !h.loadMonitor.UnderLoad() {
 		return nil
 	}
-	e, err := ExtractClientEphemeral(msg1, pattern)
+	clientEphemeral, err := ExtractClientEphemeral(msg1, pattern)
 	if err != nil {
 		return err
 	}
@@ -201,42 +201,42 @@ func (h *Handshake) enforceCookieIfNeeded(
 	if h.cookieManager.VerifyMAC2ForClient(msg1, mac1, mac2, clientIP, pattern) {
 		return nil
 	}
-	serverStaticPub, _, err := h.staticKeyPair(pattern)
+	serverPubKey, _, err := h.serverStaticKeyPair(pattern)
 	if err != nil {
 		return err
 	}
-	reply, err := h.cookieManager.CreateCookieReply(clientIP, e, serverStaticPub, pattern)
+	cookieReply, err := h.cookieManager.CreateCookieReply(clientIP, clientEphemeral, serverPubKey, pattern)
 	if err != nil {
 		return fmt.Errorf("noise: create cookie reply: %w", err)
 	}
-	if _, err := conn.Write(reply); err != nil {
+	if _, err := writer.Write(cookieReply); err != nil {
 		return fmt.Errorf("noise: send cookie reply: %w", err)
 	}
 	return ErrCookieRequired
 }
 
 func respond(
-	responderStaticPair noiselib.DHKey,
+	serverStaticKeyPair noiselib.DHKey,
 	prologue, msg1 []byte,
-	handshakePattern HandshakePattern,
-	validatePeer func(peerStaticPub, payload []byte) (
+	pattern HandshakePattern,
+	validatePeer func(clientPubKey, payload []byte) (
 		peer serverConfig.AllowedPeer,
 		reply []byte,
 		err error,
 	),
 ) (respondOutcome, error) {
 	state, err := newHandshakeState(
-		handshakePattern,
+		pattern,
 		noiselib.Config{
 			Initiator:     false,
-			StaticKeypair: responderStaticPair,
+			StaticKeypair: serverStaticKeyPair,
 			Prologue:      prologue,
 		},
 	)
 	if err != nil {
 		return respondOutcome{}, fmt.Errorf("noise: handshake state: %w", err)
 	}
-	if handshakePattern == NoiseIK {
+	if pattern == NoiseIK {
 		defer zeroizeLocalEphemeral(state)
 	}
 	payload, _, _, err := state.ReadMessage(nil, msg1)
@@ -247,7 +247,7 @@ func respond(
 	if err != nil {
 		return respondOutcome{}, err
 	}
-	if handshakePattern == NoiseIKnossPSK {
+	if pattern == NoiseIKnossPSK {
 		if err := state.SetPresharedKey(peer.PresharedKey); err != nil {
 			return respondOutcome{}, fmt.Errorf("noise: set psk: %w", err)
 		}
@@ -268,24 +268,24 @@ func respond(
 }
 
 func (h *Handshake) ClientSideHandshake(conn io.ReadWriter) error {
-	handshakePattern := NoiseIKnossPSK
-	initiatorStaticKeyPair := noiselib.DHKey{
+	pattern := NoiseIKnossPSK
+	clientStaticKeyPair := noiselib.DHKey{
 		Private: h.clientPrivKey,
 		Public:  h.clientPubKey,
 	}
 	msg1, state, err := initiate(
-		initiatorStaticKeyPair,
-		h.peerPubKey,
+		clientStaticKeyPair,
+		h.serverPubKey,
 		nil, // no prologue
 		nil, // no payload
 		h.psk,
-		handshakePattern,
+		pattern,
 	)
 	if err != nil {
 		return err
 	}
 	defer zeroizeLocalEphemeral(state)
-	sealedMsg1 := sealMsg1(msg1, h.peerPubKey, h.cookie, handshakePattern)
+	sealedMsg1 := sealMsg1(msg1, h.serverPubKey, h.cookie, pattern)
 	if _, err := conn.Write(sealedMsg1); err != nil {
 		return fmt.Errorf("noise: send msg1: %w", err)
 	}
@@ -297,11 +297,11 @@ func (h *Handshake) ClientSideHandshake(conn io.ReadWriter) error {
 		if h.cookie != nil {
 			return fmt.Errorf("noise: unexpected cookie reply on retry")
 		}
-		e, err := ExtractClientEphemeral(msg1, handshakePattern)
+		clientEphemeral, err := ExtractClientEphemeral(msg1, pattern)
 		if err != nil {
 			return err
 		}
-		cookie, err := DecryptCookieReply(response, e, h.peerPubKey, handshakePattern)
+		cookie, err := DecryptCookieReply(response, clientEphemeral, h.serverPubKey, pattern)
 		if err != nil {
 			return fmt.Errorf("noise: decrypt cookie: %w", err)
 		}
@@ -309,7 +309,7 @@ func (h *Handshake) ClientSideHandshake(conn io.ReadWriter) error {
 		zeroizeLocalEphemeral(state)
 		return h.ClientSideHandshake(conn)
 	}
-	_, material, err := finish(state, h.peerPubKey, response)
+	_, material, err := finish(state, h.serverPubKey, response)
 	if err != nil {
 		return err
 	}
@@ -347,16 +347,16 @@ func newHandshakeState(pattern HandshakePattern, c noiselib.Config) (*noiselib.H
 }
 
 func initiate(
-	initiatorStaticKeyPair noiselib.DHKey,
-	peerStaticPubKey []byte,
+	clientStaticKeyPair noiselib.DHKey,
+	serverPubKey []byte,
 	prologue, payload, psk []byte,
-	handshakePattern HandshakePattern,
+	pattern HandshakePattern,
 ) (msg1 []byte, state *noiselib.HandshakeState, err error) {
-	state, err = newHandshakeState(handshakePattern,
+	state, err = newHandshakeState(pattern,
 		noiselib.Config{
 			Initiator:     true,
-			StaticKeypair: initiatorStaticKeyPair,
-			PeerStatic:    peerStaticPubKey,
+			StaticKeypair: clientStaticKeyPair,
+			PeerStatic:    serverPubKey,
 			Prologue:      prologue,
 			PresharedKey:  psk,
 		},
@@ -374,7 +374,7 @@ func initiate(
 
 func finish(
 	state *noiselib.HandshakeState,
-	peerPubKey []byte,
+	serverPubKey []byte,
 	msg2 []byte,
 ) (payload []byte, material sessionMaterial, err error) {
 	payload, cs1, cs2, err := state.ReadMessage(nil, msg2)
@@ -384,7 +384,7 @@ func finish(
 	if cs1 == nil || cs2 == nil {
 		return nil, sessionMaterial{}, fmt.Errorf("noise: handshake not complete after msg2")
 	}
-	if !bytes.Equal(state.PeerStatic(), peerPubKey) {
+	if !bytes.Equal(state.PeerStatic(), serverPubKey) {
 		return nil, sessionMaterial{}, fmt.Errorf("noise: server static key mismatch")
 	}
 	return payload, extractSessionMaterial(cs1, cs2, state.ChannelBinding()), nil

@@ -452,11 +452,11 @@ func (t *cookieRetryTransport) Write(p []byte) (int, error) {
 	}
 
 	if t.writes == 1 || (t.writes == 2 && t.cookieReplyOnRetry) {
-		ephemeral, err := ExtractClientEphemeral(env.msg1, pattern)
+		clientEphemeral, err := ExtractClientEphemeral(env.msg1, pattern)
 		if err != nil {
 			t.t.Fatalf("failed to extract client ephemeral: %v", err)
 		}
-		reply, err := t.cookieManager.CreateCookieReply(t.clientIP, ephemeral, t.serverKP.Public, pattern)
+		reply, err := t.cookieManager.CreateCookieReply(t.clientIP, clientEphemeral, t.serverKP.Public, pattern)
 		if err != nil {
 			t.t.Fatalf("failed to create cookie reply: %v", err)
 		}
@@ -479,9 +479,9 @@ func (t *cookieRetryTransport) Write(p []byte) (int, error) {
 
 func (t *cookieRetryTransport) Close() error { return nil }
 
-// newClientMsg1WithVersion builds a sealed legacy IK msg1; serverPub is the
+// newClientMsg1WithVersion builds a sealed legacy IK msg1; serverPubKey is the
 // server's X25519 key.
-func newClientMsg1WithVersion(t *testing.T, clientPriv, clientPub, serverPub []byte) []byte {
+func newClientMsg1WithVersion(t *testing.T, clientPriv, clientPub, serverPubKey []byte) []byte {
 	t.Helper()
 	hs, err := noiselib.NewHandshakeState(noiselib.Config{
 		CipherSuite: ikCipherSuite,
@@ -491,7 +491,7 @@ func newClientMsg1WithVersion(t *testing.T, clientPriv, clientPub, serverPub []b
 			Private: clientPriv,
 			Public:  clientPub,
 		},
-		PeerStatic: serverPub,
+		PeerStatic: serverPubKey,
 	})
 	if err != nil {
 		t.Fatalf("failed to create client handshake state: %v", err)
@@ -500,7 +500,7 @@ func newClientMsg1WithVersion(t *testing.T, clientPriv, clientPub, serverPub []b
 	if err != nil {
 		t.Fatalf("failed to write msg1: %v", err)
 	}
-	return sealMsg1(msg1, serverPub, nil, NoiseIK)
+	return sealMsg1(msg1, serverPubKey, nil, NoiseIK)
 }
 
 func TestHandshake_Server_ReadError(t *testing.T) {
@@ -670,15 +670,15 @@ func TestHandshake_Server_ErrorBranches(t *testing.T) {
 	})
 
 	t.Run("server invalid key fails during msg1 read", func(t *testing.T) {
-		serverPub := []byte{1}
+		serverPubKey := []byte{1}
 		serverPriv := []byte{2}
 		noiseMsg := bytes.Repeat([]byte{3}, len(testNoiseMsgFor(NoiseIK)))
-		msg := sealMsg1(noiseMsg, serverPub, nil, NoiseIK)
+		msg := sealMsg1(noiseMsg, serverPubKey, nil, NoiseIK)
 
 		h := NewHandshakeServer(
 			nil,
 			nil,
-			serverPub,
+			serverPubKey,
 			serverPriv,
 			newTestAllowedPeers(nil),
 			mustCookieManager(t),
@@ -695,14 +695,14 @@ func TestHandshake_Server_ErrorBranches(t *testing.T) {
 	t.Run("server read msg1 crypto failure", func(t *testing.T) {
 		keys := newTestServerKeys(t)
 		for _, tc := range []struct {
-			pattern   HandshakePattern
-			serverPub []byte
+			pattern      HandshakePattern
+			serverPubKey []byte
 		}{
 			{NoiseIK, keys.x25519.Public},
 			{NoiseIKnossPSK, keys.mlkem.Public},
 		} {
 			noiseMsg := bytes.Repeat([]byte{0xAA}, len(testNoiseMsgFor(tc.pattern)))
-			msg := sealMsg1(noiseMsg, tc.serverPub, nil, tc.pattern)
+			msg := sealMsg1(noiseMsg, tc.serverPubKey, nil, tc.pattern)
 			h := newTestServer(t, keys, mustCookieManager(t), NewLoadMonitor(DefaultLoadThreshold))
 
 			_, err := h.ServerSideHandshake(&queueTransport{reads: [][]byte{msg}})
@@ -839,14 +839,14 @@ func TestHandshake_CookieReplyUsesPatternServerKey(t *testing.T) {
 	h := newTestServer(t, keys, cm, lm)
 
 	for _, tc := range []struct {
-		pattern   HandshakePattern
-		serverPub []byte
+		pattern      HandshakePattern
+		serverPubKey []byte
 	}{
 		{NoiseIK, keys.x25519.Public},
 		{NoiseIKnossPSK, keys.mlkem.Public},
 	} {
 		msg1 := testNoiseMsgFor(tc.pattern)
-		env, err := unsealMsg1(sealMsg1(msg1, tc.serverPub, nil, tc.pattern), tc.serverPub, tc.pattern)
+		env, err := unsealMsg1(sealMsg1(msg1, tc.serverPubKey, nil, tc.pattern), tc.serverPubKey, tc.pattern)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -854,11 +854,11 @@ func TestHandshake_CookieReplyUsesPatternServerKey(t *testing.T) {
 		if err := h.enforceCookieIfNeeded(tr, tr.RemoteAddr(), env.msg1, env.mac1, env.mac2, env.pattern); !errors.Is(err, ErrCookieRequired) {
 			t.Fatalf("pattern %d: expected ErrCookieRequired, got %v", tc.pattern, err)
 		}
-		ephemeral, err := ExtractClientEphemeral(env.msg1, tc.pattern)
+		clientEphemeral, err := ExtractClientEphemeral(env.msg1, tc.pattern)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := DecryptCookieReply(tr.writes[0], ephemeral, tc.serverPub, tc.pattern); err != nil {
+		if _, err := DecryptCookieReply(tr.writes[0], clientEphemeral, tc.serverPubKey, tc.pattern); err != nil {
 			t.Fatalf("pattern %d: cookie reply not bound to the pattern's server key: %v", tc.pattern, err)
 		}
 	}
@@ -868,16 +868,16 @@ func TestStaticKeyPair_SelectsByPattern(t *testing.T) {
 	keys := newTestServerKeys(t)
 	h := newTestServer(t, keys, mustCookieManager(t), NewLoadMonitor(DefaultLoadThreshold))
 
-	pub, priv, err := h.staticKeyPair(NoiseIK)
+	pub, priv, err := h.serverStaticKeyPair(NoiseIK)
 	if err != nil || !bytes.Equal(pub, keys.x25519.Public) || !bytes.Equal(priv, keys.x25519.Private) {
 		t.Fatalf("IK must use the X25519 pair, err=%v", err)
 	}
-	pub, priv, err = h.staticKeyPair(NoiseIKnossPSK)
+	pub, priv, err = h.serverStaticKeyPair(NoiseIKnossPSK)
 	if err != nil || !bytes.Equal(pub, keys.mlkem.Public) || !bytes.Equal(priv, keys.mlkem.Private) {
 		t.Fatalf("IKnoss+psk2 must use the ML-KEM pair, err=%v", err)
 	}
 	for _, pattern := range []HandshakePattern{0, 3, 255} {
-		if _, _, err := h.staticKeyPair(pattern); !errors.Is(err, ErrUnsupportedHandshakePattern) {
+		if _, _, err := h.serverStaticKeyPair(pattern); !errors.Is(err, ErrUnsupportedHandshakePattern) {
 			t.Fatalf("pattern %d: expected ErrUnsupportedHandshakePattern, got %v", pattern, err)
 		}
 	}
@@ -980,8 +980,8 @@ func TestRespond_PassesPeerAndPayloadAndReturnsReply(t *testing.T) {
 	}
 
 	outcome, err := respond(serverKP, prologue, msg1, NoiseIK,
-		func(peerStaticPub, payload []byte) (serverconfig.AllowedPeer, []byte, error) {
-			if !bytes.Equal(peerStaticPub, clientKP.Public) {
+		func(clientPubKey, payload []byte) (serverconfig.AllowedPeer, []byte, error) {
+			if !bytes.Equal(clientPubKey, clientKP.Public) {
 				t.Fatal("validatePeer got wrong peer static key")
 			}
 			if !bytes.Equal(payload, []byte("hello")) {
@@ -1354,11 +1354,11 @@ func checkTransportCookie(t *testing.T, conn HandshakeTransport, wantIP netip.Ad
 	if err := handshake.enforceCookieIfNeeded(conn, conn.RemoteAddr(), env.msg1, env.mac1, env.mac2, env.pattern); !errors.Is(err, ErrCookieRequired) {
 		t.Fatalf("cookie challenge result = %v", err)
 	}
-	ephemeral, err := ExtractClientEphemeral(env.msg1, NoiseIK)
+	clientEphemeral, err := ExtractClientEphemeral(env.msg1, NoiseIK)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cookie, err := DecryptCookieReply(readReply(), ephemeral, handshake.serverX25519PubKey, NoiseIK)
+	cookie, err := DecryptCookieReply(readReply(), clientEphemeral, handshake.serverX25519PubKey, NoiseIK)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -28,11 +28,11 @@ type msg1Envelope struct {
 	mac2    []byte
 }
 
-func sealMsg1(msg1, serverPub, cookie []byte, pattern HandshakePattern) []byte {
+func sealMsg1(msg1, serverPubKey, cookie []byte, pattern HandshakePattern) []byte {
 	payload := make([]byte, patternSize+len(msg1)+MAC1Size+MAC2Size)
 	payload[0] = byte(pattern)
 	copy(payload[patternSize:], msg1)
-	mac1 := ComputeMAC1(msg1, serverPub, pattern)
+	mac1 := ComputeMAC1(msg1, serverPubKey, pattern)
 	copy(payload[patternSize+len(msg1):], mac1)
 	mac2 := payload[patternSize+len(msg1)+MAC1Size:]
 	if len(cookie) == 0 {
@@ -43,7 +43,7 @@ func sealMsg1(msg1, serverPub, cookie []byte, pattern HandshakePattern) []byte {
 	return payload
 }
 
-func unsealMsg1(sealedMsg1, serverPublicKey []byte, pattern HandshakePattern) (msg1Envelope, error) {
+func unsealMsg1(sealedMsg1, serverPubKey []byte, pattern HandshakePattern) (msg1Envelope, error) {
 	keySize, err := ephemeralKeySize(pattern)
 	if err != nil {
 		return msg1Envelope{}, err
@@ -56,7 +56,7 @@ func unsealMsg1(sealedMsg1, serverPublicKey []byte, pattern HandshakePattern) (m
 	msg1Len := len(sealedMsg1) - MAC1Size - MAC2Size
 	msg1 := sealedMsg1[:msg1Len]
 	mac1 := sealedMsg1[msg1Len : msg1Len+MAC1Size]
-	if !VerifyMAC1(msg1, mac1, serverPublicKey, pattern) {
+	if !VerifyMAC1(msg1, mac1, serverPubKey, pattern) {
 		return msg1Envelope{}, ErrInvalidMAC1
 	}
 	mac2 := sealedMsg1[msg1Len+MAC1Size : msg1Len+MAC1Size+MAC2Size]

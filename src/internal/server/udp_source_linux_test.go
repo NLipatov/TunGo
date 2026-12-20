@@ -91,8 +91,8 @@ func TestUDPRepliesUseRequestDestination(t *testing.T) {
 			srv, err := serverudp.New(ctx, struct {
 				io.Reader
 				io.Writer
-			}{tunReader, io.Discard}, listener, repo, func() *noise.IKHandshake {
-				return noise.NewIKHandshakeServer(serverMLKEM.Public, serverMLKEM.Private, serverPub, serverPriv[:], allowed, cookies, noise.NewLoadMonitor(noise.DefaultLoadThreshold), func(w io.Writer) io.Writer {
+			}{tunReader, io.Discard}, listener, repo, func() *noise.Handshake {
+				return noise.NewHandshakeServer(serverMLKEM.Public, serverMLKEM.Private, serverPub, serverPriv[:], allowed, cookies, noise.NewLoadMonitor(noise.DefaultLoadThreshold), func(w io.Writer) io.Writer {
 					return fragment.NewWriter(w, udptransport.FragmentBudget(settings.DefaultMTU))
 				})
 			}, netip.MustParsePrefix("10.0.1.0/24"), netip.Prefix{}, settings.DefaultMTU)
@@ -132,7 +132,7 @@ func TestUDPRepliesUseRequestDestination(t *testing.T) {
 				return conn
 			}
 			client := dial()
-			handshake := noise.NewIKHandshakeClient(clientMLKEM.Public, clientMLKEM.Private, psk, serverMLKEM.Public)
+			handshake := noise.NewHandshakeClient(clientMLKEM.Public, clientMLKEM.Private, psk, serverMLKEM.Public)
 			if err := handshake.ClientSideHandshake(fragment.NewReaderWriter(client, client, udptransport.FragmentBudget(settings.DefaultMTU))); err != nil {
 				t.Fatalf("handshake with %s: %v", destination, err)
 			}

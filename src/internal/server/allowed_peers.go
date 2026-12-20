@@ -17,12 +17,12 @@ func newAllowedPeers(peers []serverconfig.AllowedPeer) *allowedPeers {
 	return lookup
 }
 
-func (a *allowedPeers) Lookup(pubKey []byte) (serverconfig.AllowedPeer, bool) {
+func (a *allowedPeers) Lookup(clientPubKey []byte) (serverconfig.AllowedPeer, bool) {
 	peers := a.peers.Load()
 	if peers == nil {
 		return serverconfig.AllowedPeer{}, false
 	}
-	peer, ok := (*peers)[string(pubKey)]
+	peer, ok := (*peers)[string(clientPubKey)]
 	if !ok {
 		return serverconfig.AllowedPeer{}, false
 	}

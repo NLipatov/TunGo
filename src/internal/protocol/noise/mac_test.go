@@ -155,11 +155,11 @@ func TestExtractClientEphemeral(t *testing.T) {
 		{NoiseIKnossPSK, IKnossEphemeralSize},
 	} {
 		msg1 := testNoiseMsgOfSize(tc.size + 64)
-		ephemeral, err := ExtractClientEphemeral(msg1, tc.pattern)
+		clientEphemeral, err := ExtractClientEphemeral(msg1, tc.pattern)
 		if err != nil {
 			t.Fatalf("pattern %d: %v", tc.pattern, err)
 		}
-		if !bytes.Equal(ephemeral, msg1[:tc.size]) {
+		if !bytes.Equal(clientEphemeral, msg1[:tc.size]) {
 			t.Fatalf("pattern %d: ephemeral is not the first %d bytes of msg1", tc.pattern, tc.size)
 		}
 

@@ -165,14 +165,14 @@ func (t *queueTransport) Close() error { return nil }
 
 func (t *queueTransport) RemoteAddr() net.Addr { return nil }
 
-func testIKInitiator(t *testing.T, clientKP noiselib.DHKey, serverPub, prologue []byte) *noiselib.HandshakeState {
+func testIKInitiator(t *testing.T, clientKP noiselib.DHKey, serverPubKey, prologue []byte) *noiselib.HandshakeState {
 	t.Helper()
 	hs, err := noiselib.NewHandshakeState(noiselib.Config{
 		CipherSuite:   ikCipherSuite,
 		Pattern:       noiselib.HandshakeIK,
 		Initiator:     true,
 		StaticKeypair: clientKP,
-		PeerStatic:    serverPub,
+		PeerStatic:    serverPubKey,
 		Prologue:      prologue,
 	})
 	if err != nil {
