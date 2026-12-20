@@ -44,7 +44,7 @@ func New(
 	tun io.ReadWriter,
 	conn *net.UDPConn,
 	peers *session.Repository,
-	newHandshake func() *noise.IKHandshake,
+	newHandshake func() *noise.Handshake,
 	ipv4Subnet netip.Prefix,
 	ipv6Subnet netip.Prefix,
 	mtu int,

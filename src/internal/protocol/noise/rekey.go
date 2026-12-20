@@ -11,7 +11,7 @@ import (
 
 // StartRekeyV3 writes the IKhfs msg1 of an in-tunnel rehandshake bound to
 // prologue and keeps the initiator state until FinishRekeyV3.
-func (h *IKHandshake) StartRekeyV3(prologue []byte) (msg1 []byte, err error) {
+func (h *Handshake) StartRekeyV3(prologue []byte) (msg1 []byte, err error) {
 	pattern := NoiseIKnossPSK
 	msg1, state, err := initiate(noiselib.DHKey{
 		Private: h.clientPrivKey,
@@ -30,9 +30,9 @@ func (h *IKHandshake) StartRekeyV3(prologue []byte) (msg1 []byte, err error) {
 	return msg1, nil
 }
 
-// RespondRekey consumes the initiator's Noise IK or IKhfs message, authenticates the
+// RespondRekey consumes the initiator's Noise message, authenticates the
 // same client as the original session, and returns msg2 plus new traffic keys.
-func (h *IKHandshake) RespondRekey(prologue, msg1 []byte, pattern HandshakePattern) (
+func (h *Handshake) RespondRekey(prologue, msg1 []byte, pattern HandshakePattern) (
 	msg2 []byte,
 	c2s []byte,
 	s2c []byte,
@@ -72,7 +72,7 @@ func (h *IKHandshake) RespondRekey(prologue, msg1 []byte, pattern HandshakePatte
 
 // FinishRekeyV3 consumes the responder's msg2 and returns the new traffic keys.
 // The pending state is used once and zeroized whether or not msg2 is valid.
-func (h *IKHandshake) FinishRekeyV3(msg2 []byte) (c2s, s2c []byte, err error) {
+func (h *Handshake) FinishRekeyV3(msg2 []byte) (c2s, s2c []byte, err error) {
 	state := h.pendingRekey
 	if state == nil {
 		return nil, nil, fmt.Errorf("noise: no rekey in progress")

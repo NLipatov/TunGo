@@ -189,8 +189,8 @@ func (s *Server) newTCPTunnel(
 
 	server := tcp.New(
 		ctx, tun, listener, sessionManager,
-		func() *noise.IKHandshake {
-			return noise.NewIKHandshakeServer(
+		func() *noise.Handshake {
+			return noise.NewHandshakeServer(
 				s.configuration.MLKEMPublicKey,
 				s.configuration.MLKEMPrivateKey,
 				s.configuration.X25519PublicKey,
@@ -237,8 +237,8 @@ func (s *Server) newWSTunnel(
 
 	server := tcp.New(
 		ctx, tun, wsListener, sessionManager,
-		func() *noise.IKHandshake {
-			return noise.NewIKHandshakeServer(
+		func() *noise.Handshake {
+			return noise.NewHandshakeServer(
 				s.configuration.MLKEMPublicKey,
 				s.configuration.MLKEMPrivateKey,
 				s.configuration.X25519PublicKey,
@@ -275,8 +275,8 @@ func (s *Server) newUDPTunnel(
 	}
 	server, err := udp.New(
 		ctx, tun, conn, sessionManager,
-		func() *noise.IKHandshake {
-			return noise.NewIKHandshakeServer(
+		func() *noise.Handshake {
+			return noise.NewHandshakeServer(
 				s.configuration.MLKEMPublicKey,
 				s.configuration.MLKEMPrivateKey,
 				s.configuration.X25519PublicKey,

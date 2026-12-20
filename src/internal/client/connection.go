@@ -211,7 +211,7 @@ func (c *Client) handshake(
 		_ = conn.Close()
 		return nil, nil, nil, err
 	}
-	handshake := noise.NewIKHandshakeClient(
+	handshake := noise.NewHandshakeClient(
 		configuration.ClientMLKEMPublicKey,
 		configuration.ClientMLKEMPrivateKey,
 		configuration.PresharedKey,

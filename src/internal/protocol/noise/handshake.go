@@ -27,8 +27,7 @@ type AllowedPeersLookup interface {
 	Lookup(pubKey []byte) (peer serverConfig.AllowedPeer, found bool)
 }
 
-// IKHandshake implements Noise IK handshake with DoS protection.
-type IKHandshake struct {
+type Handshake struct {
 	id  [32]byte
 	c2s []byte
 	s2c []byte
@@ -72,16 +71,16 @@ type respondOutcome struct {
 	material     sessionMaterial
 }
 
-// NewIKHandshakeServer creates a new IK handshake for server-side use.
-func NewIKHandshakeServer(
+// NewHandshakeServer creates a new handshake for server-side use.
+func NewHandshakeServer(
 	serverMLKEM1024PubKey, serverMLKEM1024PrivKey []byte,
 	serverX25519PubKey, serverX25519PrivKey []byte,
 	allowedPeers AllowedPeersLookup,
 	cookieManager *CookieManager,
 	loadMonitor *LoadMonitor,
 	fragmentWriter func(io.Writer) io.Writer,
-) *IKHandshake {
-	return &IKHandshake{
+) *Handshake {
+	return &Handshake{
 		serverMLKEM1024PubKey:  serverMLKEM1024PubKey,
 		serverMLKEM1024PrivKey: serverMLKEM1024PrivKey,
 		serverX25519PubKey:     serverX25519PubKey,
@@ -93,12 +92,12 @@ func NewIKHandshakeServer(
 	}
 }
 
-// NewIKHandshakeClient creates a new IK handshake for client-side use.
-func NewIKHandshakeClient(
+// NewHandshakeClient creates a new handshake for client-side use.
+func NewHandshakeClient(
 	clientPubKey, clientPrivKey, psk []byte,
 	serverPubKey []byte,
-) *IKHandshake {
-	return &IKHandshake{
+) *Handshake {
+	return &Handshake{
 		clientPubKey:  clientPubKey,
 		clientPrivKey: clientPrivKey,
 		psk:           psk,
@@ -106,16 +105,16 @@ func NewIKHandshakeClient(
 	}
 }
 
-func (h *IKHandshake) ID() [32]byte              { return h.id }
-func (h *IKHandshake) KeyClientToServer() []byte { return h.c2s }
-func (h *IKHandshake) KeyServerToClient() []byte { return h.s2c }
+func (h *Handshake) ID() [32]byte              { return h.id }
+func (h *Handshake) KeyClientToServer() []byte { return h.c2s }
+func (h *Handshake) KeyServerToClient() []byte { return h.s2c }
 
 // ClientPubKey returns the authenticated client's static public key.
-func (h *IKHandshake) ClientPubKey() []byte {
+func (h *Handshake) ClientPubKey() []byte {
 	return h.authenticatedClientPubKey
 }
 
-func (h *IKHandshake) staticKeyPair(pattern HandshakePattern) (pub []byte, priv []byte, err error) {
+func (h *Handshake) staticKeyPair(pattern HandshakePattern) (pub []byte, priv []byte, err error) {
 	switch pattern {
 	case NoiseIK:
 		return h.serverX25519PubKey, h.serverX25519PrivKey, nil
@@ -125,7 +124,7 @@ func (h *IKHandshake) staticKeyPair(pattern HandshakePattern) (pub []byte, priv 
 	return nil, nil, ErrUnsupportedHandshakePattern
 }
 
-func (h *IKHandshake) ServerSideHandshake(conn HandshakeTransport) (int, error) {
+func (h *Handshake) ServerSideHandshake(conn HandshakeTransport) (int, error) {
 	raw, err := readMsg(conn)
 	if err != nil {
 		return 0, fmt.Errorf("noise: read msg1: %w", err)
@@ -182,7 +181,7 @@ func (h *IKHandshake) ServerSideHandshake(conn HandshakeTransport) (int, error) 
 	return outcome.clientID, nil
 }
 
-func (h *IKHandshake) enforceCookieIfNeeded(
+func (h *Handshake) enforceCookieIfNeeded(
 	conn io.Writer,
 	remoteAddr net.Addr,
 	msg1, mac1, mac2 []byte,
@@ -191,7 +190,10 @@ func (h *IKHandshake) enforceCookieIfNeeded(
 	if !h.loadMonitor.UnderLoad() {
 		return nil
 	}
-	clientEphemeral := ExtractClientEphemeral(msg1)
+	e, err := ExtractClientEphemeral(msg1, pattern)
+	if err != nil {
+		return err
+	}
 	clientIP, err := transport.NetipAddrFrom(remoteAddr)
 	if err != nil {
 		return err
@@ -203,7 +205,7 @@ func (h *IKHandshake) enforceCookieIfNeeded(
 	if err != nil {
 		return err
 	}
-	reply, err := h.cookieManager.CreateCookieReply(clientIP, clientEphemeral, serverStaticPub, pattern)
+	reply, err := h.cookieManager.CreateCookieReply(clientIP, e, serverStaticPub, pattern)
 	if err != nil {
 		return fmt.Errorf("noise: create cookie reply: %w", err)
 	}
@@ -265,7 +267,7 @@ func respond(
 	}, nil
 }
 
-func (h *IKHandshake) ClientSideHandshake(conn io.ReadWriter) error {
+func (h *Handshake) ClientSideHandshake(conn io.ReadWriter) error {
 	handshakePattern := NoiseIKnossPSK
 	initiatorStaticKeyPair := noiselib.DHKey{
 		Private: h.clientPrivKey,
@@ -295,7 +297,10 @@ func (h *IKHandshake) ClientSideHandshake(conn io.ReadWriter) error {
 		if h.cookie != nil {
 			return fmt.Errorf("noise: unexpected cookie reply on retry")
 		}
-		e := ExtractClientEphemeral(msg1)
+		e, err := ExtractClientEphemeral(msg1, handshakePattern)
+		if err != nil {
+			return err
+		}
 		cookie, err := DecryptCookieReply(response, e, h.peerPubKey, handshakePattern)
 		if err != nil {
 			return fmt.Errorf("noise: decrypt cookie: %w", err)
@@ -404,7 +409,7 @@ func extractSessionMaterial(
 	return material
 }
 
-func (h *IKHandshake) applySessionMaterial(material sessionMaterial) {
+func (h *Handshake) applySessionMaterial(material sessionMaterial) {
 	h.c2s = material.c2s
 	h.s2c = material.s2c
 	h.id = material.id

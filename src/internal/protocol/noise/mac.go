@@ -2,6 +2,7 @@ package noise
 
 import (
 	"crypto/hmac"
+
 	"tungo/internal/protocol/securemem"
 
 	"golang.org/x/crypto/blake2s"
@@ -25,9 +26,6 @@ const (
 
 	// MAC2Size is the size of MAC2 in bytes.
 	MAC2Size = 16
-
-	// EphemeralSize is the size of the ephemeral public key.
-	EphemeralSize = 32
 )
 
 // deriveMAC1Key derives the MAC1 key using BLAKE2s with full domain separation:
@@ -93,9 +91,13 @@ func VerifyMAC2(msg1, mac1, mac2, cookie []byte, pattern HandshakePattern) bool 
 }
 
 // ExtractClientEphemeral extracts the client's ephemeral public key from msg1.
-// The ephemeral is the first 32 bytes of the Noise IK msg1 (always plaintext).
-func ExtractClientEphemeral(msg1 []byte) []byte {
-	key := make([]byte, EphemeralSize)
-	copy(key, msg1)
-	return key
+func ExtractClientEphemeral(msg1 []byte, pattern HandshakePattern) ([]byte, error) {
+	keySize, err := ephemeralKeySize(pattern)
+	if err != nil {
+		return nil, err
+	}
+	if len(msg1) < keySize {
+		return nil, ErrMsgTooShort
+	}
+	return msg1[:keySize], nil
 }

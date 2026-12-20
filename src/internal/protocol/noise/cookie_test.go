@@ -52,7 +52,7 @@ func TestCookie_EncryptionDecryption(t *testing.T) {
 	}
 
 	clientIP := netip.MustParseAddr("10.0.0.5")
-	clientEphemeral := make([]byte, EphemeralSize)
+	clientEphemeral := make([]byte, IKEphemeralSize)
 	for i := range clientEphemeral {
 		clientEphemeral[i] = byte(i)
 	}
@@ -90,10 +90,10 @@ func TestCookie_BoundToClientEphemeral(t *testing.T) {
 	clientIP := netip.MustParseAddr("10.0.0.5")
 	serverPubKey := make([]byte, 32)
 
-	ephemeral1 := make([]byte, EphemeralSize)
+	ephemeral1 := make([]byte, IKEphemeralSize)
 	ephemeral1[0] = 1
 
-	ephemeral2 := make([]byte, EphemeralSize)
+	ephemeral2 := make([]byte, IKEphemeralSize)
 	ephemeral2[0] = 2
 
 	reply, err := cm.CreateCookieReply(clientIP, ephemeral1, serverPubKey, NoiseIK)
@@ -161,7 +161,7 @@ func TestCookieReply_KeySeparatedByPattern(t *testing.T) {
 		t.Fatal(err)
 	}
 	clientIP := netip.MustParseAddr("10.0.0.5")
-	ephemeral := make([]byte, EphemeralSize)
+	ephemeral := make([]byte, IKEphemeralSize)
 	serverPubKey := testServerPubKey(1)
 
 	reply, err := cm.CreateCookieReply(clientIP, ephemeral, serverPubKey, NoiseIK)
@@ -209,7 +209,7 @@ func TestCookie_ReplayWithDifferentEphemeral(t *testing.T) {
 	serverPubKey := make([]byte, 32)
 
 	// Original ephemeral
-	ephemeral1 := make([]byte, EphemeralSize)
+	ephemeral1 := make([]byte, IKEphemeralSize)
 	ephemeral1[0] = 1
 
 	// Create cookie reply bound to original ephemeral
@@ -219,7 +219,7 @@ func TestCookie_ReplayWithDifferentEphemeral(t *testing.T) {
 	}
 
 	// Attacker tries to use cookie with their own ephemeral
-	attackerEphemeral := make([]byte, EphemeralSize)
+	attackerEphemeral := make([]byte, IKEphemeralSize)
 	attackerEphemeral[0] = 99
 
 	_, err = DecryptCookieReply(reply, attackerEphemeral, serverPubKey, NoiseIK)
@@ -249,7 +249,7 @@ func TestIsCookieReply(t *testing.T) {
 }
 
 func TestDecryptCookieReply_InvalidFormat(t *testing.T) {
-	clientEphemeral := make([]byte, EphemeralSize)
+	clientEphemeral := make([]byte, IKEphemeralSize)
 	serverPubKey := make([]byte, 32)
 
 	// Too short
@@ -268,7 +268,7 @@ func TestDecryptCookieReply_InvalidFormat(t *testing.T) {
 }
 
 func TestDecryptCookieReply_ExactMinSize(t *testing.T) {
-	clientEphemeral := make([]byte, EphemeralSize)
+	clientEphemeral := make([]byte, IKEphemeralSize)
 	serverPubKey := make([]byte, 32)
 
 	// Exactly nonce size + overhead: too short for any plaintext content
@@ -373,7 +373,7 @@ func TestCookie_CreateAndValidateRoundTrip(t *testing.T) {
 	}
 
 	clientIP := netip.MustParseAddr("10.0.0.5")
-	eph := make([]byte, EphemeralSize)
+	eph := make([]byte, IKEphemeralSize)
 	eph[0] = 42
 	pub := make([]byte, 32)
 	pub[0] = 7
@@ -400,7 +400,7 @@ func TestDecryptCookieReply_WrongServerPubKey(t *testing.T) {
 	}
 
 	clientIP := netip.MustParseAddr("10.0.0.5")
-	eph := make([]byte, EphemeralSize)
+	eph := make([]byte, IKEphemeralSize)
 	pub1 := make([]byte, 32)
 	pub1[0] = 1
 	pub2 := make([]byte, 32)

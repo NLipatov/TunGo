@@ -201,7 +201,7 @@ func legacyTrafficKeys(cs1, cs2 *noiselib.CipherState) ([]byte, []byte) {
 // and returns the client with the initial traffic keys.
 func completeLegacyRekeyV2Handshake(
 	t *testing.T,
-	server *noise.IKHandshake,
+	server *noise.Handshake,
 	clientKP noiselib.DHKey,
 	serverPub []byte,
 ) (*legacyRekeyV2Client, []byte, []byte) {
@@ -258,13 +258,13 @@ func completeLegacyRekeyV2Handshake(
 
 // newTestServerHandshake returns a server holding the given X25519 pair and
 // ML-KEM pair, which accepts peer.
-func newTestServerHandshake(t *testing.T, x25519, mlkem noiselib.DHKey, peer testPeer) *noise.IKHandshake {
+func newTestServerHandshake(t *testing.T, x25519, mlkem noiselib.DHKey, peer testPeer) *noise.Handshake {
 	t.Helper()
 	cookies, err := noise.NewCookieManager()
 	if err != nil {
 		t.Fatal(err)
 	}
-	return noise.NewIKHandshakeServer(
+	return noise.NewHandshakeServer(
 		mlkem.Public,
 		mlkem.Private,
 		x25519.Public,
@@ -355,7 +355,7 @@ func TestRekeyV2_LegacyClient(t *testing.T) {
 }
 
 // completeKEMHandshake runs the primary IKnoss+psk2 handshake and returns both sides.
-func completeKEMHandshake(t *testing.T) (client, server *noise.IKHandshake) {
+func completeKEMHandshake(t *testing.T) (client, server *noise.Handshake) {
 	t.Helper()
 	serverPub, serverPriv := generateTestKeyPair(t)
 	serverMLKEM := generateTestMLKEMKeyPair(t)
@@ -366,7 +366,7 @@ func completeKEMHandshake(t *testing.T) (client, server *noise.IKHandshake) {
 		serverMLKEM,
 		testPeer{PublicKey: clientMLKEM.Public, PresharedKey: psk, Enabled: true, ClientID: 1},
 	)
-	client = noise.NewIKHandshakeClient(clientMLKEM.Public, clientMLKEM.Private, psk, serverMLKEM.Public)
+	client = noise.NewHandshakeClient(clientMLKEM.Public, clientMLKEM.Private, psk, serverMLKEM.Public)
 
 	clientConn, serverConn := net.Pipe()
 	defer func() { _ = clientConn.Close() }()

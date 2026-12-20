@@ -1,23 +1,24 @@
 package noise
 
 import (
+	"crypto/mlkem"
 	"crypto/rand"
+
+	"golang.org/x/crypto/curve25519"
 )
 
+// msg1 wire format: [pattern (1)] [noise_msg1] [MAC1 (16)] [MAC2 (16)]
 const (
 	// patternSize is the size of the handshake pattern prefix.
 	patternSize = 1
 
-	// minMsg1Size is the minimum size of Noise msg1.
-	// ephemeral (32) + encrypted_static (32+16) = 80 bytes minimum
-	minMsg1Size = 80
+	// IKEphemeralSize is the size of the IK ephemeral public key.
+	IKEphemeralSize = curve25519.PointSize
 
-	// minTotalSize is the minimum total size including MACs (without pattern).
-	minTotalSize = minMsg1Size + MAC1Size + MAC2Size
+	// IKnossEphemeralSize is the size of the IKnoss ephemeral encapsulation key.
+	IKnossEphemeralSize = mlkem.EncapsulationKeySize1024
 
-	// minSealedMsg1Size is the minimum total size including pattern and MACs.
-	// Wire format: [pattern (1)] [noise_msg1 (≥80)] [MAC1 (16)] [MAC2 (16)]
-	minSealedMsg1Size = patternSize + minTotalSize
+	envelopeOverhead = patternSize + MAC1Size + MAC2Size
 )
 
 type msg1Envelope struct {
@@ -43,7 +44,11 @@ func sealMsg1(msg1, serverPub, cookie []byte, pattern HandshakePattern) []byte {
 }
 
 func unsealMsg1(sealedMsg1, serverPublicKey []byte, pattern HandshakePattern) (msg1Envelope, error) {
-	if len(sealedMsg1) < minSealedMsg1Size {
+	keySize, err := ephemeralKeySize(pattern)
+	if err != nil {
+		return msg1Envelope{}, err
+	}
+	if len(sealedMsg1) < envelopeOverhead+keySize {
 		return msg1Envelope{}, ErrMsgTooShort
 	}
 	// cut off the pattern header
@@ -61,4 +66,15 @@ func unsealMsg1(sealedMsg1, serverPublicKey []byte, pattern HandshakePattern) (m
 		mac1:    mac1,
 		mac2:    mac2,
 	}, nil
+}
+
+func ephemeralKeySize(pattern HandshakePattern) (int, error) {
+	switch pattern {
+	case NoiseIK:
+		return IKEphemeralSize, nil
+	case NoiseIKnossPSK:
+		return IKnossEphemeralSize, nil
+	default:
+		return 0, ErrUnsupportedHandshakePattern
+	}
 }

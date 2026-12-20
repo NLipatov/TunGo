@@ -2,6 +2,7 @@ package noise
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 )
 
@@ -12,7 +13,21 @@ func testServerPubKey(b byte) []byte {
 }
 
 func testNoiseMsg() []byte {
-	msg := make([]byte, minMsg1Size)
+	return testNoiseMsgFor(NoiseIK)
+}
+
+// testNoiseMsgFor builds a msg1 long enough for the pattern's envelope: its
+// ephemeral key followed by an encrypted static key's worth of bytes.
+func testNoiseMsgFor(pattern HandshakePattern) []byte {
+	size, err := ephemeralKeySize(pattern)
+	if err != nil {
+		panic(err)
+	}
+	return testNoiseMsgOfSize(size + IKEphemeralSize + 16)
+}
+
+func testNoiseMsgOfSize(size int) []byte {
+	msg := make([]byte, size)
 	for i := range msg {
 		msg[i] = byte(i)
 	}
@@ -129,17 +144,33 @@ func TestVerifyMAC2(t *testing.T) {
 	}
 }
 
+// The ephemeral public key leads msg1: an X25519 key for IK, an ML-KEM-1024
+// encapsulation key for IKnoss.
 func TestExtractClientEphemeral(t *testing.T) {
-	msg1 := testNoiseMsg()
+	for _, tc := range []struct {
+		pattern HandshakePattern
+		size    int
+	}{
+		{NoiseIK, IKEphemeralSize},
+		{NoiseIKnossPSK, IKnossEphemeralSize},
+	} {
+		msg1 := testNoiseMsgOfSize(tc.size + 64)
+		ephemeral, err := ExtractClientEphemeral(msg1, tc.pattern)
+		if err != nil {
+			t.Fatalf("pattern %d: %v", tc.pattern, err)
+		}
+		if !bytes.Equal(ephemeral, msg1[:tc.size]) {
+			t.Fatalf("pattern %d: ephemeral is not the first %d bytes of msg1", tc.pattern, tc.size)
+		}
 
-	ephemeral := ExtractClientEphemeral(msg1)
-	if !bytes.Equal(ephemeral, msg1[:EphemeralSize]) {
-		t.Fatal("ephemeral should be the first 32 bytes of msg1")
+		// A msg1 shorter than the ephemeral is rejected, never padded.
+		if _, err := ExtractClientEphemeral(msg1[:tc.size-1], tc.pattern); !errors.Is(err, ErrMsgTooShort) {
+			t.Fatalf("pattern %d: short msg1 error = %v, want %v", tc.pattern, err, ErrMsgTooShort)
+		}
 	}
 
-	ephemeral[0]++
-	if ephemeral[0] == msg1[0] {
-		t.Fatal("ephemeral must be a copy, not a view into msg1")
+	if _, err := ExtractClientEphemeral(testNoiseMsg(), HandshakePattern(0xFF)); !errors.Is(err, ErrUnsupportedHandshakePattern) {
+		t.Fatalf("unknown pattern error = %v, want %v", err, ErrUnsupportedHandshakePattern)
 	}
 }
 

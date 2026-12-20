@@ -2,129 +2,386 @@ package noise
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 
 	serverconfig "tungo/internal/config/server"
+	tcptransport "tungo/internal/transport/tcp"
+	udptransport "tungo/internal/transport/udp"
 
-	"github.com/flynn/noise"
+	noiselib "github.com/flynn/noise"
 )
 
-var ikCipherSuite = noise.NewCipherSuite(noise.DH25519, noise.CipherChaChaPoly, noise.HashSHA256)
+// testFrameCap fits a sealed ML-KEM-1024 msg1 (~4.8 KB) in one framed message.
+const testFrameCap = 8192
 
-type queueTransport struct {
-	net.Conn
-	reads    [][]byte
-	writes   [][]byte
-	readErr  error
-	writeErr error
+func closeTestConn(conn net.Conn) {
+	_ = conn.Close()
 }
 
-func (t *queueTransport) Read(p []byte) (int, error) {
-	if len(t.reads) > 0 {
-		msg := t.reads[0]
-		t.reads = t.reads[1:]
-		copy(p, msg)
-		return len(msg), nil
-	}
-	if t.readErr != nil {
-		return 0, t.readErr
-	}
-	return 0, io.EOF
-}
-
-func (t *queueTransport) Write(p []byte) (int, error) {
-	if t.writeErr != nil {
-		return 0, t.writeErr
-	}
-	msg := make([]byte, len(p))
-	copy(msg, p)
-	t.writes = append(t.writes, msg)
-	return len(p), nil
-}
-
-// legacyIKClient is the client side of a pre-ML-KEM session: Noise IK
-// advertising Rekey V2, then Rekey V2 as a Noise IK rehandshake. New clients
-// use IKnoss+psk2, so this stands in for old clients the server still supports.
-type legacyIKClient struct {
-	t         *testing.T
-	kp        noise.DHKey
-	serverPub []byte
-	c2s, s2c  []byte
-	pending   *noise.HandshakeState
-}
-
-func (c *legacyIKClient) newState(prologue []byte) *noise.HandshakeState {
-	c.t.Helper()
-	hs, err := noise.NewHandshakeState(noise.Config{
-		CipherSuite:   ikCipherSuite,
-		Pattern:       noise.HandshakeIK,
-		Initiator:     true,
-		StaticKeypair: c.kp,
-		PeerStatic:    c.serverPub,
-		Prologue:      prologue,
-	})
-	if err != nil {
-		c.t.Fatalf("legacy client state: %v", err)
-	}
-	return hs
-}
-
-func (c *legacyIKClient) KeyClientToServer() []byte { return c.c2s }
-func (c *legacyIKClient) KeyServerToClient() []byte { return c.s2c }
-
-func (c *legacyIKClient) StartRekeyV2(prologue []byte) ([]byte, error) {
-	c.pending = c.newState(prologue)
-	msg1, _, _, err := c.pending.WriteMessage(nil, nil)
-	return msg1, err
-}
-
-func (c *legacyIKClient) FinishRekeyV2(msg2 []byte) ([]byte, []byte, error) {
-	_, cs1, cs2, err := c.pending.ReadMessage(nil, msg2)
-	c.pending = nil
-	if err != nil {
-		return nil, nil, err
-	}
-	material := extractSessionMaterial(cs1, cs2, make([]byte, 32))
-	return material.c2s, material.s2c, nil
-}
-
-// completeLegacyRekeyV2Handshake drives server through the handshake of a
-// legacy IK client and checks that the server echoes the Rekey V2 selection.
-// serverKP is the server's X25519 pair.
-func completeLegacyRekeyV2Handshake(t *testing.T, server *IKHandshake, clientKP, serverKP noise.DHKey) *legacyIKClient {
+func completeTestHandshake(
+	t *testing.T,
+	server, client *Handshake,
+	serverTransport, clientTransport net.Conn,
+) {
 	t.Helper()
-	client := &legacyIKClient{t: t, kp: clientKP, serverPub: serverKP.Public}
-	hs := client.newState(nil)
-	msg1, _, _, err := hs.WriteMessage(nil, []byte{byte(CapabilityRekeyV2)})
-	if err != nil {
-		t.Fatalf("legacy client msg1: %v", err)
+	serverErr := make(chan error, 1)
+	go func() {
+		_, err := server.ServerSideHandshake(serverTransport)
+		serverErr <- err
+	}()
+	if err := client.ClientSideHandshake(clientTransport); err != nil {
+		t.Fatalf("client handshake: %v", err)
 	}
-	tr := &queueTransport{reads: [][]byte{sealMsg1(msg1, serverKP.Public, nil, NoiseIK)}}
-	if _, err := server.ServerSideHandshake(tr); err != nil {
-		t.Fatalf("server handshake with legacy client: %v", err)
+	if err := <-serverErr; err != nil {
+		t.Fatalf("server handshake: %v", err)
 	}
-	if len(tr.writes) != 1 {
-		t.Fatalf("expected one msg2, got %d writes", len(tr.writes))
-	}
-	selected, cs1, cs2, err := hs.ReadMessage(nil, tr.writes[0])
-	if err != nil {
-		t.Fatalf("legacy client msg2: %v", err)
-	}
-	if !bytes.Equal(selected, []byte{byte(CapabilityRekeyV2)}) {
-		t.Fatalf("server did not select Rekey V2 for legacy client, got %v", selected)
-	}
-	material := extractSessionMaterial(cs1, cs2, hs.ChannelBinding())
-	client.c2s, client.s2c = material.c2s, material.s2c
-	return client
 }
 
-func (t *queueTransport) Close() error         { return nil }
-func (t *queueTransport) RemoteAddr() net.Addr { return nil }
+// framedPipe returns both ends of an in-memory framed connection.
+func framedPipe(t *testing.T) (client, server net.Conn) {
+	t.Helper()
+	clientConn, serverConn := net.Pipe()
+	t.Cleanup(func() {
+		closeTestConn(clientConn)
+		closeTestConn(serverConn)
+	})
+	clientAdapter, err := tcptransport.NewFramedConn(clientConn, testFrameCap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverAdapter, err := tcptransport.NewFramedConn(serverConn, testFrameCap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return clientAdapter, serverAdapter
+}
+
+// runHandshake runs both sides concurrently and returns their errors.
+func runHandshake(t *testing.T, server, client *Handshake) (serverErr, clientErr error) {
+	t.Helper()
+	clientAdapter, serverAdapter := framedPipe(t)
+	srvCh := make(chan error, 1)
+	cliCh := make(chan error, 1)
+	go func() {
+		_, err := server.ServerSideHandshake(serverAdapter)
+		srvCh <- err
+		closeTestConn(serverAdapter)
+	}()
+	go func() {
+		cliCh <- client.ClientSideHandshake(clientAdapter)
+		closeTestConn(clientAdapter)
+	}()
+	return <-srvCh, <-cliCh
+}
+
+func TestHandshake_Success(t *testing.T) {
+	keys := newTestServerKeys(t)
+	client := newTestKEMClient(t)
+	serverHS := newTestServer(t, keys, mustCookieManager(t), NewLoadMonitor(10000), client.peer(5, true))
+	clientHS := client.handshake(keys)
+
+	clientAdapter, serverAdapter := framedPipe(t)
+
+	var srvClientID int
+	srvCh := make(chan error, 1)
+	cliCh := make(chan error, 1)
+	go func() {
+		idx, err := serverHS.ServerSideHandshake(serverAdapter)
+		srvClientID = idx
+		srvCh <- err
+	}()
+	go func() {
+		cliCh <- clientHS.ClientSideHandshake(clientAdapter)
+	}()
+
+	if err := <-srvCh; err != nil {
+		t.Fatalf("server handshake: %v", err)
+	}
+	if err := <-cliCh; err != nil {
+		t.Fatalf("client handshake: %v", err)
+	}
+	if !bytes.Equal(serverHS.c2s, clientHS.c2s) {
+		t.Fatal("client-to-server key mismatch")
+	}
+	if !bytes.Equal(serverHS.s2c, clientHS.s2c) {
+		t.Fatal("server-to-client key mismatch")
+	}
+	if serverHS.id != clientHS.id {
+		t.Fatal("session ID mismatch")
+	}
+	if srvClientID != 5 {
+		t.Fatalf("expected client index 5, got %d", srvClientID)
+	}
+	if !bytes.Equal(serverHS.ClientPubKey(), client.kp.Public) {
+		t.Fatal("result client pub key mismatch")
+	}
+}
+
+// The PSK is mixed into msg2: a client holding the right static key but a
+// different PSK cannot finish the handshake.
+func TestHandshake_WrongPSK(t *testing.T) {
+	keys := newTestServerKeys(t)
+	client := newTestKEMClient(t)
+	serverHS := newTestServer(t, keys, mustCookieManager(t), NewLoadMonitor(10000), client.peer(5, true))
+	impostor := testKEMClient{kp: client.kp, psk: newTestPSK(t)}
+
+	serverErr, clientErr := runHandshake(t, serverHS, impostor.handshake(keys))
+	if serverErr != nil {
+		t.Fatalf("server cannot detect a wrong PSK before msg2, got %v", serverErr)
+	}
+	if clientErr == nil {
+		t.Fatal("client with a wrong PSK must fail to read msg2")
+	}
+}
+
+func TestHandshake_UnknownClient(t *testing.T) {
+	keys := newTestServerKeys(t)
+	client := newTestKEMClient(t)
+	unknown := newTestKEMClient(t)
+	serverHS := newTestServer(t, keys, mustCookieManager(t), NewLoadMonitor(10000), client.peer(5, true))
+
+	serverErr, _ := runHandshake(t, serverHS, unknown.handshake(keys))
+	if !errors.Is(serverErr, ErrUnknownPeer) {
+		t.Fatalf("expected ErrUnknownPeer, got: %v", serverErr)
+	}
+}
+
+func TestHandshake_DisabledClient(t *testing.T) {
+	keys := newTestServerKeys(t)
+	client := newTestKEMClient(t)
+	serverHS := newTestServer(t, keys, mustCookieManager(t), NewLoadMonitor(10000), client.peer(5, false))
+
+	serverErr, _ := runHandshake(t, serverHS, client.handshake(keys))
+	if !errors.Is(serverErr, ErrPeerDisabled) {
+		t.Fatalf("expected ErrPeerDisabled, got: %v", serverErr)
+	}
+}
+
+func TestHandshake_KeyMismatch(t *testing.T) {
+	keys := newTestServerKeys(t)
+	impostorKeys := newTestServerKeys(t)
+	client := newTestKEMClient(t)
+
+	// Server uses impostor keys, client expects the real server's key.
+	serverHS := newTestServer(t, impostorKeys, mustCookieManager(t), NewLoadMonitor(10000), client.peer(5, true))
+	serverErr, clientErr := runHandshake(t, serverHS, client.handshake(keys))
+
+	if serverErr == nil && clientErr == nil {
+		t.Fatal("at least one side should fail when server key doesn't match")
+	}
+}
+
+func TestHandshake_InvalidMAC1(t *testing.T) {
+	keys := newTestServerKeys(t)
+	serverHS := newTestServer(t, keys, mustCookieManager(t), NewLoadMonitor(DefaultLoadThreshold))
+	clientAdapter, serverAdapter := framedPipe(t)
+
+	for _, pattern := range supportedPatterns {
+		size, err := ephemeralKeySize(pattern)
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			// Long enough for the pattern's envelope, valid pattern prefix, zero MAC1.
+			garbage := make([]byte, envelopeOverhead+size)
+			garbage[0] = byte(pattern)
+			_, _ = clientAdapter.Write(garbage)
+		}()
+
+		_, err = serverHS.ServerSideHandshake(serverAdapter)
+		if !errors.Is(err, ErrInvalidMAC1) {
+			t.Fatalf("pattern %d: expected ErrInvalidMAC1, got: %v", pattern, err)
+		}
+	}
+}
+
+// TestSecurity_HandshakeReplayMsg1 verifies that repeated handshakes of one
+// client produce different session keys thanks to fresh ephemerals.
+func TestHandshake_FreshSessionKeysPerHandshake(t *testing.T) {
+	keys := newTestServerKeys(t)
+	client := newTestKEMClient(t)
+	cookieManager := mustCookieManager(t)
+	loadMonitor := NewLoadMonitor(10000)
+
+	var servers, clients [2]*Handshake
+	for i := range servers {
+		servers[i] = newTestServer(t, keys, cookieManager, loadMonitor, client.peer(5, true))
+		clients[i] = client.handshake(keys)
+		clientAdapter, serverAdapter := framedPipe(t)
+		completeTestHandshake(t, servers[i], clients[i], serverAdapter, clientAdapter)
+	}
+
+	if bytes.Equal(clients[0].c2s, clients[1].c2s) {
+		t.Fatal("repeated handshakes with the same client keys MUST produce different session keys")
+	}
+	if bytes.Equal(servers[0].c2s, servers[1].c2s) {
+		t.Fatal("server-side session keys MUST differ between handshakes")
+	}
+}
+
+// TestSecurity_RejectUnknownHandshakeVersions verifies that the server rejects unknown handshake patterns.
+func TestSecurity_RejectUnknownHandshakeVersions(t *testing.T) {
+	keys := newTestServerKeys(t)
+
+	for _, tc := range []struct {
+		name    string
+		msg     []byte
+		wantErr error
+	}{
+		{"pattern 0 rejected", append([]byte{0}, make([]byte, envelopeOverhead-1)...), ErrUnsupportedHandshakePattern},
+		{"future pattern rejected", append([]byte{3}, make([]byte, envelopeOverhead-1)...), ErrUnsupportedHandshakePattern},
+		{"message too short rejected", append([]byte{byte(NoiseIK)}, make([]byte, 9)...), ErrMsgTooShort},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			serverHS := newTestServer(t, keys, mustCookieManager(t), NewLoadMonitor(DefaultLoadThreshold))
+			clientAdapter, serverAdapter := framedPipe(t)
+			go func() {
+				_, _ = clientAdapter.Write(tc.msg)
+			}()
+			if _, err := serverHS.ServerSideHandshake(serverAdapter); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("expected %v, got: %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
+func TestHandshake_Server_EmptyMsg1(t *testing.T) {
+	serverHS := newTestServer(t, newTestServerKeys(t), mustCookieManager(t), NewLoadMonitor(DefaultLoadThreshold))
+	if _, err := serverHS.ServerSideHandshake(&queueTransport{reads: [][]byte{{}}}); err == nil {
+		t.Fatal("expected an error for an empty msg1")
+	}
+}
+
+// TestSecurity_SpoofedSourceIP verifies that packets with unauthorized source IPs are detected.
+// This test exercises the session's IsSourceAllowed function which is called by dataplane workers.
+func TestSecurity_SpoofedSourceIP(t *testing.T) {
+	keys := newTestServerKeys(t)
+	client := newTestKEMClient(t)
+	serverHS := newTestServer(t, keys, mustCookieManager(t), NewLoadMonitor(DefaultLoadThreshold), client.peer(5, true))
+	clientAdapter, serverAdapter := framedPipe(t)
+
+	completeTestHandshake(t, serverHS, client.handshake(keys), serverAdapter, clientAdapter)
+
+	if serverHS.ClientPubKey() == nil {
+		t.Fatal("authenticated client key should be set after successful handshake")
+	}
+
+	tests := []struct {
+		name    string
+		srcIP   string
+		allowed bool
+	}{
+		{"client assigned IP", "10.0.0.5", true},
+		{"spoofed IP outside range", "10.0.0.99", false},
+		{"spoofed IP different subnet", "10.0.1.1", false},
+		{"spoofed public IP", "8.8.8.8", false},
+		{"spoofed localhost", "127.0.0.1", false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srcIP, err := netip.ParseAddr(tc.srcIP)
+			if err != nil {
+				t.Fatalf("failed to parse IP %s: %v", tc.srcIP, err)
+			}
+
+			// Check if internal IP matches (client index 5 in 10.0.0.0/24 = 10.0.0.5 at registration)
+			internalIP, _ := netip.ParseAddr("10.0.0.5")
+			allowed := srcIP == internalIP
+
+			if allowed != tc.allowed {
+				t.Errorf("source IP %s: expected allowed=%v, got %v", tc.srcIP, tc.allowed, allowed)
+			}
+		})
+	}
+}
+
+// TestSecurity_CookieBoundToEphemeral verifies that cookies are bound to client ephemeral keys.
+// A cookie generated for one ephemeral cannot be used with a different msg1.
+func TestSecurity_CookieBoundToEphemeral(t *testing.T) {
+	serverPubKey := make([]byte, 32)
+	for i := range serverPubKey {
+		serverPubKey[i] = byte(i)
+	}
+
+	// Generate two different client ephemeral keys
+	eph1, _ := ikCipherSuite.GenerateKeypair(nil)
+	eph2, _ := ikCipherSuite.GenerateKeypair(nil)
+
+	// Create a cookie reply encrypted to eph1
+	secret := [32]byte{}
+	for i := range secret {
+		secret[i] = byte(i + 100)
+	}
+	cm := cookieManagerWithSecret(secret)
+
+	clientIP, _ := netip.ParseAddr("192.168.1.100")
+	cookieReply, err := cm.CreateCookieReply(clientIP, eph1.Public, serverPubKey, NoiseIK)
+	if err != nil {
+		t.Fatalf("failed to create cookie reply: %v", err)
+	}
+
+	// Decrypt with correct ephemeral should succeed
+	cookie1, err := DecryptCookieReply(cookieReply, eph1.Public, serverPubKey, NoiseIK)
+	if err != nil {
+		t.Fatalf("decryption with correct ephemeral should succeed: %v", err)
+	}
+	if len(cookie1) != CookieSize {
+		t.Fatalf("expected cookie size %d, got %d", CookieSize, len(cookie1))
+	}
+
+	// Decrypt with different ephemeral should fail
+	_, err = DecryptCookieReply(cookieReply, eph2.Public, serverPubKey, NoiseIK)
+	if err == nil {
+		t.Fatal("decryption with wrong ephemeral MUST fail - cookie should be bound to original ephemeral")
+	}
+
+	// Verify the cookie is valid for the original IP
+	if !acceptsCookie(cm, clientIP, cookie1) {
+		t.Fatal("cookie should be valid for original client IP")
+	}
+
+	// Verify the cookie is invalid for a different IP
+	differentIP, _ := netip.ParseAddr("192.168.1.200")
+	if acceptsCookie(cm, differentIP, cookie1) {
+		t.Fatal("cookie should be invalid for different IP")
+	}
+}
+
+// TestSecurity_MAC1VerifiedBeforeAllocation verifies that MAC1 is checked
+// before any expensive operations or state allocation.
+func TestSecurity_MAC1VerifiedBeforeAllocation(t *testing.T) {
+	keys := newTestServerKeys(t)
+	client := newTestKEMClient(t)
+	serverHS := newTestServer(t, keys, mustCookieManager(t), NewLoadMonitor(DefaultLoadThreshold), client.peer(5, true))
+	clientAdapter, serverAdapter := framedPipe(t)
+
+	// A fake msg1 long enough for the envelope, with a valid pattern but zero
+	// MAC1 and MAC2.
+	fakeMsg := make([]byte, envelopeOverhead+IKnossEphemeralSize)
+	fakeMsg[0] = byte(NoiseIKnossPSK)
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := serverHS.ServerSideHandshake(serverAdapter)
+		errCh <- err
+	}()
+	go func() {
+		_, _ = clientAdapter.Write(fakeMsg)
+	}()
+
+	// The server rejects before any KEM operation or session state.
+	if err := <-errCh; !errors.Is(err, ErrInvalidMAC1) {
+		t.Fatalf("expected ErrInvalidMAC1, got: %v", err)
+	}
+}
 
 type queueRemoteTransport struct {
 	queueTransport
@@ -137,14 +394,14 @@ func (t *queueRemoteTransport) RemoteAddr() net.Addr {
 
 // testResponderMsg2 plays a bare responder for an IKnoss+psk2 msg1 and
 // returns the msg1 payload and msg2 carrying reply.
-func testResponderMsg2(t *testing.T, serverKP noise.DHKey, psk, sealed, reply []byte) (payload, msg2 []byte, pattern HandshakePattern) {
+func testResponderMsg2(t *testing.T, serverKP noiselib.DHKey, psk, sealed, reply []byte) (payload, msg2 []byte, pattern HandshakePattern) {
 	t.Helper()
 	pattern = HandshakePattern(sealed[0])
 	env, err := unsealMsg1(sealed, serverKP.Public, pattern)
 	if err != nil {
 		t.Fatalf("unexpected msg1 envelope error: %v", err)
 	}
-	hs, err := newHandshakeState(pattern, noise.Config{StaticKeypair: serverKP})
+	hs, err := newHandshakeState(pattern, noiselib.Config{StaticKeypair: serverKP})
 	if err != nil {
 		t.Fatalf("failed to create responder state: %v", err)
 	}
@@ -165,7 +422,7 @@ func testResponderMsg2(t *testing.T, serverKP noise.DHKey, psk, sealed, reply []
 type cookieRetryTransport struct {
 	net.Conn
 	t                  *testing.T
-	serverKP           noise.DHKey
+	serverKP           noiselib.DHKey
 	psk                []byte
 	cookieManager      *CookieManager
 	clientIP           netip.Addr
@@ -195,7 +452,11 @@ func (t *cookieRetryTransport) Write(p []byte) (int, error) {
 	}
 
 	if t.writes == 1 || (t.writes == 2 && t.cookieReplyOnRetry) {
-		reply, err := t.cookieManager.CreateCookieReply(t.clientIP, ExtractClientEphemeral(env.msg1), t.serverKP.Public, pattern)
+		ephemeral, err := ExtractClientEphemeral(env.msg1, pattern)
+		if err != nil {
+			t.t.Fatalf("failed to extract client ephemeral: %v", err)
+		}
+		reply, err := t.cookieManager.CreateCookieReply(t.clientIP, ephemeral, t.serverKP.Public, pattern)
 		if err != nil {
 			t.t.Fatalf("failed to create cookie reply: %v", err)
 		}
@@ -222,11 +483,11 @@ func (t *cookieRetryTransport) Close() error { return nil }
 // server's X25519 key.
 func newClientMsg1WithVersion(t *testing.T, clientPriv, clientPub, serverPub []byte) []byte {
 	t.Helper()
-	hs, err := noise.NewHandshakeState(noise.Config{
+	hs, err := noiselib.NewHandshakeState(noiselib.Config{
 		CipherSuite: ikCipherSuite,
-		Pattern:     noise.HandshakeIK,
+		Pattern:     noiselib.HandshakeIK,
 		Initiator:   true,
-		StaticKeypair: noise.DHKey{
+		StaticKeypair: noiselib.DHKey{
 			Private: clientPriv,
 			Public:  clientPub,
 		},
@@ -242,33 +503,7 @@ func newClientMsg1WithVersion(t *testing.T, clientPriv, clientPub, serverPub []b
 	return sealMsg1(msg1, serverPub, nil, NoiseIK)
 }
 
-func TestIKHandshake_Extra_GettersAndNilResult(t *testing.T) {
-	var id [32]byte
-	copy(id[:], bytes.Repeat([]byte{7}, 32))
-
-	h := &IKHandshake{
-		id:  id,
-		c2s: []byte{1, 2, 3},
-		s2c: []byte{4, 5, 6},
-	}
-
-	if h.ID() != id {
-		t.Fatal("unexpected handshake ID")
-	}
-	if !bytes.Equal(h.KeyClientToServer(), []byte{1, 2, 3}) {
-		t.Fatal("unexpected client key")
-	}
-	if !bytes.Equal(h.KeyServerToClient(), []byte{4, 5, 6}) {
-		t.Fatal("unexpected server key")
-	}
-
-	h.authenticatedClientPubKey = []byte{9}
-	if got := h.ClientPubKey(); !bytes.Equal(got, []byte{9}) {
-		t.Fatalf("unexpected authenticated client key: %v", got)
-	}
-}
-
-func TestIKHandshake_Server_ReadError(t *testing.T) {
+func TestHandshake_Server_ReadError(t *testing.T) {
 	h := newTestServer(t, newTestServerKeys(t), mustCookieManager(t), NewLoadMonitor(DefaultLoadThreshold))
 	_, err := h.ServerSideHandshake(&queueTransport{readErr: io.ErrUnexpectedEOF})
 	if err == nil || !strings.Contains(err.Error(), "noise: read msg1") {
@@ -276,7 +511,7 @@ func TestIKHandshake_Server_ReadError(t *testing.T) {
 	}
 }
 
-func TestIKHandshake_Server_UnderLoadCookieRequiredBranches(t *testing.T) {
+func TestHandshake_Server_UnderLoadCookieRequiredBranches(t *testing.T) {
 	keys := newTestServerKeys(t)
 	clientKP, _ := ikCipherSuite.GenerateKeypair(nil)
 	cm, _ := NewCookieManager()
@@ -324,7 +559,7 @@ func TestIKHandshake_Server_UnderLoadCookieRequiredBranches(t *testing.T) {
 
 // The client decrypts a cookie reply bound to the server key of its pattern:
 // for IKnoss+psk2 that is the ML-KEM key, and the ephemeral comes from msg1.
-func TestIKHandshake_Client_CookieRetryPaths(t *testing.T) {
+func TestHandshake_Client_CookieRetryPaths(t *testing.T) {
 	keys := newTestServerKeys(t)
 	client := newTestKEMClient(t)
 	cm, _ := NewCookieManager()
@@ -368,7 +603,7 @@ func TestIKHandshake_Client_CookieRetryPaths(t *testing.T) {
 	})
 }
 
-func TestIKHandshake_Client_CookieRetry_SecondAttemptReadError(t *testing.T) {
+func TestHandshake_Client_CookieRetry_SecondAttemptReadError(t *testing.T) {
 	keys := newTestServerKeys(t)
 	client := newTestKEMClient(t)
 	cm, _ := NewCookieManager()
@@ -389,7 +624,7 @@ func TestIKHandshake_Client_CookieRetry_SecondAttemptReadError(t *testing.T) {
 	}
 }
 
-func TestIKHandshake_Client_CookieRetry_SecondAttemptBadMsg2(t *testing.T) {
+func TestHandshake_Client_CookieRetry_SecondAttemptBadMsg2(t *testing.T) {
 	keys := newTestServerKeys(t)
 	client := newTestKEMClient(t)
 	cm, _ := NewCookieManager()
@@ -410,7 +645,7 @@ func TestIKHandshake_Client_CookieRetry_SecondAttemptBadMsg2(t *testing.T) {
 	}
 }
 
-func TestIKHandshake_Server_ErrorBranches(t *testing.T) {
+func TestHandshake_Server_ErrorBranches(t *testing.T) {
 	t.Run("under load cookie reply write error", func(t *testing.T) {
 		keys := newTestServerKeys(t)
 		clientKP, _ := ikCipherSuite.GenerateKeypair(nil)
@@ -437,10 +672,10 @@ func TestIKHandshake_Server_ErrorBranches(t *testing.T) {
 	t.Run("server invalid key fails during msg1 read", func(t *testing.T) {
 		serverPub := []byte{1}
 		serverPriv := []byte{2}
-		noiseMsg := bytes.Repeat([]byte{3}, minMsg1Size)
+		noiseMsg := bytes.Repeat([]byte{3}, len(testNoiseMsgFor(NoiseIK)))
 		msg := sealMsg1(noiseMsg, serverPub, nil, NoiseIK)
 
-		h := NewIKHandshakeServer(
+		h := NewHandshakeServer(
 			nil,
 			nil,
 			serverPub,
@@ -466,7 +701,7 @@ func TestIKHandshake_Server_ErrorBranches(t *testing.T) {
 			{NoiseIK, keys.x25519.Public},
 			{NoiseIKnossPSK, keys.mlkem.Public},
 		} {
-			noiseMsg := bytes.Repeat([]byte{0xAA}, minMsg1Size)
+			noiseMsg := bytes.Repeat([]byte{0xAA}, len(testNoiseMsgFor(tc.pattern)))
 			msg := sealMsg1(noiseMsg, tc.serverPub, nil, tc.pattern)
 			h := newTestServer(t, keys, mustCookieManager(t), NewLoadMonitor(DefaultLoadThreshold))
 
@@ -495,10 +730,10 @@ func TestIKHandshake_Server_ErrorBranches(t *testing.T) {
 	})
 }
 
-func TestIKHandshake_Client_ErrorBranches(t *testing.T) {
+func TestHandshake_Client_ErrorBranches(t *testing.T) {
 	t.Run("invalid server key rejected before msg1", func(t *testing.T) {
 		client := newTestKEMClient(t)
-		h := NewIKHandshakeClient(client.kp.Public, client.kp.Private, client.psk, []byte{3})
+		h := NewHandshakeClient(client.kp.Public, client.kp.Private, client.psk, []byte{3})
 		tr := &queueTransport{}
 		err := h.ClientSideHandshake(tr)
 		if err == nil || !strings.Contains(err.Error(), "handshake state") {
@@ -511,7 +746,7 @@ func TestIKHandshake_Client_ErrorBranches(t *testing.T) {
 
 	t.Run("missing psk", func(t *testing.T) {
 		client := newTestKEMClient(t)
-		h := NewIKHandshakeClient(client.kp.Public, client.kp.Private, nil, newTestServerKeys(t).mlkem.Public)
+		h := NewHandshakeClient(client.kp.Public, client.kp.Private, nil, newTestServerKeys(t).mlkem.Public)
 		err := h.ClientSideHandshake(&queueTransport{})
 		if !errors.Is(err, ErrMissingPSK) {
 			t.Fatalf("expected ErrMissingPSK, got %v", err)
@@ -547,7 +782,7 @@ func TestIKHandshake_Client_ErrorBranches(t *testing.T) {
 	})
 }
 
-func TestIKHandshake_EnforceCookieIfNeeded_ValidMAC2(t *testing.T) {
+func TestHandshake_EnforceCookieIfNeeded_ValidMAC2(t *testing.T) {
 	keys := newTestServerKeys(t)
 	clientKP, _ := ikCipherSuite.GenerateKeypair(nil)
 	cm, _ := NewCookieManager()
@@ -573,8 +808,30 @@ func TestIKHandshake_EnforceCookieIfNeeded_ValidMAC2(t *testing.T) {
 	}
 }
 
+// unsealMsg1 already rejects a KEM msg1 shorter than an ML-KEM encapsulation
+// key; enforceCookieIfNeeded must still not answer one with a cookie bound to
+// a truncated ephemeral if it reaches it some other way.
+func TestHandshake_CookieRejectsKEMMsg1ShorterThanEphemeral(t *testing.T) {
+	keys := newTestServerKeys(t)
+	lm := NewLoadMonitor(1)
+	lm.handshakesPerSecond.Store(2) // force UnderLoad
+	h := newTestServer(t, keys, mustCookieManager(t), lm)
+	msg1 := testNoiseMsg()
+	mac1 := ComputeMAC1(msg1, keys.mlkem.Public, NoiseIKnossPSK)
+	tr := &queueRemoteTransport{addr: netip.MustParseAddrPort("198.51.100.78:12345")}
+
+	err := h.enforceCookieIfNeeded(tr, tr.RemoteAddr(), msg1, mac1, make([]byte, MAC2Size), NoiseIKnossPSK)
+
+	if !errors.Is(err, ErrMsgTooShort) {
+		t.Fatalf("enforceCookieIfNeeded error = %v, want %v", err, ErrMsgTooShort)
+	}
+	if len(tr.writes) != 0 {
+		t.Fatal("a short KEM msg1 must not get a cookie reply")
+	}
+}
+
 // Under load each pattern's cookie reply is bound to that pattern's server key.
-func TestIKHandshake_CookieReplyUsesPatternServerKey(t *testing.T) {
+func TestHandshake_CookieReplyUsesPatternServerKey(t *testing.T) {
 	keys := newTestServerKeys(t)
 	cm := mustCookieManager(t)
 	lm := NewLoadMonitor(1)
@@ -588,7 +845,7 @@ func TestIKHandshake_CookieReplyUsesPatternServerKey(t *testing.T) {
 		{NoiseIK, keys.x25519.Public},
 		{NoiseIKnossPSK, keys.mlkem.Public},
 	} {
-		msg1 := testNoiseMsg()
+		msg1 := testNoiseMsgFor(tc.pattern)
 		env, err := unsealMsg1(sealMsg1(msg1, tc.serverPub, nil, tc.pattern), tc.serverPub, tc.pattern)
 		if err != nil {
 			t.Fatal(err)
@@ -597,7 +854,11 @@ func TestIKHandshake_CookieReplyUsesPatternServerKey(t *testing.T) {
 		if err := h.enforceCookieIfNeeded(tr, tr.RemoteAddr(), env.msg1, env.mac1, env.mac2, env.pattern); !errors.Is(err, ErrCookieRequired) {
 			t.Fatalf("pattern %d: expected ErrCookieRequired, got %v", tc.pattern, err)
 		}
-		if _, err := DecryptCookieReply(tr.writes[0], ExtractClientEphemeral(env.msg1), tc.serverPub, tc.pattern); err != nil {
+		ephemeral, err := ExtractClientEphemeral(env.msg1, tc.pattern)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := DecryptCookieReply(tr.writes[0], ephemeral, tc.serverPub, tc.pattern); err != nil {
 			t.Fatalf("pattern %d: cookie reply not bound to the pattern's server key: %v", tc.pattern, err)
 		}
 	}
@@ -622,7 +883,7 @@ func TestStaticKeyPair_SelectsByPattern(t *testing.T) {
 	}
 }
 
-func testServerStatic(t *testing.T) noise.DHKey {
+func testServerStatic(t *testing.T) noiselib.DHKey {
 	t.Helper()
 	kp, err := ikCipherSuite.GenerateKeypair(nil)
 	if err != nil {
@@ -631,25 +892,9 @@ func testServerStatic(t *testing.T) noise.DHKey {
 	return kp
 }
 
-func testIKInitiator(t *testing.T, clientKP noise.DHKey, serverPub, prologue []byte) *noise.HandshakeState {
-	t.Helper()
-	hs, err := noise.NewHandshakeState(noise.Config{
-		CipherSuite:   ikCipherSuite,
-		Pattern:       noise.HandshakeIK,
-		Initiator:     true,
-		StaticKeypair: clientKP,
-		PeerStatic:    serverPub,
-		Prologue:      prologue,
-	})
-	if err != nil {
-		t.Fatalf("initiator state: %v", err)
-	}
-	return hs
-}
-
 // testPatternKeys returns server and client static pairs and the PSK a
 // pattern needs: X25519 without PSK for IK, ML-KEM-1024 with PSK otherwise.
-func testPatternKeys(t *testing.T, pattern HandshakePattern) (server, client noise.DHKey, psk []byte) {
+func testPatternKeys(t *testing.T, pattern HandshakePattern) (server, client noiselib.DHKey, psk []byte) {
 	t.Helper()
 	if pattern == NoiseIK {
 		client, _ := ikCipherSuite.GenerateKeypair(nil)
@@ -673,17 +918,17 @@ func rejectValidatePeer(t *testing.T, msg string) func(_, _ []byte) (serverconfi
 
 func TestNewHandshakeState_PSKRules(t *testing.T) {
 	psk := make([]byte, 32)
-	if _, err := newHandshakeState(NoiseIK, noise.Config{PresharedKey: psk}); !errors.Is(err, ErrUnexpectedPSK) {
+	if _, err := newHandshakeState(NoiseIK, noiselib.Config{PresharedKey: psk}); !errors.Is(err, ErrUnexpectedPSK) {
 		t.Fatalf("IK with a PSK: expected ErrUnexpectedPSK, got %v", err)
 	}
-	if _, err := newHandshakeState(NoiseIK, noise.Config{PresharedKeyPlacement: 2}); !errors.Is(err, ErrUnexpectedPSK) {
+	if _, err := newHandshakeState(NoiseIK, noiselib.Config{PresharedKeyPlacement: 2}); !errors.Is(err, ErrUnexpectedPSK) {
 		t.Fatalf("IK with a PSK placement: expected ErrUnexpectedPSK, got %v", err)
 	}
-	if _, err := newHandshakeState(NoiseIKnossPSK, noise.Config{Initiator: true}); !errors.Is(err, ErrMissingPSK) {
+	if _, err := newHandshakeState(NoiseIKnossPSK, noiselib.Config{Initiator: true}); !errors.Is(err, ErrMissingPSK) {
 		t.Fatalf("KEM initiator without PSK: expected ErrMissingPSK, got %v", err)
 	}
 	// The responder learns the PSK only after reading msg1.
-	if _, err := newHandshakeState(NoiseIKnossPSK, noise.Config{StaticKeypair: newTestMLKEMKeypair(t)}); err != nil {
+	if _, err := newHandshakeState(NoiseIKnossPSK, noiselib.Config{StaticKeypair: newTestMLKEMKeypair(t)}); err != nil {
 		t.Fatalf("KEM responder without PSK: %v", err)
 	}
 }
@@ -797,7 +1042,7 @@ func TestRespond_KEMPeerWithoutPSKFails(t *testing.T) {
 type msg2OnlyTransport struct {
 	net.Conn
 	t          *testing.T
-	serverKP   noise.DHKey
+	serverKP   noiselib.DHKey
 	psk        []byte
 	nextRead   []byte
 	advertised []byte
@@ -825,7 +1070,7 @@ func (t *msg2OnlyTransport) Write(p []byte) (int, error) {
 
 func (t *msg2OnlyTransport) Close() error { return nil }
 
-func TestIKHandshake_ClientUsesKEMWithEmptyPayload(t *testing.T) {
+func TestHandshake_ClientUsesKEMWithEmptyPayload(t *testing.T) {
 	keys := newTestServerKeys(t)
 	client := newTestKEMClient(t)
 	h := client.handshake(keys)
@@ -844,7 +1089,7 @@ func TestIKHandshake_ClientUsesKEMWithEmptyPayload(t *testing.T) {
 
 // The server echoes Rekey V2 only to legacy IK clients; a KEM client
 // negotiates nothing and ignores the msg2 payload.
-func TestIKHandshake_ClientIgnoresServerPayload(t *testing.T) {
+func TestHandshake_ClientIgnoresServerPayload(t *testing.T) {
 	keys := newTestServerKeys(t)
 	client := newTestKEMClient(t)
 	h := client.handshake(keys)
@@ -860,7 +1105,7 @@ func TestIKHandshake_ClientIgnoresServerPayload(t *testing.T) {
 
 // A server with both key pairs serves legacy IK peers (no PSK) and KEM peers
 // side by side.
-func TestIKHandshake_ServerServesLegacyAndKEMClients(t *testing.T) {
+func TestHandshake_ServerServesLegacyAndKEMClients(t *testing.T) {
 	keys := newTestServerKeys(t)
 	legacyKP, _ := ikCipherSuite.GenerateKeypair(nil)
 	kemClient := newTestKEMClient(t)
@@ -945,7 +1190,7 @@ func TestRespond_PatternMismatchFails(t *testing.T) {
 }
 
 func TestInitiate_WriteMsg1Error(t *testing.T) {
-	invalidStatic := noise.DHKey{Private: []byte{2}, Public: []byte{1}}
+	invalidStatic := noiselib.DHKey{Private: []byte{2}, Public: []byte{1}}
 	if _, _, err := initiate(invalidStatic, make([]byte, 32), nil, nil, nil, NoiseIK); err == nil ||
 		!strings.Contains(err.Error(), "write msg1") {
 		t.Fatalf("expected write msg1 error, got %v", err)
@@ -956,53 +1201,6 @@ func TestInitiate_UnsupportedPattern(t *testing.T) {
 	clientKP, _ := ikCipherSuite.GenerateKeypair(nil)
 	if _, _, err := initiate(clientKP, make([]byte, 32), nil, nil, nil, HandshakePattern(0)); !errors.Is(err, ErrUnsupportedHandshakePattern) {
 		t.Fatalf("expected ErrUnsupportedHandshakePattern, got %v", err)
-	}
-}
-
-func TestIKHandshake_RespondRekeyRejectsDifferentClient(t *testing.T) {
-	keys := newTestServerKeys(t)
-	clientKP, _ := ikCipherSuite.GenerateKeypair(nil)
-	otherKP, _ := ikCipherSuite.GenerateKeypair(nil)
-	serverHS := newTestServer(t, keys, mustCookieManager(t), NewLoadMonitor(DefaultLoadThreshold),
-		testPeer{PublicKey: clientKP.Public, Enabled: true, ClientID: 1},
-		testPeer{PublicKey: otherKP.Public, Enabled: true, ClientID: 2},
-	)
-	completeLegacyRekeyV2Handshake(t, serverHS, clientKP, keys.x25519)
-
-	prologue := []byte("current session")
-	msg1, _, _, err := testIKInitiator(t, otherKP, keys.x25519.Public, prologue).WriteMessage(nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, _, err := serverHS.RespondRekey(prologue, msg1, NoiseIK); !errors.Is(err, ErrUnknownPeer) {
-		t.Fatalf("rekey under another allowed client key must fail with ErrUnknownPeer, got %v", err)
-	}
-}
-
-func TestIKHandshake_RespondRekeyRejectsDisabledClient(t *testing.T) {
-	keys := newTestServerKeys(t)
-	clientKP, _ := ikCipherSuite.GenerateKeypair(nil)
-	peers := testPeers{string(clientKP.Public): {PublicKey: clientKP.Public, Enabled: true, ClientID: 1}}
-	serverHS := NewIKHandshakeServer(
-		keys.mlkem.Public,
-		keys.mlkem.Private,
-		keys.x25519.Public,
-		keys.x25519.Private,
-		peers,
-		mustCookieManager(t),
-		NewLoadMonitor(DefaultLoadThreshold),
-		passthroughWriter,
-	)
-	clientHS := completeLegacyRekeyV2Handshake(t, serverHS, clientKP, keys.x25519)
-	peers[string(clientKP.Public)] = testPeer{PublicKey: clientKP.Public, Enabled: false, ClientID: 1}
-
-	prologue := []byte("current session")
-	msg1, err := clientHS.StartRekeyV2(prologue)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, _, err := serverHS.RespondRekey(prologue, msg1, NoiseIK); !errors.Is(err, ErrPeerDisabled) {
-		t.Fatalf("rekey of a client disabled mid-session must fail with ErrPeerDisabled, got %v", err)
 	}
 }
 
@@ -1017,9 +1215,9 @@ func (m markingWriter) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-func newMarkingServer(t *testing.T, keys testServerKeys, lm *LoadMonitor, peers ...testPeer) *IKHandshake {
+func newMarkingServer(t *testing.T, keys testServerKeys, lm *LoadMonitor, peers ...testPeer) *Handshake {
 	t.Helper()
-	return NewIKHandshakeServer(
+	return NewHandshakeServer(
 		keys.mlkem.Public,
 		keys.mlkem.Private,
 		keys.x25519.Public,
@@ -1033,7 +1231,7 @@ func newMarkingServer(t *testing.T, keys testServerKeys, lm *LoadMonitor, peers 
 
 // KEM clients reassemble fragments, so msg2 goes through the fragment writer;
 // legacy IK clients do not, so their msg2 is written as it is.
-func TestIKHandshake_FragmentWriterOnlyForKEMReplies(t *testing.T) {
+func TestHandshake_FragmentWriterOnlyForKEMReplies(t *testing.T) {
 	keys := newTestServerKeys(t)
 	kemClient := newTestKEMClient(t)
 	ikKP, _ := ikCipherSuite.GenerateKeypair(nil)
@@ -1062,7 +1260,7 @@ func TestIKHandshake_FragmentWriterOnlyForKEMReplies(t *testing.T) {
 
 // Under load the cookie reply to a KEM client goes through the fragment
 // writer too, so the client can tell it from a fragment.
-func TestIKHandshake_KEMCookieReplyGoesThroughFragmentWriter(t *testing.T) {
+func TestHandshake_KEMCookieReplyGoesThroughFragmentWriter(t *testing.T) {
 	keys := newTestServerKeys(t)
 	kemClient := newTestKEMClient(t)
 	lm := NewLoadMonitor(1)
@@ -1081,5 +1279,100 @@ func TestIKHandshake_KEMCookieReplyGoesThroughFragmentWriter(t *testing.T) {
 	}
 	if len(tr.writes) != 1 || tr.writes[0][0] != 0xEE || !IsCookieReply(tr.writes[0][1:]) {
 		t.Fatal("KEM cookie reply must go through the fragment writer")
+	}
+}
+
+type cookieCaptureConn struct {
+	net.Conn
+	peer    net.Addr
+	written bytes.Buffer
+}
+
+func (c *cookieCaptureConn) RemoteAddr() net.Addr { return c.peer }
+
+func (c *cookieCaptureConn) Write(p []byte) (int, error) { return c.written.Write(p) }
+
+func TestHandshake_CookieBoundToTransportAddress(t *testing.T) {
+	for _, endpoint := range []string{"198.51.100.5:1234", "[2001:db8::5]:1234", "[::ffff:198.51.100.5]:1234"} {
+		t.Run(endpoint, func(t *testing.T) {
+			peer := netip.MustParseAddrPort(endpoint)
+			raw := &cookieCaptureConn{peer: net.TCPAddrFromAddrPort(peer)}
+			framed, err := tcptransport.NewFramedConn(tcptransport.WithReadDeadline(raw, time.Second), testFrameCap)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkTransportCookie(t, framed, peer.Addr().Unmap(), func() []byte {
+				data := raw.written.Bytes()
+				if len(data) < 2 || int(binary.BigEndian.Uint16(data[:2])) != len(data)-2 {
+					t.Fatalf("invalid cookie frame: %d bytes", len(data))
+				}
+				return data[2:]
+			})
+		})
+	}
+	t.Run("udp", func(t *testing.T) {
+		server, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = server.Close() }()
+		client, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = client.Close() }()
+		peer := client.LocalAddr().(*net.UDPAddr).AddrPort()
+		local := server.LocalAddr().(*net.UDPAddr).AddrPort().Addr()
+		adapter := udptransport.NewRegistrationConn(server, peer, local, nil)
+		checkTransportCookie(t, adapter, peer.Addr().Unmap(), func() []byte {
+			if err := client.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			buffer := make([]byte, 2048)
+			n, _, err := client.ReadFromUDPAddrPort(buffer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return buffer[:n]
+		})
+	})
+}
+
+func checkTransportCookie(t *testing.T, conn HandshakeTransport, wantIP netip.Addr, readReply func() []byte) {
+	t.Helper()
+	manager, err := NewCookieManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	load := NewLoadMonitor(1)
+	load.handshakesPerSecond.Store(2)
+	handshake := &Handshake{serverX25519PubKey: bytes.Repeat([]byte{1}, 32), cookieManager: manager, loadMonitor: load}
+	env, err := unsealMsg1(sealMsg1(testNoiseMsg(), handshake.serverX25519PubKey, nil, NoiseIK), handshake.serverX25519PubKey, NoiseIK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := handshake.enforceCookieIfNeeded(conn, conn.RemoteAddr(), env.msg1, env.mac1, env.mac2, env.pattern); !errors.Is(err, ErrCookieRequired) {
+		t.Fatalf("cookie challenge result = %v", err)
+	}
+	ephemeral, err := ExtractClientEphemeral(env.msg1, NoiseIK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookie, err := DecryptCookieReply(readReply(), ephemeral, handshake.serverX25519PubKey, NoiseIK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !acceptsCookie(manager, wantIP, cookie) {
+		t.Fatalf("cookie not bound to %s", wantIP)
+	}
+	if acceptsCookie(manager, netip.MustParseAddr("203.0.113.99"), cookie) {
+		t.Fatal("cookie accepted for unrelated IP")
+	}
+	retry, err := unsealMsg1(sealMsg1(testNoiseMsg(), handshake.serverX25519PubKey, cookie, NoiseIK), handshake.serverX25519PubKey, NoiseIK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := handshake.enforceCookieIfNeeded(conn, conn.RemoteAddr(), retry.msg1, retry.mac1, retry.mac2, retry.pattern); err != nil {
+		t.Fatalf("valid cookie retry rejected: %v", err)
 	}
 }

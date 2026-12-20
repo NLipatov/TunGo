@@ -3,6 +3,7 @@ package noise
 import (
 	"crypto/rand"
 	"io"
+	"net"
 	"testing"
 
 	serverconfig "tungo/internal/config/server"
@@ -10,9 +11,6 @@ import (
 
 	noiselib "github.com/flynn/noise"
 )
-
-// testFrameCap fits a sealed ML-KEM-1024 msg1 (~4.8 KB) in one framed message.
-const testFrameCap = 8192
 
 type testPeer struct {
 	PublicKey    []byte
@@ -99,13 +97,13 @@ func (c testKEMClient) peer(clientID int, enabled bool) testPeer {
 	return testPeer{PublicKey: c.kp.Public, PresharedKey: c.psk, Enabled: enabled, ClientID: clientID}
 }
 
-func (c testKEMClient) handshake(keys testServerKeys) *IKHandshake {
-	return NewIKHandshakeClient(c.kp.Public, c.kp.Private, c.psk, keys.mlkem.Public)
+func (c testKEMClient) handshake(keys testServerKeys) *Handshake {
+	return NewHandshakeClient(c.kp.Public, c.kp.Private, c.psk, keys.mlkem.Public)
 }
 
-func newTestServer(t *testing.T, keys testServerKeys, cm *CookieManager, lm *LoadMonitor, peers ...testPeer) *IKHandshake {
+func newTestServer(t *testing.T, keys testServerKeys, cm *CookieManager, lm *LoadMonitor, peers ...testPeer) *Handshake {
 	t.Helper()
-	return NewIKHandshakeServer(
+	return NewHandshakeServer(
 		keys.mlkem.Public,
 		keys.mlkem.Private,
 		keys.x25519.Public,
@@ -120,3 +118,65 @@ func newTestServer(t *testing.T, keys testServerKeys, cm *CookieManager, lm *Loa
 // passthroughWriter stands in for the transport's fragment writer: these tests
 // exchange whole messages, so KEM replies are written as they are.
 func passthroughWriter(w io.Writer) io.Writer { return w }
+
+func mustCookieManager(t *testing.T) *CookieManager {
+	t.Helper()
+	cm, err := NewCookieManager()
+	if err != nil {
+		t.Fatalf("new cookie manager: %v", err)
+	}
+	return cm
+}
+
+var ikCipherSuite = noiselib.NewCipherSuite(noiselib.DH25519, noiselib.CipherChaChaPoly, noiselib.HashSHA256)
+
+type queueTransport struct {
+	net.Conn
+	reads    [][]byte
+	writes   [][]byte
+	readErr  error
+	writeErr error
+}
+
+func (t *queueTransport) Read(p []byte) (int, error) {
+	if len(t.reads) > 0 {
+		msg := t.reads[0]
+		t.reads = t.reads[1:]
+		copy(p, msg)
+		return len(msg), nil
+	}
+	if t.readErr != nil {
+		return 0, t.readErr
+	}
+	return 0, io.EOF
+}
+
+func (t *queueTransport) Write(p []byte) (int, error) {
+	if t.writeErr != nil {
+		return 0, t.writeErr
+	}
+	msg := make([]byte, len(p))
+	copy(msg, p)
+	t.writes = append(t.writes, msg)
+	return len(p), nil
+}
+
+func (t *queueTransport) Close() error { return nil }
+
+func (t *queueTransport) RemoteAddr() net.Addr { return nil }
+
+func testIKInitiator(t *testing.T, clientKP noiselib.DHKey, serverPub, prologue []byte) *noiselib.HandshakeState {
+	t.Helper()
+	hs, err := noiselib.NewHandshakeState(noiselib.Config{
+		CipherSuite:   ikCipherSuite,
+		Pattern:       noiselib.HandshakeIK,
+		Initiator:     true,
+		StaticKeypair: clientKP,
+		PeerStatic:    serverPub,
+		Prologue:      prologue,
+	})
+	if err != nil {
+		t.Fatalf("initiator state: %v", err)
+	}
+	return hs
+}

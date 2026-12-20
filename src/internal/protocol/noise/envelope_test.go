@@ -2,6 +2,7 @@ package noise
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 )
 
@@ -13,7 +14,7 @@ func TestSealMsg1_Layout(t *testing.T) {
 	cookie[0] = 9
 
 	for _, pattern := range supportedPatterns {
-		msg1 := testNoiseMsg()
+		msg1 := testNoiseMsgFor(pattern)
 		sealed := sealMsg1(msg1, serverPub, cookie, pattern)
 
 		if len(sealed) != patternSize+len(msg1)+MAC1Size+MAC2Size {
@@ -66,7 +67,7 @@ func TestUnsealMsg1_RoundTrip(t *testing.T) {
 	cookie[0] = 9
 
 	for _, pattern := range supportedPatterns {
-		msg1 := testNoiseMsg()
+		msg1 := testNoiseMsgFor(pattern)
 		env, err := unsealMsg1(sealMsg1(msg1, serverPub, cookie, pattern), serverPub, pattern)
 		if err != nil {
 			t.Fatalf("pattern %d: unexpected error: %v", pattern, err)
@@ -102,7 +103,7 @@ func TestUnsealMsg1_InvalidMAC1(t *testing.T) {
 	})
 	t.Run("pattern relabeled", func(t *testing.T) {
 		// The pattern is bound into the MAC1 key, so relabeling breaks MAC1.
-		sealed := sealMsg1(msg1, serverPub, nil, NoiseIK)
+		sealed := sealMsg1(testNoiseMsgFor(NoiseIKnossPSK), serverPub, nil, NoiseIK)
 		sealed[0] = byte(NoiseIKnossPSK)
 		if _, err := unsealMsg1(sealed, serverPub, NoiseIKnossPSK); err != ErrInvalidMAC1 {
 			t.Fatalf("expected ErrInvalidMAC1, got %v", err)
@@ -110,11 +111,30 @@ func TestUnsealMsg1_InvalidMAC1(t *testing.T) {
 	})
 }
 
-func TestUnsealMsg1_TooShort(t *testing.T) {
-	msg := make([]byte, minSealedMsg1Size-1)
-	msg[0] = byte(NoiseIK)
+// The envelope must hold at least the pattern's ephemeral key: a shorter one
+// is rejected before MAC1, a long enough one reaches the MAC1 check.
+func TestUnsealMsg1_MinimumSizeFollowsPattern(t *testing.T) {
+	serverPub := testServerPubKey(1)
+	for _, pattern := range supportedPatterns {
+		size, err := ephemeralKeySize(pattern)
+		if err != nil {
+			t.Fatal(err)
+		}
+		minimum := make([]byte, envelopeOverhead+size)
+		minimum[0] = byte(pattern)
 
-	if _, err := unsealMsg1(msg, testServerPubKey(1), NoiseIK); err != ErrMsgTooShort {
-		t.Fatalf("expected ErrMsgTooShort, got %v", err)
+		if _, err := unsealMsg1(minimum[:len(minimum)-1], serverPub, pattern); !errors.Is(err, ErrMsgTooShort) {
+			t.Fatalf("pattern %d: one byte short: error = %v, want %v", pattern, err, ErrMsgTooShort)
+		}
+		if _, err := unsealMsg1(minimum, serverPub, pattern); !errors.Is(err, ErrInvalidMAC1) {
+			t.Fatalf("pattern %d: minimum size: error = %v, want %v", pattern, err, ErrInvalidMAC1)
+		}
+	}
+}
+
+func TestUnsealMsg1_UnknownPattern(t *testing.T) {
+	sealed := sealMsg1(testNoiseMsg(), testServerPubKey(1), nil, NoiseIK)
+	if _, err := unsealMsg1(sealed, testServerPubKey(1), HandshakePattern(0xFF)); !errors.Is(err, ErrUnsupportedHandshakePattern) {
+		t.Fatalf("error = %v, want %v", err, ErrUnsupportedHandshakePattern)
 	}
 }

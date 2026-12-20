@@ -78,7 +78,7 @@ func TestRegisterClient_ReplayedMsg1DoesNotReplaceActiveSession(t *testing.T) {
 	}
 	budget := tcptransport.FrameBudget(settings.DefaultEthernetMTU)
 	newHandshake := func() handshake {
-		return noise.NewIKHandshakeServer(
+		return noise.NewHandshakeServer(
 			serverMLKEM.Public, serverMLKEM.Private, serverX25519.Public, serverX25519.Private,
 			peers, cookies, noise.NewLoadMonitor(noise.DefaultLoadThreshold),
 			func(w io.Writer) io.Writer { return fragment.NewWriter(w, budget) },
@@ -104,7 +104,7 @@ func TestRegisterClient_ReplayedMsg1DoesNotReplaceActiveSession(t *testing.T) {
 			clientErr <- err
 			return
 		}
-		client := noise.NewIKHandshakeClient(clientMLKEM.Public, clientMLKEM.Private, psk, serverMLKEM.Public)
+		client := noise.NewHandshakeClient(clientMLKEM.Public, clientMLKEM.Private, psk, serverMLKEM.Public)
 		clientErr <- client.ClientSideHandshake(fragment.NewReaderWriter(framed, framed, budget))
 	}()
 	legit, _, _, err := reg.registerClient(context.Background(), tcpRegPipeConn{serverEnd})

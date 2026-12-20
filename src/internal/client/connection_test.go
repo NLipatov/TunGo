@@ -70,7 +70,7 @@ func (p testPeers) Lookup(publicKey []byte) (serverconfig.AllowedPeer, bool) {
 
 // testKEMIdentity sets fresh ML-KEM client keys, a PSK and the server ML-KEM
 // public key on configuration, and returns a server handshake that accepts them.
-func testKEMIdentity(t *testing.T, configuration *clientconfig.Configuration) *noise.IKHandshake {
+func testKEMIdentity(t *testing.T, configuration *clientconfig.Configuration) *noise.Handshake {
 	t.Helper()
 	serverX25519, err := noiselib.NewCipherSuite(noiselib.DH25519, noiselib.CipherChaChaPoly, noiselib.HashSHA256).GenerateKeypair(nil)
 	if err != nil {
@@ -96,7 +96,7 @@ func testKEMIdentity(t *testing.T, configuration *clientconfig.Configuration) *n
 	if err != nil {
 		t.Fatal(err)
 	}
-	return noise.NewIKHandshakeServer(
+	return noise.NewHandshakeServer(
 		serverMLKEM.Public,
 		serverMLKEM.Private,
 		serverX25519.Public,
@@ -178,7 +178,7 @@ func connectionTestClient(t *testing.T, configuration clientconfig.Configuration
 	return client
 }
 
-func connectionTestHandshake(t *testing.T, s settings.Settings) (clientconfig.Configuration, *noise.IKHandshake) {
+func connectionTestHandshake(t *testing.T, s settings.Settings) (clientconfig.Configuration, *noise.Handshake) {
 	t.Helper()
 	configuration := testConfigurationWithSettings(s)
 	server := testKEMIdentity(t, &configuration)
@@ -187,7 +187,7 @@ func connectionTestHandshake(t *testing.T, s settings.Settings) (clientconfig.Co
 
 // The transport stays open for one echo after the handshake. This verifies that
 // connect's deferred cancellation does not close an established connection.
-func connectionTestEcho(t *testing.T, handshake *noise.IKHandshake, conn net.Conn) {
+func connectionTestEcho(t *testing.T, handshake *noise.Handshake, conn net.Conn) {
 	t.Helper()
 	if _, err := handshake.ServerSideHandshake(serverHandshakeConn(conn)); err != nil {
 		t.Errorf("server handshake: %v", err)
