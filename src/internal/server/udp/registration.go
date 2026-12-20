@@ -41,10 +41,10 @@ type newHandshake func() handshake
 type newCrypto func(chacha20.KeyMaterial, bool) (chacha20.Crypto, epochController, error)
 
 const (
-	registrationQueueCapacity = 16
+	registrationQueueCapacity = 2
 	// maxConcurrentRegistrations limits the number of simultaneous handshakes
 	// to prevent memory exhaustion from spoofed source addresses.
-	maxConcurrentRegistrations = 1000
+	maxConcurrentRegistrations = 2000
 )
 
 // registrationKey separates handshakes to different local IPs, even when they
