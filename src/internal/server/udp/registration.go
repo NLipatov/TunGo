@@ -2,11 +2,11 @@ package udp
 
 import (
 	"context"
-	"errors"
 	"log/slog"
 	"net"
 	"net/netip"
 	"sync"
+	"time"
 
 	"tungo/internal/config/addressing"
 	"tungo/internal/config/settings"
@@ -17,11 +17,8 @@ import (
 	transport "tungo/internal/transport/udp"
 )
 
-type handshake interface {
-	chacha20.KeyMaterial
-	ServerSideHandshake(noise.HandshakeTransport) (int, error)
-	ClientPubKey() []byte
-	rekeyHandshake
+type responder interface {
+	Respond(ctx context.Context, budget time.Duration, transport noise.HandshakeTransportCloser) (int, *noise.Handshake, error)
 }
 
 type rekeyHandshake interface {
@@ -37,7 +34,6 @@ type epochController interface {
 	CurrentKeys() (clientToServer, serverToClient []byte)
 }
 
-type newHandshake func() handshake
 type newCrypto func(chacha20.KeyMaterial, bool) (chacha20.Crypto, epochController, error)
 
 const (
@@ -62,8 +58,7 @@ type registrar struct {
 	listenerConn *net.UDPConn
 	sessionRepo  *session.Repository
 
-	newHandshake newHandshake
-	newCrypto    newCrypto
+	newCrypto newCrypto
 
 	interfaceSubnet netip.Prefix
 	ipv6Subnet      netip.Prefix
@@ -72,13 +67,15 @@ type registrar struct {
 	registrations map[registrationKey]*registrationQueue
 	ringBuffer    []*registrationQueue
 	ringBufferCur int
+
+	responder responder
 }
 
 func newRegistrar(
 	ctx context.Context,
 	listenerConn *net.UDPConn,
 	sessionRepo *session.Repository,
-	newHandshake newHandshake,
+	responder responder,
 	newCrypto newCrypto,
 	interfaceSubnet netip.Prefix,
 	ipv6Subnet netip.Prefix,
@@ -87,7 +84,7 @@ func newRegistrar(
 		ctx:             ctx,
 		listenerConn:    listenerConn,
 		sessionRepo:     sessionRepo,
-		newHandshake:    newHandshake,
+		responder:       responder,
 		newCrypto:       newCrypto,
 		interfaceSubnet: interfaceSubnet,
 		ipv6Subnet:      ipv6Subnet,
@@ -148,33 +145,17 @@ func (r *registrar) removeRegistrationQueue(key registrationKey, queue *registra
 func (r *registrar) registerClient(key registrationKey, queue *registrationQueue) {
 	defer r.removeRegistrationQueue(key, queue)
 	clientAddrPort := key.clientAddrPort
-
-	ctx, cancel := context.WithTimeout(r.ctx, settings.HandshakeTimeBudget)
-	defer cancel()
-
-	go func() {
-		<-ctx.Done()
-		queue.Close()
-	}()
-
 	// Transport reads packets queued by the UDP receive loop during registration.
 	// and writes responses to the shared UDP socket.
 	regTransport := transport.NewRegistrationConn(r.listenerConn, clientAddrPort, key.serverAddr, queue)
 
-	var h handshake
-	var clientID int
-	for attempt := 0; ; attempt++ {
-		h = r.newHandshake()
-		var handshakeErr error
-		clientID, handshakeErr = h.ServerSideHandshake(regTransport)
-		if handshakeErr == nil {
-			break
-		}
-		if errors.Is(handshakeErr, noise.ErrCookieRequired) && attempt == 0 {
-			slog.Warn("UDP cookie sent, awaiting retry", "client", clientAddrPort.Addr().Unmap())
-			continue
-		}
-		slog.Warn("UDP host failed registration", "client", clientAddrPort.Addr().Unmap(), "err", handshakeErr)
+	clientID, h, err := r.responder.Respond(r.ctx, settings.HandshakeTimeBudget, regTransport)
+	if err != nil {
+		slog.Warn(
+			"UDP host failed registration",
+			"client", clientAddrPort.Addr().Unmap(),
+			"err", err,
+		)
 		return
 	}
 

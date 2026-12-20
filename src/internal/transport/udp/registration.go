@@ -57,6 +57,7 @@ func (t *registrationConn) Write(p []byte) (int, error) {
 
 func (t *registrationConn) Close() error {
 	// The server owns the shared socket; the registrar owns the queue.
+	t.queue.Close()
 	return nil
 }
 

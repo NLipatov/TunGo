@@ -18,41 +18,18 @@ import (
 	tcptransport "tungo/internal/transport/tcp"
 )
 
-// tcpRegHandshake is a mock handshake.
-type tcpRegHandshake struct {
+// tcpRegResponder is a mock responder: it authenticates clientID or fails
+// with err without reading the transport.
+type tcpRegResponder struct {
 	clientID int
-	id       [32]byte
-	c2s, s2c []byte
-	pubKey   []byte
 	err      error
 }
 
-func (h *tcpRegHandshake) ClientPubKey() []byte { return h.pubKey }
-
-func (h *tcpRegHandshake) ID() [32]byte              { return h.id }
-func (h *tcpRegHandshake) KeyClientToServer() []byte { return h.c2s }
-func (h *tcpRegHandshake) KeyServerToClient() []byte { return h.s2c }
-func (*tcpRegHandshake) ClientSideHandshake(_ io.ReadWriter) error {
-	return nil
-}
-func (h *tcpRegHandshake) ServerSideHandshake(_ noise.HandshakeTransport) (int, error) {
-	if h.err != nil {
-		return 0, h.err
+func (r *tcpRegResponder) Respond(context.Context, time.Duration, noise.HandshakeTransportCloser) (int, *noise.Handshake, error) {
+	if r.err != nil {
+		return 0, nil, r.err
 	}
-	return h.clientID, nil
-}
-
-func (*tcpRegHandshake) RespondRekey(_, _ []byte, _ noise.HandshakePattern) ([]byte, []byte, []byte, error) {
-	return nil, nil, nil, errors.New("rekey is not used by registration tests")
-}
-
-// tcpRegHandshakeFactory returns a pre-configured handshake.
-type tcpRegHandshakeFactory struct {
-	handshake *tcpRegHandshake
-}
-
-func (f *tcpRegHandshakeFactory) NewHandshake() handshake {
-	return f.handshake
+	return r.clientID, new(noise.Handshake), nil
 }
 
 // tcpRegCrypto is a mock crypto.
@@ -115,46 +92,38 @@ func TestNewRegistrar(t *testing.T) {
 	}
 }
 
+// A failed handshake ends the registration and its connection: the responder
+// closes the transport, and so the client's connection.
 func TestRegisterClient_HandshakeError_ClosesConn(t *testing.T) {
-	hsErr := errors.New("handshake failed")
-	hf := &tcpRegHandshakeFactory{
-		handshake: &tcpRegHandshake{err: hsErr},
-	}
-	cf := &tcpRegCryptoFactory{
-		crypto: tcpRegCrypto{},
-		ctrl:   rekey.NewStateMachine(tcpRegEpochManager{}, []byte("c2s"), []byte("s2c")),
-	}
-	repo := session.NewRepository()
-	reg := newRegistrar(hf.NewHandshake, cf.FromHandshake, repo, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultEthernetMTU)
+	client := newTCPRegRealClient(t, 1)
+	reg := newTCPRegRealRegistrar(client, session.NewRepository(), netip.Prefix{})
+	server, clientEnd := net.Pipe()
+	defer func() { _ = clientEnd.Close() }()
+	go func() {
+		framed, err := tcptransport.NewFramedConn(clientEnd, tcptransport.FrameBudget(settings.DefaultEthernetMTU))
+		if err == nil {
+			_, _ = framed.Write([]byte("not a handshake message"))
+		}
+	}()
 
-	conn := &tcpRegConn{
-		remoteAddr: &net.TCPAddr{IP: net.IPv4(192, 168, 1, 1), Port: 12345},
-	}
-
-	peer, _, transport, err := reg.registerClient(context.Background(), conn)
+	peer, _, transport, err := reg.registerClient(context.Background(), tcpRegPipeConn{server})
 	if err == nil {
 		t.Fatal("expected error from handshake failure")
 	}
 	if peer != nil || transport != nil {
 		t.Fatal("expected nil peer and transport on error")
 	}
-	if !conn.closed.Load() {
-		t.Fatal("expected conn to be closed on handshake failure")
+	if _, err := clientEnd.Read(make([]byte, 1)); err == nil {
+		t.Fatal("the connection of a failed handshake must be closed")
 	}
 }
 
 func TestRegisterClient_CryptoFactoryError_ClosesConn(t *testing.T) {
-	hf := &tcpRegHandshakeFactory{
-		handshake: &tcpRegHandshake{
-			clientID: 1,
-			c2s:      make([]byte, 32),
-			s2c:      make([]byte, 32),
-		},
-	}
+	responder := &tcpRegResponder{clientID: 1}
 	cryptoErr := errors.New("crypto init failed")
 	cf := &tcpRegCryptoFactory{err: cryptoErr}
 	repo := session.NewRepository()
-	reg := newRegistrar(hf.NewHandshake, cf.FromHandshake, repo, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultEthernetMTU)
+	reg := newRegistrar(responder, cf.FromHandshake, repo, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultEthernetMTU)
 
 	conn := &tcpRegConn{
 		remoteAddr: &net.TCPAddr{IP: net.IPv4(192, 168, 1, 1), Port: 12345},
@@ -173,19 +142,13 @@ func TestRegisterClient_CryptoFactoryError_ClosesConn(t *testing.T) {
 }
 
 func TestRegisterClient_Success(t *testing.T) {
-	hf := &tcpRegHandshakeFactory{
-		handshake: &tcpRegHandshake{
-			clientID: 1,
-			c2s:      make([]byte, 32),
-			s2c:      make([]byte, 32),
-		},
-	}
+	responder := &tcpRegResponder{clientID: 1}
 	cf := &tcpRegCryptoFactory{
 		crypto: tcpRegCrypto{},
 		ctrl:   rekey.NewStateMachine(tcpRegEpochManager{}, []byte("c2s"), []byte("s2c")),
 	}
 	repo := session.NewRepository()
-	reg := newRegistrar(hf.NewHandshake, cf.FromHandshake, repo, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultEthernetMTU)
+	reg := newRegistrar(responder, cf.FromHandshake, repo, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultEthernetMTU)
 
 	conn := &tcpRegConn{
 		remoteAddr: &net.TCPAddr{IP: net.IPv4(192, 168, 1, 1), Port: 12345},
@@ -221,13 +184,7 @@ func (w *tcpRegWriter) Close() error                   { w.closed = true; return
 // Registration must not touch the client's active session: only the new
 // session's first authenticated packet replaces it.
 func TestRegisterClient_KeepsExistingSessionUntilPromoted(t *testing.T) {
-	hf := &tcpRegHandshakeFactory{
-		handshake: &tcpRegHandshake{
-			clientID: 1,
-			c2s:      make([]byte, 32),
-			s2c:      make([]byte, 32),
-		},
-	}
+	responder := &tcpRegResponder{clientID: 1}
 	cf := &tcpRegCryptoFactory{
 		crypto: tcpRegCrypto{},
 		ctrl:   rekey.NewStateMachine(tcpRegEpochManager{}, []byte("c2s"), []byte("s2c")),
@@ -244,7 +201,7 @@ func TestRegisterClient_KeepsExistingSessionUntilPromoted(t *testing.T) {
 	repo.Stage(existingPeer)
 	repo.Promote(existingPeer)
 
-	reg := newRegistrar(hf.NewHandshake, cf.FromHandshake, repo, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultEthernetMTU)
+	reg := newRegistrar(responder, cf.FromHandshake, repo, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultEthernetMTU)
 	conn := &tcpRegConn{
 		remoteAddr: &net.TCPAddr{IP: net.IPv4(192, 168, 1, 1), Port: 12345},
 	}
@@ -275,19 +232,13 @@ func TestRegisterClient_KeepsExistingSessionUntilPromoted(t *testing.T) {
 }
 
 func TestRegisterClient_NonTCPAddr_ClosesConn(t *testing.T) {
-	hf := &tcpRegHandshakeFactory{
-		handshake: &tcpRegHandshake{
-			clientID: 1,
-			c2s:      make([]byte, 32),
-			s2c:      make([]byte, 32),
-		},
-	}
+	responder := &tcpRegResponder{clientID: 1}
 	cf := &tcpRegCryptoFactory{
 		crypto: tcpRegCrypto{},
 		ctrl:   rekey.NewStateMachine(tcpRegEpochManager{}, []byte("c2s"), []byte("s2c")),
 	}
 	repo := session.NewRepository()
-	reg := newRegistrar(hf.NewHandshake, cf.FromHandshake, repo, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultEthernetMTU)
+	reg := newRegistrar(responder, cf.FromHandshake, repo, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultEthernetMTU)
 
 	// Use a UDP address instead of TCP.
 	conn := &tcpRegConn{
@@ -305,19 +256,13 @@ func TestRegisterClient_NonTCPAddr_ClosesConn(t *testing.T) {
 
 func TestRegisterClient_NegativeClientID_FailsAllocation(t *testing.T) {
 	// Negative clientID causes AllocateClientIP to fail.
-	hf := &tcpRegHandshakeFactory{
-		handshake: &tcpRegHandshake{
-			clientID: -1, // invalid
-			c2s:      make([]byte, 32),
-			s2c:      make([]byte, 32),
-		},
-	}
+	responder := &tcpRegResponder{clientID: -1}
 	cf := &tcpRegCryptoFactory{
 		crypto: tcpRegCrypto{},
 		ctrl:   rekey.NewStateMachine(tcpRegEpochManager{}, []byte("c2s"), []byte("s2c")),
 	}
 	repo := session.NewRepository()
-	reg := newRegistrar(hf.NewHandshake, cf.FromHandshake, repo, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultEthernetMTU)
+	reg := newRegistrar(responder, cf.FromHandshake, repo, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultEthernetMTU)
 
 	conn := &tcpRegConn{
 		remoteAddr: &net.TCPAddr{IP: net.IPv4(192, 168, 1, 1), Port: 12345},
@@ -332,111 +277,25 @@ func TestRegisterClient_NegativeClientID_FailsAllocation(t *testing.T) {
 	}
 }
 
-// tcpRegCookieHandshakeFactory returns ErrCookieRequired on the first
-// NewHandshake call, then a successful handshake on the second.
-type tcpRegCookieHandshakeFactory struct {
-	calls    int
-	clientID int
-}
-
-func (f *tcpRegCookieHandshakeFactory) NewHandshake() handshake {
-	f.calls++
-	if f.calls == 1 {
-		return &tcpRegHandshake{err: noise.ErrCookieRequired}
-	}
-	return &tcpRegHandshake{
-		clientID: f.clientID,
-		c2s:      make([]byte, 32),
-		s2c:      make([]byte, 32),
-	}
-}
-
-func TestRegisterClient_CookieRetry_Success(t *testing.T) {
-	hf := &tcpRegCookieHandshakeFactory{clientID: 1}
-	cf := &tcpRegCryptoFactory{
-		crypto: tcpRegCrypto{},
-		ctrl:   rekey.NewStateMachine(tcpRegEpochManager{}, []byte("c2s"), []byte("s2c")),
-	}
-	repo := session.NewRepository()
-	reg := newRegistrar(hf.NewHandshake, cf.FromHandshake, repo, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultEthernetMTU)
-
-	conn := &tcpRegConn{
-		remoteAddr: &net.TCPAddr{IP: net.IPv4(192, 168, 1, 1), Port: 12345},
-	}
-
-	peer, _, transport, err := reg.registerClient(context.Background(), conn)
-	if err != nil {
-		t.Fatalf("expected success after cookie retry, got: %v", err)
-	}
-	t.Cleanup(func() { repo.Delete(peer) })
-	if peer == nil || transport == nil {
-		t.Fatal("expected non-nil peer and transport")
-	}
-	if conn.closed.Load() {
-		t.Fatal("connection must not be closed on successful retry")
-	}
-	if hf.calls != 2 {
-		t.Fatalf("expected 2 handshake attempts (cookie + retry), got %d", hf.calls)
-	}
-}
-
-func TestRegisterClient_CookieRetry_SecondFailure_ClosesConn(t *testing.T) {
-	// Both attempts return ErrCookieRequired — second should close.
-	hf := &tcpRegHandshakeFactory{
-		handshake: &tcpRegHandshake{err: noise.ErrCookieRequired},
-	}
-	cf := &tcpRegCryptoFactory{
-		crypto: tcpRegCrypto{},
-		ctrl:   rekey.NewStateMachine(tcpRegEpochManager{}, []byte("c2s"), []byte("s2c")),
-	}
-	repo := session.NewRepository()
-	reg := newRegistrar(hf.NewHandshake, cf.FromHandshake, repo, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultEthernetMTU)
-
-	conn := &tcpRegConn{
-		remoteAddr: &net.TCPAddr{IP: net.IPv4(192, 168, 1, 1), Port: 12345},
-	}
-
-	_, _, _, err := reg.registerClient(context.Background(), conn)
-	if err == nil {
-		t.Fatal("expected error when cookie retry also fails")
-	}
-	if !conn.closed.Load() {
-		t.Fatal("expected conn to be closed after second cookie failure")
-	}
-}
-
 // A registered session keeps the client's key, so revoking the client in the
 // configuration closes it, and gets the client's IPv6 address.
 func TestRegisterClient_KeepsClientKeyAndIPv6(t *testing.T) {
-	pubKey := []byte("test-client-pub-key-32-bytes!!!!")
-	hf := &tcpRegHandshakeFactory{
-		handshake: &tcpRegHandshake{
-			clientID: 1,
-			c2s:      make([]byte, 32),
-			s2c:      make([]byte, 32),
-			pubKey:   pubKey,
-		},
-	}
-	cf := &tcpRegCryptoFactory{
-		crypto: tcpRegCrypto{},
-		ctrl:   rekey.NewStateMachine(tcpRegEpochManager{}, []byte("c2s"), []byte("s2c")),
-	}
+	client := newTCPRegRealClient(t, 1)
 	repo := session.NewRepository()
-	reg := newRegistrar(hf.NewHandshake, cf.FromHandshake, repo,
-		netip.MustParsePrefix("10.0.0.0/24"),
-		netip.MustParsePrefix("fd00::/64"),
-		settings.DefaultEthernetMTU,
-	)
+	reg := newTCPRegRealRegistrar(client, repo, netip.MustParsePrefix("fd00::/64"))
+	server, clientEnd := net.Pipe()
+	defer func() { _ = clientEnd.Close() }()
+	clientErr := make(chan error, 1)
+	go func() { clientErr <- client.handshake(clientEnd) }()
 
-	conn := &tcpRegConn{
-		remoteAddr: &net.TCPAddr{IP: net.IPv4(192, 168, 1, 1), Port: 12345},
-	}
-
-	peer, _, transport, err := reg.registerClient(context.Background(), conn)
+	peer, _, transport, err := reg.registerClient(context.Background(), tcpRegPipeConn{server})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	t.Cleanup(func() { repo.Delete(peer) })
+	if err := <-clientErr; err != nil {
+		t.Fatalf("client handshake: %v", err)
+	}
 	if peer == nil || transport == nil {
 		t.Fatal("expected non-nil peer and transport")
 	}
@@ -445,7 +304,7 @@ func TestRegisterClient_KeepsClientKeyAndIPv6(t *testing.T) {
 	if !peer.IsSourceAllowed(netip.MustParseAddr("fd00::2")) {
 		t.Fatal("expected IPv6 address to be allowed")
 	}
-	if count := repo.TerminateByPubKey(pubKey); count != 1 || !peer.IsClosed() {
+	if count := repo.TerminateByPubKey(client.keys.Public); count != 1 || !peer.IsClosed() {
 		t.Fatalf("revoking the client key closed %d sessions, closed=%v; want the registered one", count, peer.IsClosed())
 	}
 }
@@ -458,26 +317,6 @@ func (tcpRegPipeConn) RemoteAddr() net.Addr {
 	return &net.TCPAddr{IP: net.IPv4(192, 168, 1, 1), Port: 12345}
 }
 
-// tcpRegReadingHandshake reads one handshake message before it succeeds.
-type tcpRegReadingHandshake struct{ tcpRegHandshake }
-
-func (h *tcpRegReadingHandshake) ServerSideHandshake(transport noise.HandshakeTransport) (int, error) {
-	if _, err := transport.Read(make([]byte, 64)); err != nil {
-		return 0, err
-	}
-	return h.clientID, nil
-}
-
-func newReadingRegistrar(repo *session.Repository) *registrar {
-	h := &tcpRegReadingHandshake{tcpRegHandshake{clientID: 1, c2s: make([]byte, 32), s2c: make([]byte, 32)}}
-	cf := &tcpRegCryptoFactory{
-		crypto: tcpRegCrypto{},
-		ctrl:   rekey.NewStateMachine(tcpRegEpochManager{}, []byte("c2s"), []byte("s2c")),
-	}
-	return newRegistrar(func() handshake { return h }, cf.FromHandshake, repo,
-		netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultEthernetMTU)
-}
-
 // Stopping the server ends a handshake that waits for the client and closes
 // its connection.
 func TestRegisterClient_ServerStopAbortsHandshake(t *testing.T) {
@@ -485,8 +324,9 @@ func TestRegisterClient_ServerStopAbortsHandshake(t *testing.T) {
 	defer func() { _ = client.Close() }()
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(20*time.Millisecond, cancel)
+	reg := newTCPRegRealRegistrar(newTCPRegRealClient(t, 1), session.NewRepository(), netip.Prefix{})
 
-	_, _, _, err := newReadingRegistrar(session.NewRepository()).registerClient(ctx, tcpRegPipeConn{server})
+	_, _, _, err := reg.registerClient(ctx, tcpRegPipeConn{server})
 
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("registerClient error = %v, want %v", err, context.Canceled)
@@ -499,26 +339,27 @@ func TestRegisterClient_ServerStopAbortsHandshake(t *testing.T) {
 // The handshake budget must not close the connection of a session that
 // completed its handshake, even when the server context ends later.
 func TestRegisterClient_CompletedHandshakeKeepsConn(t *testing.T) {
-	server, client := net.Pipe()
-	defer func() { _ = client.Close() }()
-	go func() {
-		framed, err := tcptransport.NewFramedConn(client, tcptransport.FrameBudget(settings.DefaultEthernetMTU))
-		if err == nil {
-			_, _ = framed.Write([]byte{1, 2, 3})
-		}
-	}()
-	ctx, cancel := context.WithCancel(context.Background())
+	client := newTCPRegRealClient(t, 1)
 	repo := session.NewRepository()
+	reg := newTCPRegRealRegistrar(client, repo, netip.Prefix{})
+	server, clientEnd := net.Pipe()
+	defer func() { _ = clientEnd.Close() }()
+	clientErr := make(chan error, 1)
+	go func() { clientErr <- client.handshake(clientEnd) }()
+	ctx, cancel := context.WithCancel(context.Background())
 
-	peer, _, _, err := newReadingRegistrar(repo).registerClient(ctx, tcpRegPipeConn{server})
+	peer, _, _, err := reg.registerClient(ctx, tcpRegPipeConn{server})
 	if err != nil {
 		t.Fatalf("registerClient error = %v", err)
 	}
 	t.Cleanup(func() { repo.Delete(peer) })
+	if err := <-clientErr; err != nil {
+		t.Fatalf("client handshake: %v", err)
+	}
 	cancel()
 
-	_ = client.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
-	if _, err := client.Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
+	_ = clientEnd.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	if _, err := clientEnd.Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("client read error = %v, want %v: the session conn was closed", err, os.ErrDeadlineExceeded)
 	}
 }

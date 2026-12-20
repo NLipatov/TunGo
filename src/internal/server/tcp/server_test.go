@@ -45,7 +45,7 @@ func TestServer_ServeClientReadError(t *testing.T) {
 			slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
 			t.Cleanup(func() { slog.SetDefault(originalLogger) })
 
-			hf := &tcpRegHandshakeFactory{handshake: &tcpRegHandshake{clientID: 1}}
+			responder := &tcpRegResponder{clientID: 1}
 			cf := &tcpRegCryptoFactory{crypto: tcpRegCrypto{}}
 			peers := session.NewRepository()
 			server := &Server{
@@ -53,7 +53,7 @@ func TestServer_ServeClientReadError(t *testing.T) {
 				peers: peers,
 				mtu:   settings.DefaultEthernetMTU,
 				registrar: newRegistrar(
-					hf.NewHandshake, cf.FromHandshake, peers,
+					responder, cf.FromHandshake, peers,
 					netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{},
 					settings.DefaultEthernetMTU,
 				),

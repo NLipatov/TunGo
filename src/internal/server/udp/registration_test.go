@@ -2,6 +2,7 @@ package udp
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"io"
 	"net"
@@ -9,11 +10,18 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	serverconfig "tungo/internal/config/server"
+	"tungo/internal/config/settings"
+	"tungo/internal/protocol"
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/chacha20/rekey"
 	"tungo/internal/protocol/noise"
 	tunnelrekey "tungo/internal/protocol/rekey"
 	"tungo/internal/server/session"
+	tcptransport "tungo/internal/transport/tcp"
+
+	noiselib "github.com/flynn/noise"
 )
 
 // udpRegEpochManager is a mock epoch manager.
@@ -32,48 +40,108 @@ func (udpRegCrypto) Encrypt(b []byte) ([]byte, error)         { return b, nil }
 func (udpRegCrypto) Decrypt(b []byte) ([]byte, uint16, error) { return b, 0, nil }
 func (c udpRegCrypto) RouteID() uint64                        { return c.routeID }
 
-// udpRegHandshake is a mock handshake that reads from registration queue.
-type udpRegHandshake struct {
-	clientID int
-	err      error
-	id       [32]byte
-	c2s, s2c []byte
-	pubKey   []byte
+// udpRegResponder is a mock responder: it reads one message from the
+// registration queue and answers it, then authenticates clientID with
+// handshake, or a zero handshake when it is nil, or fails with err. Like the
+// real responder it closes the transport when it fails.
+type udpRegResponder struct {
+	clientID  int
+	handshake *noise.Handshake
+	err       error
 }
 
-func (h *udpRegHandshake) ClientPubKey() []byte { return h.pubKey }
-
-func (h *udpRegHandshake) ID() [32]byte              { return h.id }
-func (h *udpRegHandshake) KeyClientToServer() []byte { return h.c2s }
-func (h *udpRegHandshake) KeyServerToClient() []byte { return h.s2c }
-func (h *udpRegHandshake) ClientSideHandshake(_ io.ReadWriter) error {
-	return nil
+func (r *udpRegResponder) Respond(_ context.Context, _ time.Duration, transport noise.HandshakeTransportCloser) (int, *noise.Handshake, error) {
+	clientID, h, err := r.respond(transport)
+	if err != nil {
+		_ = transport.Close()
+		return 0, nil, err
+	}
+	return clientID, h, nil
 }
-func (h *udpRegHandshake) ServerSideHandshake(transport noise.HandshakeTransport) (int, error) {
-	// Simulate handshake: read from queue, write response.
-	buf := make([]byte, 1024)
-	if _, err := transport.Read(buf); err != nil {
-		return 0, err
+
+func (r *udpRegResponder) respond(transport noise.HandshakeTransport) (int, *noise.Handshake, error) {
+	if _, err := transport.Read(make([]byte, 1024)); err != nil {
+		return 0, nil, err
 	}
 	if _, err := transport.Write([]byte("ok")); err != nil {
-		return 0, err
+		return 0, nil, err
 	}
-	if h.err != nil {
-		return 0, h.err
+	if r.err != nil {
+		return 0, nil, r.err
 	}
-	return h.clientID, nil
+	if r.handshake != nil {
+		return r.clientID, r.handshake, nil
+	}
+	return r.clientID, new(noise.Handshake), nil
 }
 
-func (*udpRegHandshake) RespondRekey(_, _ []byte, _ noise.HandshakePattern) ([]byte, []byte, []byte, error) {
-	return nil, nil, nil, errors.New("rekey is not used by registration tests")
+type udpRegPeers map[string]serverconfig.AllowedPeer
+
+func (p udpRegPeers) Lookup(publicKey []byte) (serverconfig.AllowedPeer, bool) {
+	peer, ok := p[string(publicKey)]
+	return peer, ok
 }
 
-type udpRegHandshakeFactory struct {
-	handshake *udpRegHandshake
-}
+// authenticatedHandshake returns the server side of a real handshake with an
+// ML-KEM client and that client's public key: a session made from it carries
+// the client's key as registration takes it from a real handshake.
+func authenticatedHandshake(t *testing.T) (*noise.Handshake, []byte) {
+	t.Helper()
+	serverMLKEM, err := noiselib.MLKEM1024.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverX25519, err := noiselib.DH25519.GenerateKeypair(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientMLKEM, err := noiselib.MLKEM1024.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	psk := make([]byte, protocol.PresharedKeyLength)
+	if _, err := rand.Read(psk); err != nil {
+		t.Fatal(err)
+	}
+	cookies, err := noise.NewCookieManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	responder := noise.NewResponder(
+		serverMLKEM.Public, serverMLKEM.Private, serverX25519.Public, serverX25519.Private,
+		udpRegPeers{string(clientMLKEM.Public): {
+			MLKEMPublicKey: clientMLKEM.Public, PresharedKey: psk, Enabled: true, ClientID: 1,
+		}},
+		cookies, noise.NewLoadMonitor(noise.DefaultLoadThreshold),
+		func(w io.Writer) io.Writer { return w },
+	)
 
-func (f *udpRegHandshakeFactory) NewHandshake() handshake {
-	return f.handshake
+	// The handshake runs over a framed in-memory pipe: what it authenticates
+	// does not depend on the transport.
+	const frameCap = 8192
+	clientEnd, serverEnd := net.Pipe()
+	t.Cleanup(func() { _ = clientEnd.Close(); _ = serverEnd.Close() })
+	clientConn, err := tcptransport.NewFramedConn(clientEnd, frameCap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverConn, err := tcptransport.NewFramedConn(serverEnd, frameCap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientErr := make(chan error, 1)
+	go func() {
+		client := noise.NewHandshakeClient(clientMLKEM.Public, clientMLKEM.Private, psk, serverMLKEM.Public)
+		clientErr <- client.ClientSideHandshake(clientConn)
+	}()
+	_, h, err := responder.Respond(context.Background(), settings.HandshakeTimeBudget, serverConn)
+	if err != nil {
+		t.Fatalf("server handshake: %v", err)
+	}
+	if err := <-clientErr; err != nil {
+		t.Fatalf("client handshake: %v", err)
+	}
+	return h, clientMLKEM.Public
 }
 
 type udpRegCryptoFactory struct {
@@ -188,17 +256,13 @@ func TestEnqueuePacket_CreatesQueueAndStartsRegistration(t *testing.T) {
 	listener, key := registrationTestSockets(t)
 	repo := session.NewRepository()
 
-	hf := &udpRegHandshakeFactory{
-		handshake: &udpRegHandshake{
-			err: errors.New("handshake fail"), // cause registration to fail
-		},
-	}
+	responder := &udpRegResponder{err: errors.New("handshake fail")} // cause registration to fail
 	cf := &udpRegCryptoFactory{
 		crypto: udpRegCrypto{},
 		ctrl:   rekey.NewStateMachine(udpRegEpochManager{}, []byte("c2s"), []byte("s2c")),
 	}
 
-	r := newRegistrar(ctx, listener, repo, hf.NewHandshake, cf.FromHandshake, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
+	r := newRegistrar(ctx, listener, repo, responder, cf.FromHandshake, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
 
 	r.enqueuePacket(key, []byte("hello"))
 
@@ -217,19 +281,13 @@ func TestRegisterClient_Success(t *testing.T) {
 	listener, key := registrationTestSockets(t)
 	repo := session.NewRepository()
 
-	hf := &udpRegHandshakeFactory{
-		handshake: &udpRegHandshake{
-			clientID: 1,
-			c2s:      make([]byte, 32),
-			s2c:      make([]byte, 32),
-		},
-	}
+	responder := &udpRegResponder{clientID: 1}
 	cf := &udpRegCryptoFactory{
 		crypto: udpRegCrypto{},
 		ctrl:   rekey.NewStateMachine(udpRegEpochManager{}, []byte("c2s"), []byte("s2c")),
 	}
 
-	r := newRegistrar(ctx, listener, repo, hf.NewHandshake, cf.FromHandshake, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
+	r := newRegistrar(ctx, listener, repo, responder, cf.FromHandshake, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
 
 	q, _ := r.getOrCreateRegistrationQueue(key)
 
@@ -267,16 +325,10 @@ func TestRegisterClient_CryptoFactoryError_FailsGracefully(t *testing.T) {
 	listener, key := registrationTestSockets(t)
 	repo := session.NewRepository()
 
-	hf := &udpRegHandshakeFactory{
-		handshake: &udpRegHandshake{
-			clientID: 1,
-			c2s:      make([]byte, 32),
-			s2c:      make([]byte, 32),
-		},
-	}
+	responder := &udpRegResponder{clientID: 1}
 	cf := &udpRegCryptoFactory{err: errors.New("crypto failed")}
 
-	r := newRegistrar(ctx, listener, repo, hf.NewHandshake, cf.FromHandshake, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
+	r := newRegistrar(ctx, listener, repo, responder, cf.FromHandshake, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
 
 	q, _ := r.getOrCreateRegistrationQueue(key)
 
@@ -310,19 +362,13 @@ func TestRegisterClient_NegativeClientID_FailsAllocation(t *testing.T) {
 	listener, key := registrationTestSockets(t)
 	repo := session.NewRepository()
 
-	hf := &udpRegHandshakeFactory{
-		handshake: &udpRegHandshake{
-			clientID: -1, // invalid
-			c2s:      make([]byte, 32),
-			s2c:      make([]byte, 32),
-		},
-	}
+	responder := &udpRegResponder{clientID: -1}
 	cf := &udpRegCryptoFactory{
 		crypto: udpRegCrypto{},
 		ctrl:   rekey.NewStateMachine(udpRegEpochManager{}, []byte("c2s"), []byte("s2c")),
 	}
 
-	r := newRegistrar(ctx, listener, repo, hf.NewHandshake, cf.FromHandshake, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
+	r := newRegistrar(ctx, listener, repo, responder, cf.FromHandshake, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
 
 	q, _ := r.getOrCreateRegistrationQueue(key)
 
@@ -451,21 +497,14 @@ func TestRegisterClient_KeepsClientKeyAndIPv6(t *testing.T) {
 	listener, key := registrationTestSockets(t)
 	repo := session.NewRepository()
 
-	pubKey := []byte("test-client-pub-key-32-bytes!!!!")
-	hf := &udpRegHandshakeFactory{
-		handshake: &udpRegHandshake{
-			clientID: 1,
-			c2s:      make([]byte, 32),
-			s2c:      make([]byte, 32),
-			pubKey:   pubKey,
-		},
-	}
+	handshake, pubKey := authenticatedHandshake(t)
+	responder := &udpRegResponder{clientID: 1, handshake: handshake}
 	cf := &udpRegCryptoFactory{
 		crypto: udpRegCrypto{},
 		ctrl:   rekey.NewStateMachine(udpRegEpochManager{}, []byte("c2s"), []byte("s2c")),
 	}
 
-	r := newRegistrar(ctx, listener, repo, hf.NewHandshake, cf.FromHandshake,
+	r := newRegistrar(ctx, listener, repo, responder, cf.FromHandshake,
 		netip.MustParsePrefix("10.0.0.0/24"),
 		netip.MustParsePrefix("fd00::/64"),
 	)
@@ -501,84 +540,6 @@ func TestRegisterClient_KeepsClientKeyAndIPv6(t *testing.T) {
 	}
 }
 
-// udpRegCookieHandshake returns ErrCookieRequired (after reading from transport)
-// so the retry loop creates a fresh handshake.
-type udpRegCookieHandshake struct {
-	udpRegHandshake
-}
-
-func (h *udpRegCookieHandshake) ServerSideHandshake(transport noise.HandshakeTransport) (int, error) {
-	buf := make([]byte, 1024)
-	if _, err := transport.Read(buf); err != nil {
-		return 0, err
-	}
-	if _, err := transport.Write([]byte("cookie")); err != nil {
-		return 0, err
-	}
-	return 0, noise.ErrCookieRequired
-}
-
-// udpRegCookieHandshakeFactory returns a cookie handshake first, then a
-// successful handshake on the second call.
-type udpRegCookieHandshakeFactory struct {
-	calls    int
-	clientID int
-}
-
-func (f *udpRegCookieHandshakeFactory) NewHandshake() handshake {
-	f.calls++
-	if f.calls == 1 {
-		return &udpRegCookieHandshake{}
-	}
-	return &udpRegHandshake{
-		clientID: f.clientID,
-		c2s:      make([]byte, 32),
-		s2c:      make([]byte, 32),
-	}
-}
-
-func TestRegisterClient_CookieRetry_Success(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	listener, key := registrationTestSockets(t)
-	repo := session.NewRepository()
-
-	hf := &udpRegCookieHandshakeFactory{clientID: 1}
-	cf := &udpRegCryptoFactory{
-		crypto: udpRegCrypto{},
-		ctrl:   rekey.NewStateMachine(udpRegEpochManager{}, []byte("c2s"), []byte("s2c")),
-	}
-
-	r := newRegistrar(ctx, listener, repo, hf.NewHandshake, cf.FromHandshake, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
-
-	q, _ := r.getOrCreateRegistrationQueue(key)
-
-	done := make(chan struct{})
-	go func() {
-		r.registerClient(key, q)
-		close(done)
-	}()
-
-	// First packet triggers cookie response, second packet is the retry.
-	q.enqueue([]byte("client-hello"))
-	q.enqueue([]byte("client-hello-with-cookie"))
-
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timeout waiting for RegisterClient to complete")
-	}
-
-	// Verify session was staged after cookie retry.
-	if _, found := repo.GetByRouteID(0); !found {
-		t.Fatal("expected a staged peer in repo after cookie retry")
-	}
-	if hf.calls != 2 {
-		t.Fatalf("expected 2 handshake attempts (cookie + retry), got %d", hf.calls)
-	}
-}
-
 // Registration must not touch the client's active session: only the new
 // session's first authenticated packet replaces it.
 func TestRegisterClient_KeepsExistingSessionUntilPromoted(t *testing.T) {
@@ -587,19 +548,13 @@ func TestRegisterClient_KeepsExistingSessionUntilPromoted(t *testing.T) {
 
 	listener, key := registrationTestSockets(t)
 	repo := session.NewRepository()
-	hf := &udpRegHandshakeFactory{
-		handshake: &udpRegHandshake{
-			clientID: 1,
-			c2s:      make([]byte, 32),
-			s2c:      make([]byte, 32),
-		},
-	}
+	responder := &udpRegResponder{clientID: 1}
 	cf := &udpRegCryptoFactory{
 		crypto: udpRegCrypto{},
 		ctrl:   rekey.NewStateMachine(udpRegEpochManager{}, []byte("c2s"), []byte("s2c")),
 	}
 
-	r := newRegistrar(ctx, listener, repo, hf.NewHandshake, cf.FromHandshake, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
+	r := newRegistrar(ctx, listener, repo, responder, cf.FromHandshake, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
 	internalIP := netip.MustParseAddr("10.0.0.2")
 	staleRekey := tunnelrekey.NewServerRekeyCoordinator(
 		rekey.NewStateMachine(udpRegEpochManager{}, []byte("old-c2s"), []byte("old-s2c")),

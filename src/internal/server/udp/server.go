@@ -18,7 +18,6 @@ import (
 	udpcrypto "tungo/internal/protocol/chacha20/udp"
 	"tungo/internal/protocol/ip"
 	"tungo/internal/protocol/keys"
-	"tungo/internal/protocol/noise"
 	"tungo/internal/protocol/servicepacket"
 	"tungo/internal/server/session"
 	"tungo/internal/transport/fragment"
@@ -44,7 +43,7 @@ func New(
 	tun io.ReadWriter,
 	conn *net.UDPConn,
 	peers *session.Repository,
-	newHandshake func() *noise.Handshake,
+	responder responder,
 	ipv4Subnet netip.Prefix,
 	ipv6Subnet netip.Prefix,
 	mtu int,
@@ -59,7 +58,7 @@ func New(
 			ctx,
 			conn,
 			peers,
-			func() handshake { return newHandshake() },
+			responder,
 			func(material chacha20.KeyMaterial, isServer bool) (chacha20.Crypto, epochController, error) {
 				return udpcrypto.NewFromHandshake(material, isServer)
 			},
@@ -155,10 +154,13 @@ func (s *Server) handleNewPeer(clientAddrPort netip.AddrPort, frame, oob []byte)
 	if err != nil {
 		return err
 	}
-	s.registrar.enqueuePacket(registrationKey{
-		clientAddrPort: clientAddrPort,
-		serverAddr:     serverAddr,
-	}, frame)
+	s.registrar.enqueuePacket(
+		registrationKey{
+			clientAddrPort: clientAddrPort,
+			serverAddr:     serverAddr,
+		},
+		frame,
+	)
 	return nil
 }
 

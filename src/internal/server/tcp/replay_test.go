@@ -49,10 +49,17 @@ func (c *recordingConn) bytes() []byte {
 	return bytes.Clone(c.written.Bytes())
 }
 
-// A msg1 recorded from a real client's handshake must not let anyone who
-// replays it replace that client's active session: the replayer cannot derive
-// the session keys, so the server must not trust the new handshake yet.
-func TestRegisterClient_ReplayedMsg1DoesNotReplaceActiveSession(t *testing.T) {
+// tcpRegRealClient is an allowed ML-KEM client and the responder of a server
+// that accepts it, for registrations over a real handshake.
+type tcpRegRealClient struct {
+	responder    *noise.Responder
+	serverPubKey []byte
+	keys         noiselib.DHKey
+	psk          []byte
+}
+
+func newTCPRegRealClient(t *testing.T, clientID int) tcpRegRealClient {
+	t.Helper()
 	serverMLKEM, err := noiselib.MLKEM1024.GenerateKeypair()
 	if err != nil {
 		t.Fatal(err)
@@ -70,27 +77,54 @@ func TestRegisterClient_ReplayedMsg1DoesNotReplaceActiveSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	peers := replayTestPeers{string(clientMLKEM.Public): {
-		MLKEMPublicKey: clientMLKEM.Public, PresharedKey: psk, Enabled: true, ClientID: 1,
+		MLKEMPublicKey: clientMLKEM.Public, PresharedKey: psk, Enabled: true, ClientID: clientID,
 	}}
 	cookies, err := noise.NewCookieManager()
 	if err != nil {
 		t.Fatal(err)
 	}
 	budget := tcptransport.FrameBudget(settings.DefaultEthernetMTU)
-	newHandshake := func() handshake {
-		return noise.NewHandshakeServer(
+	return tcpRegRealClient{
+		responder: noise.NewResponder(
 			serverMLKEM.Public, serverMLKEM.Private, serverX25519.Public, serverX25519.Private,
 			peers, cookies, noise.NewLoadMonitor(noise.DefaultLoadThreshold),
 			func(w io.Writer) io.Writer { return fragment.NewWriter(w, budget) },
-		)
+		),
+		serverPubKey: serverMLKEM.Public,
+		keys:         clientMLKEM,
+		psk:          psk,
 	}
+}
+
+// handshake runs the client side of the handshake over conn.
+func (c tcpRegRealClient) handshake(conn net.Conn) error {
+	budget := tcptransport.FrameBudget(settings.DefaultEthernetMTU)
+	framed, err := tcptransport.NewFramedConn(conn, budget)
+	if err != nil {
+		return err
+	}
+	client := noise.NewHandshakeClient(c.keys.Public, c.keys.Private, c.psk, c.serverPubKey)
+	return client.ClientSideHandshake(fragment.NewReaderWriter(framed, framed, budget))
+}
+
+// newTCPRegRealRegistrar registers clients of the 10.0.0.0/24 network, and of
+// ipv6Subnet when it is valid, over real handshakes with client's server.
+func newTCPRegRealRegistrar(client tcpRegRealClient, repo *session.Repository, ipv6Subnet netip.Prefix) *registrar {
 	cf := &tcpRegCryptoFactory{
 		crypto: tcpRegCrypto{},
 		ctrl:   rekey.NewStateMachine(tcpRegEpochManager{}, []byte("c2s"), []byte("s2c")),
 	}
+	return newRegistrar(client.responder, cf.FromHandshake, repo,
+		netip.MustParsePrefix("10.0.0.0/24"), ipv6Subnet, settings.DefaultEthernetMTU)
+}
+
+// A msg1 recorded from a real client's handshake must not let anyone who
+// replays it replace that client's active session: the replayer cannot derive
+// the session keys, so the server must not trust the new handshake yet.
+func TestRegisterClient_ReplayedMsg1DoesNotReplaceActiveSession(t *testing.T) {
+	client := newTCPRegRealClient(t, 1)
 	repo := session.NewRepository()
-	reg := newRegistrar(newHandshake, cf.FromHandshake, repo,
-		netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultEthernetMTU)
+	reg := newTCPRegRealRegistrar(client, repo, netip.Prefix{})
 	internalIP := netip.MustParseAddr("10.0.0.2") // AllocateClientIP(10.0.0.0/24, 1)
 
 	// The real client registers; its wire bytes are recorded on the way.
@@ -98,15 +132,7 @@ func TestRegisterClient_ReplayedMsg1DoesNotReplaceActiveSession(t *testing.T) {
 	t.Cleanup(func() { _ = clientEnd.Close() })
 	recorded := &recordingConn{Conn: clientEnd}
 	clientErr := make(chan error, 1)
-	go func() {
-		framed, err := tcptransport.NewFramedConn(recorded, budget)
-		if err != nil {
-			clientErr <- err
-			return
-		}
-		client := noise.NewHandshakeClient(clientMLKEM.Public, clientMLKEM.Private, psk, serverMLKEM.Public)
-		clientErr <- client.ClientSideHandshake(fragment.NewReaderWriter(framed, framed, budget))
-	}()
+	go func() { clientErr <- client.handshake(recorded) }()
 	legit, _, _, err := reg.registerClient(context.Background(), tcpRegPipeConn{serverEnd})
 	if err != nil {
 		t.Fatalf("real client registration: %v", err)

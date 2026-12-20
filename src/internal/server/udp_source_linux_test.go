@@ -91,11 +91,13 @@ func TestUDPRepliesUseRequestDestination(t *testing.T) {
 			srv, err := serverudp.New(ctx, struct {
 				io.Reader
 				io.Writer
-			}{tunReader, io.Discard}, listener, repo, func() *noise.Handshake {
-				return noise.NewHandshakeServer(serverMLKEM.Public, serverMLKEM.Private, serverPub, serverPriv[:], allowed, cookies, noise.NewLoadMonitor(noise.DefaultLoadThreshold), func(w io.Writer) io.Writer {
+			}{tunReader, io.Discard}, listener, repo, noise.NewResponder(
+				serverMLKEM.Public, serverMLKEM.Private, serverPub, serverPriv[:], allowed, cookies,
+				noise.NewLoadMonitor(noise.DefaultLoadThreshold),
+				func(w io.Writer) io.Writer {
 					return fragment.NewWriter(w, udptransport.FragmentBudget(settings.DefaultMTU))
-				})
-			}, netip.MustParsePrefix("10.0.1.0/24"), netip.Prefix{}, settings.DefaultMTU)
+				},
+			), netip.MustParsePrefix("10.0.1.0/24"), netip.Prefix{}, settings.DefaultMTU)
 			if err != nil {
 				cancel()
 				_ = tunReader.Close()

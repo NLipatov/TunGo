@@ -263,23 +263,23 @@ func TestServer_HandleDatagramDropsUndecryptablePacketOfKnownPeer(t *testing.T) 
 	}
 }
 
-// blockingHandshake signals when registration receives its first packet and
+// blockingResponder signals when registration receives its first packet and
 // then waits on the registration queue until the queue is closed.
-type blockingHandshake struct {
-	udpRegHandshake
+type blockingResponder struct {
 	started chan struct{}
 	ended   chan struct{}
 }
 
-func (h *blockingHandshake) ServerSideHandshake(transport noise.HandshakeTransport) (int, error) {
+func (r *blockingResponder) Respond(_ context.Context, _ time.Duration, transport noise.HandshakeTransportCloser) (int, *noise.Handshake, error) {
 	buf := make([]byte, 2048)
 	if _, err := transport.Read(buf); err != nil {
-		return 0, err
+		return 0, nil, err
 	}
-	close(h.started)
+	close(r.started)
 	_, err := transport.Read(buf)
-	close(h.ended)
-	return 0, err
+	close(r.ended)
+	_ = transport.Close()
+	return 0, nil, err
 }
 
 func TestServer_RunTransportRegistersUnknownPeerAndClosesRegistrationsOnCancel(t *testing.T) {
@@ -292,11 +292,11 @@ func TestServer_RunTransportRegistersUnknownPeerAndClosesRegistrationsOnCancel(t
 		t.Fatal(err)
 	}
 
-	h := &blockingHandshake{started: make(chan struct{}), ended: make(chan struct{})}
+	h := &blockingResponder{started: make(chan struct{}), ended: make(chan struct{})}
 	// The registrar outlives the server context, so only closeAll can close its queues.
 	r := newRegistrar(
 		context.Background(), conn, session.NewRepository(),
-		func() handshake { return h }, nil,
+		h, nil,
 		netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{},
 	)
 	ctx, cancel := context.WithCancel(context.Background())

@@ -189,20 +189,18 @@ func (s *Server) newTCPTunnel(
 
 	server := tcp.New(
 		ctx, tun, listener, sessionManager,
-		func() *noise.Handshake {
-			return noise.NewHandshakeServer(
-				s.configuration.MLKEMPublicKey,
-				s.configuration.MLKEMPrivateKey,
-				s.configuration.X25519PublicKey,
-				s.configuration.X25519PrivateKey,
-				s.allowedPeers,
-				s.cookieManager,
-				s.loadMonitor,
-				func(w io.Writer) io.Writer {
-					return fragment.NewWriter(w, tcptransport.FrameBudget(workerSettings.MTU))
-				},
-			)
-		},
+		noise.NewResponder(
+			s.configuration.MLKEMPublicKey,
+			s.configuration.MLKEMPrivateKey,
+			s.configuration.X25519PublicKey,
+			s.configuration.X25519PrivateKey,
+			s.allowedPeers,
+			s.cookieManager,
+			s.loadMonitor,
+			func(w io.Writer) io.Writer {
+				return fragment.NewWriter(w, tcptransport.FrameBudget(workerSettings.MTU))
+			},
+		),
 		workerSettings.IPv4Subnet, workerSettings.IPv6Subnet,
 		workerSettings.MTU,
 	)
@@ -237,20 +235,18 @@ func (s *Server) newWSTunnel(
 
 	server := tcp.New(
 		ctx, tun, wsListener, sessionManager,
-		func() *noise.Handshake {
-			return noise.NewHandshakeServer(
-				s.configuration.MLKEMPublicKey,
-				s.configuration.MLKEMPrivateKey,
-				s.configuration.X25519PublicKey,
-				s.configuration.X25519PrivateKey,
-				s.allowedPeers,
-				s.cookieManager,
-				s.loadMonitor,
-				func(w io.Writer) io.Writer {
-					return fragment.NewWriter(w, tcptransport.FrameBudget(workerSettings.MTU))
-				},
-			)
-		},
+		noise.NewResponder(
+			s.configuration.MLKEMPublicKey,
+			s.configuration.MLKEMPrivateKey,
+			s.configuration.X25519PublicKey,
+			s.configuration.X25519PrivateKey,
+			s.allowedPeers,
+			s.cookieManager,
+			s.loadMonitor,
+			func(w io.Writer) io.Writer {
+				return fragment.NewWriter(w, tcptransport.FrameBudget(workerSettings.MTU))
+			},
+		),
 		workerSettings.IPv4Subnet, workerSettings.IPv6Subnet,
 		workerSettings.MTU,
 	)
@@ -275,20 +271,18 @@ func (s *Server) newUDPTunnel(
 	}
 	server, err := udp.New(
 		ctx, tun, conn, sessionManager,
-		func() *noise.Handshake {
-			return noise.NewHandshakeServer(
-				s.configuration.MLKEMPublicKey,
-				s.configuration.MLKEMPrivateKey,
-				s.configuration.X25519PublicKey,
-				s.configuration.X25519PrivateKey,
-				s.allowedPeers,
-				s.cookieManager,
-				s.loadMonitor,
-				func(w io.Writer) io.Writer {
-					return fragment.NewWriter(w, udptransport.FragmentBudget(workerSettings.MTU))
-				},
-			)
-		},
+		noise.NewResponder(
+			s.configuration.MLKEMPublicKey,
+			s.configuration.MLKEMPrivateKey,
+			s.configuration.X25519PublicKey,
+			s.configuration.X25519PrivateKey,
+			s.allowedPeers,
+			s.cookieManager,
+			s.loadMonitor,
+			func(w io.Writer) io.Writer {
+				return fragment.NewWriter(w, udptransport.FragmentBudget(workerSettings.MTU))
+			},
+		),
 		workerSettings.IPv4Subnet, workerSettings.IPv6Subnet,
 		workerSettings.MTU,
 	)

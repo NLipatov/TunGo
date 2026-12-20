@@ -2,12 +2,12 @@ package tcp
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/netip"
+	"time"
 
 	"tungo/internal/config/addressing"
 	"tungo/internal/config/settings"
@@ -19,15 +19,8 @@ import (
 	transport "tungo/internal/transport/tcp"
 )
 
-type handshake interface {
-	chacha20.KeyMaterial
-	ServerSideHandshake(noise.HandshakeTransport) (int, error)
-	ClientPubKey() []byte
-	rekeyHandshake
-}
-
-type rekeyHandshake interface {
-	RespondRekey(prologue, msg1 []byte, pattern noise.HandshakePattern) (msg2, c2s, s2c []byte, err error)
+type responder interface {
+	Respond(ctx context.Context, budget time.Duration, transport noise.HandshakeTransportCloser) (int, *noise.Handshake, error)
 }
 
 type epochController interface {
@@ -43,22 +36,21 @@ type RemoteAddresser interface {
 	RemoteAddr() net.Addr
 }
 
-type newHandshake func() handshake
 type newCrypto func(chacha20.KeyMaterial, bool) (chacha20.Crypto, epochController, error)
 
 // registrar turns an untrusted net.Conn into an established Peer
 // (handshake + crypto init + session repo add).
 type registrar struct {
-	newHandshake    newHandshake
 	newCrypto       newCrypto
 	sessionRepo     *session.Repository
+	responder       responder
 	interfaceSubnet netip.Prefix
 	ipv6Subnet      netip.Prefix
 	mtu             int
 }
 
 func newRegistrar(
-	newHandshake newHandshake,
+	responder responder,
 	newCrypto newCrypto,
 	sessionRepo *session.Repository,
 	interfaceSubnet netip.Prefix,
@@ -66,9 +58,9 @@ func newRegistrar(
 	mtu int,
 ) *registrar {
 	return &registrar{
-		newHandshake:    newHandshake,
 		newCrypto:       newCrypto,
 		sessionRepo:     sessionRepo,
+		responder:       responder,
 		interfaceSubnet: interfaceSubnet,
 		ipv6Subnet:      ipv6Subnet,
 		mtu:             mtu,
@@ -102,7 +94,18 @@ func (r *registrar) registerClient(ctx context.Context, conn net.Conn) (*session
 		_ = conn.Close() // Prevent socket leak on framing adapter failure
 		return nil, nil, nil, err
 	}
-	clientID, h, err := r.handshake(ctx, framedConn)
+	handshakeTransport := struct {
+		io.Reader
+		io.Writer
+		RemoteAddresser
+		io.Closer
+	}{
+		fragment.NewReader(framedConn), // reader
+		framedConn,                     // writer
+		framedConn,                     // RemoteAddresser
+		framedConn,                     // Closer
+	}
+	clientID, h, err := r.responder.Respond(ctx, settings.HandshakeTimeBudget, handshakeTransport)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("client %s failed registration: %w", conn.RemoteAddr(), err)
 	}
@@ -142,42 +145,4 @@ func (r *registrar) registerClient(ctx context.Context, conn net.Conn) (*session
 	)
 	r.sessionRepo.Stage(peer)
 	return peer, sender, framedConn, nil
-}
-
-func (r *registrar) handshake(ctx context.Context, conn net.Conn) (clientID int, h handshake, err error) {
-	ctx, cancel := context.WithTimeout(ctx, settings.HandshakeTimeBudget)
-	defer cancel()
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	for attempt := 0; ; attempt++ {
-		h = r.newHandshake()
-		clientID, err = h.ServerSideHandshake(struct {
-			io.Reader
-			io.Writer
-			RemoteAddresser
-		}{
-			fragment.NewReader(conn), // reader
-			conn,                     // writer
-			conn,                     // RemoteAddresser
-		})
-		if err == nil {
-			break
-		}
-		if errors.Is(err, noise.ErrCookieRequired) && attempt == 0 {
-			slog.Warn(
-				"TCP cookie sent, awaiting retry",
-				"remote_addr", conn.RemoteAddr(),
-			)
-			continue
-		}
-		stop()
-		_ = conn.Close()
-		if ctx.Err() != nil {
-			return 0, nil, ctx.Err()
-		}
-		return 0, nil, err
-	}
-	if !stop() {
-		return 0, nil, ctx.Err()
-	}
-	return clientID, h, nil
 }

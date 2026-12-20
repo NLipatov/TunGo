@@ -12,7 +12,6 @@ import (
 	tcpcrypto "tungo/internal/protocol/chacha20/tcp"
 	"tungo/internal/protocol/ip"
 	"tungo/internal/protocol/keys"
-	"tungo/internal/protocol/noise"
 	"tungo/internal/protocol/servicepacket"
 	"tungo/internal/server/session"
 	"tungo/internal/transport/fragment"
@@ -36,7 +35,7 @@ func New(
 	tun io.ReadWriter,
 	listener net.Listener,
 	peers *session.Repository,
-	newHandshake func() *noise.Handshake,
+	responder responder,
 	ipv4Subnet netip.Prefix,
 	ipv6Subnet netip.Prefix,
 	mtu int,
@@ -46,7 +45,7 @@ func New(
 		peers: peers,
 		mtu:   mtu,
 		registrar: newRegistrar(
-			func() handshake { return newHandshake() },
+			responder,
 			func(material chacha20.KeyMaterial, isServer bool) (chacha20.Crypto, epochController, error) {
 				return tcpcrypto.NewFromHandshake(material, isServer)
 			},
