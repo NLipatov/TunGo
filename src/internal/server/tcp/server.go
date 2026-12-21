@@ -74,11 +74,9 @@ func (s *Server) Run() error {
 
 func (s *Server) runTransport() error {
 	defer func() { _ = s.listener.Close() }()
-
-	go func() {
-		<-s.ctx.Done()
+	context.AfterFunc(s.ctx, func() {
 		_ = s.listener.Close()
-	}()
+	})
 
 	for {
 		conn, err := s.listener.Accept()

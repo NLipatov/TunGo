@@ -100,10 +100,9 @@ func (s *Server) runTransport() error {
 	go s.reapIdlePeers()
 	_ = s.conn.SetReadBuffer(4 * 1024 * 1024)
 	_ = s.conn.SetWriteBuffer(4 * 1024 * 1024)
-	go func() {
-		<-s.ctx.Done()
+	_ = context.AfterFunc(s.ctx, func() {
 		_ = s.conn.Close()
-	}()
+	})
 
 	var oob [1024]byte
 	for {
