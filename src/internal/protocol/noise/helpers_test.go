@@ -163,6 +163,29 @@ func (t *queueTransport) Write(p []byte) (int, error) {
 
 func (t *queueTransport) Close() error { return nil }
 
+func (t *queueTransport) ReadMessage() ([]byte, error) { return readTestMessage(t) }
+
+// testMessageSize fits any handshake message, including a sealed ML-KEM-1024
+// msg1, in one read.
+const testMessageSize = 1 << 16
+
+// readTestMessage reads one whole message from r, which keeps message
+// boundaries: every Read returns one message.
+func readTestMessage(r io.Reader) ([]byte, error) {
+	buf := make([]byte, testMessageSize)
+	n, err := r.Read(buf)
+	if err != nil {
+		return nil, err
+	}
+	return buf[:n], nil
+}
+
+// messageConn reads a conn that keeps message boundaries, such as a framed
+// conn, as whole handshake messages.
+type messageConn struct{ net.Conn }
+
+func (c messageConn) ReadMessage() ([]byte, error) { return readTestMessage(c.Conn) }
+
 func (t *queueTransport) RemoteAddr() net.Addr { return nil }
 
 func testIKInitiator(t *testing.T, clientKP noiselib.DHKey, serverPubKey, prologue []byte) *noiselib.HandshakeState {

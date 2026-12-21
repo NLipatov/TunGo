@@ -7,8 +7,8 @@ import (
 	"time"
 )
 
-type HandshakeTransportCloser interface {
-	HandshakeTransport
+type ServerTransportCloser interface {
+	ServerTransport
 	io.Closer
 }
 
@@ -50,7 +50,7 @@ func NewResponder(
 func (r *Responder) Respond(
 	ctx context.Context,
 	budget time.Duration,
-	transport HandshakeTransportCloser,
+	transport ServerTransportCloser,
 ) (int, *Handshake, error) {
 	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
@@ -69,7 +69,7 @@ func (r *Responder) Respond(
 	return id, h, nil
 }
 
-func (r *Responder) attempt(transport HandshakeTransport) (int, *Handshake, error) {
+func (r *Responder) attempt(transport ServerTransport) (int, *Handshake, error) {
 	h := NewHandshakeServer(
 		r.serverMLKEM1024PubKey,
 		r.serverMLKEM1024PrivKey,

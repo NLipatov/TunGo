@@ -135,7 +135,7 @@ func TestUDPRepliesUseRequestDestination(t *testing.T) {
 			}
 			client := dial()
 			handshake := noise.NewHandshakeClient(clientMLKEM.Public, clientMLKEM.Private, psk, serverMLKEM.Public)
-			if err := handshake.ClientSideHandshake(fragment.NewReaderWriter(client, client, udptransport.FragmentBudget(settings.DefaultMTU))); err != nil {
+			if err := handshake.ClientSideHandshake(fragment.NewMessageReadWriter(client, client, udptransport.FragmentBudget(settings.DefaultMTU))); err != nil {
 				t.Fatalf("handshake with %s: %v", destination, err)
 			}
 			clientCrypto, _, err := udpcrypto.NewFromHandshake(handshake, false)

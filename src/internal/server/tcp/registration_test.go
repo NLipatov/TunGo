@@ -25,7 +25,7 @@ type tcpRegResponder struct {
 	err      error
 }
 
-func (r *tcpRegResponder) Respond(context.Context, time.Duration, noise.HandshakeTransportCloser) (int, *noise.Handshake, error) {
+func (r *tcpRegResponder) Respond(context.Context, time.Duration, noise.ServerTransportCloser) (int, *noise.Handshake, error) {
 	if r.err != nil {
 		return 0, nil, r.err
 	}

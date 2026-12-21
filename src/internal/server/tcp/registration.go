@@ -20,7 +20,7 @@ import (
 )
 
 type responder interface {
-	Respond(ctx context.Context, budget time.Duration, transport noise.HandshakeTransportCloser) (int, *noise.Handshake, error)
+	Respond(ctx context.Context, budget time.Duration, transport noise.ServerTransportCloser) (int, *noise.Handshake, error)
 }
 
 type epochController interface {
@@ -95,15 +95,15 @@ func (r *registrar) registerClient(ctx context.Context, conn net.Conn) (*session
 		return nil, nil, nil, err
 	}
 	handshakeTransport := struct {
-		io.Reader
 		io.Writer
 		RemoteAddresser
 		io.Closer
+		noise.MessageReader
 	}{
-		fragment.NewReader(framedConn), // reader
-		framedConn,                     // writer
-		framedConn,                     // RemoteAddresser
-		framedConn,                     // Closer
+		framedConn,                            // writer
+		framedConn,                            // RemoteAddresser
+		framedConn,                            // Closer
+		fragment.NewMessageReader(framedConn), // MessageReader
 	}
 	clientID, h, err := r.responder.Respond(ctx, settings.HandshakeTimeBudget, handshakeTransport)
 	if err != nil {

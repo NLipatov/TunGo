@@ -270,13 +270,12 @@ type blockingResponder struct {
 	ended   chan struct{}
 }
 
-func (r *blockingResponder) Respond(_ context.Context, _ time.Duration, transport noise.HandshakeTransportCloser) (int, *noise.Handshake, error) {
-	buf := make([]byte, 2048)
-	if _, err := transport.Read(buf); err != nil {
+func (r *blockingResponder) Respond(_ context.Context, _ time.Duration, transport noise.ServerTransportCloser) (int, *noise.Handshake, error) {
+	if _, err := transport.ReadMessage(); err != nil {
 		return 0, nil, err
 	}
 	close(r.started)
-	_, err := transport.Read(buf)
+	_, err := transport.ReadMessage()
 	close(r.ended)
 	_ = transport.Close()
 	return 0, nil, err

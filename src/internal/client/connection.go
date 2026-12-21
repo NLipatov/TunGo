@@ -224,7 +224,7 @@ func (c *Client) handshake(
 	}
 	cancelCloseOnContextDone := context.AfterFunc(ctx, closeAdapter)
 
-	fragmentReadWriter := fragment.NewReaderWriter(conn, conn, budget)
+	fragmentReadWriter := fragment.NewMessageReadWriter(conn, conn, budget)
 	if err = handshake.ClientSideHandshake(fragmentReadWriter); err != nil {
 		cancelCloseOnContextDone()
 		closeAdapter()

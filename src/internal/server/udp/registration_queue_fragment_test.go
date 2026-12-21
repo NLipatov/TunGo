@@ -46,12 +46,11 @@ func readQueued(t *testing.T, q *registrationQueue) []byte {
 	if !hasMessage(q) {
 		t.Fatal("queue is empty, want a message")
 	}
-	dst := make([]byte, fragment.MaxFragmentedMessageSize)
-	n, err := q.ReadInto(dst)
+	msg, err := q.ReadMessage()
 	if err != nil {
-		t.Fatalf("ReadInto() error = %v", err)
+		t.Fatalf("ReadMessage() error = %v", err)
 	}
-	return dst[:n]
+	return msg
 }
 
 func TestRegistrationQueue_AssemblesFragmentsIntoOneMessage(t *testing.T) {

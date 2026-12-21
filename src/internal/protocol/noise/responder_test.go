@@ -35,6 +35,8 @@ func newResponderTransport(conn net.Conn) *responderTransport {
 
 func (t *responderTransport) RemoteAddr() net.Addr { return t.remoteAddr }
 
+func (t *responderTransport) ReadMessage() ([]byte, error) { return readTestMessage(t.Conn) }
+
 func (t *responderTransport) Write(p []byte) (int, error) {
 	if IsCookieReply(p) {
 		t.cookieReplies.Add(1)

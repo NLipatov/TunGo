@@ -104,7 +104,7 @@ func (c tcpRegRealClient) handshake(conn net.Conn) error {
 		return err
 	}
 	client := noise.NewHandshakeClient(c.keys.Public, c.keys.Private, c.psk, c.serverPubKey)
-	return client.ClientSideHandshake(fragment.NewReaderWriter(framed, framed, budget))
+	return client.ClientSideHandshake(fragment.NewMessageReadWriter(framed, framed, budget))
 }
 
 // newTCPRegRealRegistrar registers clients of the 10.0.0.0/24 network, and of
@@ -177,4 +177,41 @@ func TestRegisterClient_ReplayedMsg1DoesNotReplaceActiveSession(t *testing.T) {
 	}
 	repo.Delete(replayed)
 	assertActive("after the replayed session ended")
+}
+
+// A real ML-KEM msg1 does not fit one frame: the client sends it as fragments
+// and registration must assemble them before the handshake reads msg1.
+func TestRegisterClient_AssemblesFragmentedMsg1(t *testing.T) {
+	client := newTCPRegRealClient(t, 1)
+	repo := session.NewRepository()
+	reg := newTCPRegRealRegistrar(client, repo, netip.Prefix{})
+	serverEnd, clientEnd := net.Pipe()
+	t.Cleanup(func() { _ = clientEnd.Close() })
+	recorded := &recordingConn{Conn: clientEnd}
+	clientErr := make(chan error, 1)
+	go func() { clientErr <- client.handshake(recorded) }()
+
+	peer, _, _, err := reg.registerClient(context.Background(), tcpRegPipeConn{serverEnd})
+	if err != nil {
+		t.Fatalf("registration of a fragmented msg1: %v", err)
+	}
+	t.Cleanup(func() { repo.Delete(peer) })
+	if err := <-clientErr; err != nil {
+		t.Fatalf("client handshake: %v", err)
+	}
+
+	var fragments int
+	for wire := recorded.bytes(); len(wire) >= 2; {
+		length := int(wire[0])<<8 | int(wire[1])
+		if len(wire) < 2+length {
+			t.Fatalf("truncated frame on the wire: %d of %d bytes", len(wire)-2, length)
+		}
+		if length > 0 && wire[2] == fragment.Marker {
+			fragments++
+		}
+		wire = wire[2+length:]
+	}
+	if fragments < 2 {
+		t.Fatalf("msg1 went out in %d fragments, want several: the test must exercise assembly", fragments)
+	}
 }

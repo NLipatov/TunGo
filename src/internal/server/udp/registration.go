@@ -18,7 +18,7 @@ import (
 )
 
 type responder interface {
-	Respond(ctx context.Context, budget time.Duration, transport noise.HandshakeTransportCloser) (int, *noise.Handshake, error)
+	Respond(ctx context.Context, budget time.Duration, transport noise.ServerTransportCloser) (int, *noise.Handshake, error)
 }
 
 type rekeyHandshake interface {

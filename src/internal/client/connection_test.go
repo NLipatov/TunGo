@@ -116,12 +116,12 @@ type remoteAddresser interface{ RemoteAddr() net.Addr }
 
 // serverHandshakeConn reads msg1 through fragment reassembly, as the server's
 // TCP registration does, and writes and reports the address through conn.
-func serverHandshakeConn(conn net.Conn) noise.HandshakeTransport {
+func serverHandshakeConn(conn net.Conn) noise.ServerTransport {
 	return struct {
-		io.Reader
+		noise.MessageReader
 		io.Writer
 		remoteAddresser
-	}{fragment.NewReader(conn), conn, conn}
+	}{fragment.NewMessageReader(conn), conn, conn}
 }
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -228,6 +228,15 @@ type connectionTestUDPConn struct {
 	peer      *net.UDPAddr
 	first     []byte
 	assembler fragment.Assembler
+}
+
+func (c *connectionTestUDPConn) ReadMessage() ([]byte, error) {
+	buf := make([]byte, fragment.MaxFragmentedMessageSize)
+	n, err := c.Read(buf)
+	if err != nil {
+		return nil, err
+	}
+	return buf[:n], nil
 }
 
 func (c *connectionTestUDPConn) Read(p []byte) (int, error) {
@@ -1016,9 +1025,8 @@ func TestConnect_HandshakeFailureFallsBack(t *testing.T) {
 				closed := make(chan struct{})
 				connectionTestListen(t, protocol, "127.0.0.1", port, func(conn net.Conn) {
 					// msg1 arrives as fragments; read it as one message.
-					reader := fragment.NewReader(conn)
-					buf := make([]byte, fragment.MaxFragmentedMessageSize)
-					if _, err := reader.Read(buf); err != nil {
+					reader := fragment.NewMessageReader(conn)
+					if _, err := reader.ReadMessage(); err != nil {
 						t.Errorf("first handshake request: %v", err)
 						return
 					}
@@ -1030,7 +1038,7 @@ func TestConnect_HandshakeFailureFallsBack(t *testing.T) {
 							return
 						}
 					}
-					if _, err := reader.Read(buf); err == nil {
+					if _, err := reader.ReadMessage(); err == nil {
 						t.Error("unexpected packet after failed handshake")
 					}
 					close(closed)
@@ -1127,13 +1135,13 @@ func TestConnect_DNSFailureStillTriesExplicitAddress(t *testing.T) {
 			started := make(chan struct{})
 			port := connectionTestListen(t, protocol, "127.0.0.1", 0, func(conn net.Conn) {
 				// msg1 arrives as fragments; read it as one message.
-				reader := fragment.NewReader(conn)
-				if _, err := reader.Read(make([]byte, fragment.MaxFragmentedMessageSize)); err != nil {
+				reader := fragment.NewMessageReader(conn)
+				if _, err := reader.ReadMessage(); err != nil {
 					t.Errorf("handshake request: %v", err)
 					return
 				}
 				close(started)
-				_, _ = reader.Read(make([]byte, fragment.MaxFragmentedMessageSize))
+				_, _ = reader.ReadMessage()
 			})
 			s := settings.Settings{Network: settings.Network{Server: settings.Host{Domain: "connect.test", IPv4: "127.0.0.1"}, Port: port}, Protocol: protocol}
 			configuration, _ := connectionTestHandshake(t, s)

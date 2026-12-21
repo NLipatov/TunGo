@@ -8,16 +8,26 @@ import (
 	"slices"
 	"tungo/internal/protocol/securemem"
 	transport "tungo/internal/transport"
-	"tungo/internal/transport/fragment"
 
 	serverConfig "tungo/internal/config/server"
 
 	noiselib "github.com/flynn/noise"
 )
 
-type HandshakeTransport interface {
-	io.ReadWriter
+type ClientTransport interface {
+	io.Writer
+	MessageReader
+}
+
+type ServerTransport interface {
+	io.Writer
 	RemoteAddr() net.Addr
+	MessageReader
+}
+
+// MessageReader returns one whole message as a new slice owned by the caller
+type MessageReader interface {
+	ReadMessage() ([]byte, error)
 }
 
 // AllowedPeersLookup provides lookup functionality for AllowedPeers.
@@ -124,7 +134,7 @@ func (h *Handshake) serverStaticKeyPair(pattern HandshakePattern) (pubKey []byte
 	return nil, nil, ErrUnsupportedHandshakePattern
 }
 
-func (h *Handshake) ServerSideHandshake(conn HandshakeTransport) (int, error) {
+func (h *Handshake) ServerSideHandshake(conn ServerTransport) (int, error) {
 	sealedMsg1, err := readMsg(conn)
 	if err != nil {
 		return 0, fmt.Errorf("noise: read msg1: %w", err)
@@ -267,7 +277,7 @@ func respond(
 	}, nil
 }
 
-func (h *Handshake) ClientSideHandshake(conn io.ReadWriter) error {
+func (h *Handshake) ClientSideHandshake(conn ClientTransport) error {
 	pattern := NoiseIKnossPSK
 	clientStaticKeyPair := noiselib.DHKey{
 		Private: h.clientPrivKey,
@@ -416,14 +426,13 @@ func (h *Handshake) applySessionMaterial(material sessionMaterial) {
 }
 
 func readMsg(
-	conn io.ReadWriter,
+	mr MessageReader,
 ) ([]byte, error) {
-	buf := make([]byte, fragment.MaxFragmentedMessageSize)
-	n, err := conn.Read(buf)
+	data, err := mr.ReadMessage()
 	if err != nil {
 		return nil, err
 	}
-	return buf[:n], nil
+	return data, nil
 }
 
 func zeroizeLocalEphemeral(hs *noiselib.HandshakeState) {

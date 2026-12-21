@@ -33,10 +33,10 @@ func completeTestHandshake(
 	t.Helper()
 	serverErr := make(chan error, 1)
 	go func() {
-		_, err := server.ServerSideHandshake(serverTransport)
+		_, err := server.ServerSideHandshake(messageConn{serverTransport})
 		serverErr <- err
 	}()
-	if err := client.ClientSideHandshake(clientTransport); err != nil {
+	if err := client.ClientSideHandshake(messageConn{clientTransport}); err != nil {
 		t.Fatalf("client handshake: %v", err)
 	}
 	if err := <-serverErr; err != nil {
@@ -45,7 +45,7 @@ func completeTestHandshake(
 }
 
 // framedPipe returns both ends of an in-memory framed connection.
-func framedPipe(t *testing.T) (client, server net.Conn) {
+func framedPipe(t *testing.T) (client, server messageConn) {
 	t.Helper()
 	clientConn, serverConn := net.Pipe()
 	t.Cleanup(func() {
@@ -60,7 +60,7 @@ func framedPipe(t *testing.T) (client, server net.Conn) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return clientAdapter, serverAdapter
+	return messageConn{clientAdapter}, messageConn{serverAdapter}
 }
 
 // runHandshake runs both sides concurrently and returns their errors.
@@ -432,6 +432,8 @@ type cookieRetryTransport struct {
 	readErrOnRetry     bool
 	badMsg2OnRetry     bool
 }
+
+func (t *cookieRetryTransport) ReadMessage() ([]byte, error) { return readTestMessage(t) }
 
 func (t *cookieRetryTransport) Read(p []byte) (int, error) {
 	if t.nextRead == nil {
@@ -1050,6 +1052,8 @@ type msg2OnlyTransport struct {
 	pattern    HandshakePattern
 }
 
+func (t *msg2OnlyTransport) ReadMessage() ([]byte, error) { return readTestMessage(t) }
+
 func (t *msg2OnlyTransport) Read(p []byte) (int, error) {
 	if t.nextRead == nil {
 		return 0, io.EOF
@@ -1301,7 +1305,7 @@ func TestHandshake_CookieBoundToTransportAddress(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			checkTransportCookie(t, framed, peer.Addr().Unmap(), func() []byte {
+			checkTransportCookie(t, messageConn{framed}, peer.Addr().Unmap(), func() []byte {
 				data := raw.written.Bytes()
 				if len(data) < 2 || int(binary.BigEndian.Uint16(data[:2])) != len(data)-2 {
 					t.Fatalf("invalid cookie frame: %d bytes", len(data))
@@ -1338,7 +1342,7 @@ func TestHandshake_CookieBoundToTransportAddress(t *testing.T) {
 	})
 }
 
-func checkTransportCookie(t *testing.T, conn HandshakeTransport, wantIP netip.Addr, readReply func() []byte) {
+func checkTransportCookie(t *testing.T, conn ServerTransport, wantIP netip.Addr, readReply func() []byte) {
 	t.Helper()
 	manager, err := NewCookieManager()
 	if err != nil {

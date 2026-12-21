@@ -19,6 +19,7 @@ import (
 	"tungo/internal/protocol/noise"
 	tunnelrekey "tungo/internal/protocol/rekey"
 	"tungo/internal/server/session"
+	"tungo/internal/transport/fragment"
 	tcptransport "tungo/internal/transport/tcp"
 
 	noiselib "github.com/flynn/noise"
@@ -50,7 +51,7 @@ type udpRegResponder struct {
 	err       error
 }
 
-func (r *udpRegResponder) Respond(_ context.Context, _ time.Duration, transport noise.HandshakeTransportCloser) (int, *noise.Handshake, error) {
+func (r *udpRegResponder) Respond(_ context.Context, _ time.Duration, transport noise.ServerTransportCloser) (int, *noise.Handshake, error) {
 	clientID, h, err := r.respond(transport)
 	if err != nil {
 		_ = transport.Close()
@@ -59,8 +60,8 @@ func (r *udpRegResponder) Respond(_ context.Context, _ time.Duration, transport 
 	return clientID, h, nil
 }
 
-func (r *udpRegResponder) respond(transport noise.HandshakeTransport) (int, *noise.Handshake, error) {
-	if _, err := transport.Read(make([]byte, 1024)); err != nil {
+func (r *udpRegResponder) respond(transport noise.ServerTransport) (int, *noise.Handshake, error) {
+	if _, err := transport.ReadMessage(); err != nil {
 		return 0, nil, err
 	}
 	if _, err := transport.Write([]byte("ok")); err != nil {
@@ -132,9 +133,12 @@ func authenticatedHandshake(t *testing.T) (*noise.Handshake, []byte) {
 	clientErr := make(chan error, 1)
 	go func() {
 		client := noise.NewHandshakeClient(clientMLKEM.Public, clientMLKEM.Private, psk, serverMLKEM.Public)
-		clientErr <- client.ClientSideHandshake(clientConn)
+		clientErr <- client.ClientSideHandshake(fragment.NewMessageReadWriter(clientConn, clientConn, frameCap))
 	}()
-	_, h, err := responder.Respond(context.Background(), settings.HandshakeTimeBudget, serverConn)
+	_, h, err := responder.Respond(context.Background(), settings.HandshakeTimeBudget, struct {
+		noise.MessageReader
+		net.Conn
+	}{fragment.NewMessageReader(serverConn), serverConn})
 	if err != nil {
 		t.Fatalf("server handshake: %v", err)
 	}
@@ -638,12 +642,11 @@ func TestGetOrCreateRegistrationQueue_SecondCallReusesQueue(t *testing.T) {
 		t.Fatal("handshakes to different local IPs must use different queues")
 	}
 	r.removeRegistrationQueue(key, q1)
-	if _, err := q1.ReadInto(make([]byte, 1)); err != io.EOF {
+	if _, err := q1.ReadMessage(); err != io.EOF {
 		t.Fatalf("removed queue read error = %v, want EOF", err)
 	}
 	q4.enqueue([]byte("retry"))
-	buf := make([]byte, 5)
-	if n, err := q4.ReadInto(buf); err != nil || string(buf[:n]) != "retry" {
-		t.Fatalf("other local IP's queue was affected: n=%d err=%v data=%q", n, err, buf[:n])
+	if msg, err := q4.ReadMessage(); err != nil || string(msg) != "retry" {
+		t.Fatalf("other local IP's queue was affected: err=%v data=%q", err, msg)
 	}
 }

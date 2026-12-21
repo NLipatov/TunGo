@@ -1,22 +1,22 @@
 package udp
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"sync"
 	"testing"
 	"time"
-	"unsafe"
 
 	"tungo/internal/transport/fragment"
 )
 
 // readAsync reads from q on its own goroutine.
-func readAsync(q *registrationQueue, dst []byte) <-chan readResult {
+func readAsync(q *registrationQueue) <-chan readResult {
 	result := make(chan readResult, 1)
 	go func() {
-		n, err := q.ReadInto(dst)
-		result <- readResult{data: dst[:n], err: err}
+		msg, err := q.ReadMessage()
+		result <- readResult{data: msg, err: err}
 	}()
 	return result
 }
@@ -26,13 +26,6 @@ func messageBufferCap(q *registrationQueue) int {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return cap(q.data)
-}
-
-// messageBuffer returns the array behind q's message buffer.
-func messageBuffer(q *registrationQueue) *byte {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return unsafe.SliceData(q.data)
 }
 
 type readResult struct {
@@ -46,7 +39,7 @@ func awaitRead(t *testing.T, result <-chan readResult) readResult {
 	case r := <-result:
 		return r
 	case <-time.After(time.Second):
-		t.Fatal("ReadInto did not return")
+		t.Fatal("ReadMessage did not return")
 		return readResult{}
 	}
 }
@@ -64,9 +57,9 @@ func TestRegistrationQueue_Table(t *testing.T) {
 				q := newRegistrationQueue()
 				q.enqueue([]byte("hello"))
 
-				r := awaitRead(t, readAsync(q, make([]byte, 16)))
+				r := awaitRead(t, readAsync(q))
 				if r.err != nil || string(r.data) != "hello" {
-					t.Fatalf("ReadInto = (%q, %v), want hello", r.data, r.err)
+					t.Fatalf("ReadMessage = (%q, %v), want hello", r.data, r.err)
 				}
 			},
 		},
@@ -74,18 +67,18 @@ func TestRegistrationQueue_Table(t *testing.T) {
 			name: "read_blocks_until_enqueue",
 			fn: func(t *testing.T) {
 				q := newRegistrationQueue()
-				result := readAsync(q, make([]byte, 8))
+				result := readAsync(q)
 
 				select {
 				case r := <-result:
-					t.Fatalf("ReadInto returned (%q, %v) before a message arrived", r.data, r.err)
+					t.Fatalf("ReadMessage returned (%q, %v) before a message arrived", r.data, r.err)
 				case <-time.After(20 * time.Millisecond):
 				}
 				q.enqueue([]byte("one"))
 
 				r := awaitRead(t, result)
 				if r.err != nil || string(r.data) != "one" {
-					t.Fatalf("ReadInto = (%q, %v), want one", r.data, r.err)
+					t.Fatalf("ReadMessage = (%q, %v), want one", r.data, r.err)
 				}
 			},
 		},
@@ -93,12 +86,12 @@ func TestRegistrationQueue_Table(t *testing.T) {
 			name: "close_unblocks_reader_with_eof",
 			fn: func(t *testing.T) {
 				q := newRegistrationQueue()
-				result := readAsync(q, make([]byte, 4))
+				result := readAsync(q)
 				time.Sleep(20 * time.Millisecond)
 				q.Close()
 
 				if r := awaitRead(t, result); !errors.Is(r.err, io.EOF) {
-					t.Fatalf("ReadInto error = %v, want EOF", r.err)
+					t.Fatalf("ReadMessage error = %v, want EOF", r.err)
 				}
 			},
 		},
@@ -109,9 +102,9 @@ func TestRegistrationQueue_Table(t *testing.T) {
 				q.enqueue([]byte("first"))
 				q.enqueue([]byte("second")) // dropped
 
-				r := awaitRead(t, readAsync(q, make([]byte, 16)))
+				r := awaitRead(t, readAsync(q))
 				if r.err != nil || string(r.data) != "first" {
-					t.Fatalf("ReadInto = (%q, %v), want first", r.data, r.err)
+					t.Fatalf("ReadMessage = (%q, %v), want first", r.data, r.err)
 				}
 				if hasMessage(q) {
 					t.Fatal("the dropped message must not wait after the first is read")
@@ -124,12 +117,12 @@ func TestRegistrationQueue_Table(t *testing.T) {
 			fn: func(t *testing.T) {
 				q := newRegistrationQueue()
 				q.enqueue([]byte("first"))
-				awaitRead(t, readAsync(q, make([]byte, 16)))
+				awaitRead(t, readAsync(q))
 				q.enqueue([]byte("retry"))
 
-				r := awaitRead(t, readAsync(q, make([]byte, 16)))
+				r := awaitRead(t, readAsync(q))
 				if r.err != nil || string(r.data) != "retry" {
-					t.Fatalf("ReadInto = (%q, %v), want retry", r.data, r.err)
+					t.Fatalf("ReadMessage = (%q, %v), want retry", r.data, r.err)
 				}
 			},
 		},
@@ -175,35 +168,27 @@ func TestRegistrationQueue_Table(t *testing.T) {
 			},
 		},
 		{
-			// A cookie retry has the size of the first message and reuses its
-			// buffer: a registration allocates once.
-			name: "retry_of_the_same_size_reuses_the_buffer",
+			// The queue hands its message over: a message that arrives
+			// later, such as a cookie retry, must not overwrite one the
+			// handshake still holds.
+			name: "next_message_does_not_overwrite_a_returned_one",
 			fn: func(t *testing.T) {
 				q := newRegistrationQueue()
-				q.enqueue(testHandshakeMessage(1337))
-				first := messageBuffer(q)
-				awaitRead(t, readAsync(q, make([]byte, fragment.MaxFragmentedMessageSize)))
-				q.enqueue(testHandshakeMessage(1337))
-
-				if messageBuffer(q) != first {
-					t.Fatal("a retry of the same size must reuse the buffer of the first message")
+				first := testHandshakeMessage(1337)
+				q.enqueue(first)
+				r := awaitRead(t, readAsync(q))
+				if r.err != nil {
+					t.Fatalf("ReadMessage error = %v", r.err)
 				}
-			},
-		},
-		{
-			// A short buffer gets an error and the message stays for a read
-			// with a buffer that fits it.
-			name: "short_buffer_keeps_message",
-			fn: func(t *testing.T) {
-				q := newRegistrationQueue()
-				q.enqueue([]byte("hello"))
+				retry := testHandshakeMessage(1337)
+				retry[0], retry[1] = 0xEE, 0xEE
+				q.enqueue(retry)
 
-				if _, err := q.ReadInto(make([]byte, 2)); !errors.Is(err, io.ErrShortBuffer) {
-					t.Fatalf("ReadInto error = %v, want %v", err, io.ErrShortBuffer)
+				if !bytes.Equal(r.data, first) {
+					t.Fatal("a message enqueued later changed the message already returned")
 				}
-				r := awaitRead(t, readAsync(q, make([]byte, 16)))
-				if r.err != nil || string(r.data) != "hello" {
-					t.Fatalf("ReadInto = (%q, %v), want hello", r.data, r.err)
+				if !hasMessage(q) {
+					t.Fatal("the retry must be queued after the first message was read")
 				}
 			},
 		},
@@ -214,8 +199,8 @@ func TestRegistrationQueue_Table(t *testing.T) {
 				q.enqueue([]byte("x"))
 				q.Close()
 
-				if _, err := q.ReadInto(make([]byte, 4)); !errors.Is(err, io.EOF) {
-					t.Fatalf("ReadInto error = %v, want EOF", err)
+				if _, err := q.ReadMessage(); !errors.Is(err, io.EOF) {
+					t.Fatalf("ReadMessage error = %v, want EOF", err)
 				}
 			},
 		},
@@ -235,8 +220,8 @@ func TestRegistrationQueue_Table(t *testing.T) {
 				q.Close()
 				q.enqueue([]byte("x"))
 
-				if _, err := q.ReadInto(make([]byte, 4)); !errors.Is(err, io.EOF) {
-					t.Fatalf("ReadInto error = %v, want EOF", err)
+				if _, err := q.ReadMessage(); !errors.Is(err, io.EOF) {
+					t.Fatalf("ReadMessage error = %v, want EOF", err)
 				}
 			},
 		},
@@ -248,7 +233,7 @@ func TestRegistrationQueue_Table(t *testing.T) {
 				q := newRegistrationQueue()
 				var readers, writers sync.WaitGroup
 				for range 5 {
-					readers.Go(func() { _, _ = q.ReadInto(make([]byte, 8)) })
+					readers.Go(func() { _, _ = q.ReadMessage() })
 				}
 				for i := range 5 {
 					// 0x10+i: whole packets, never the fragment tag.

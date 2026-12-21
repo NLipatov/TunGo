@@ -231,7 +231,7 @@ func completeLegacyRekeyV2Handshake(
 	}
 	serverResult := make(chan error, 1)
 	go func() {
-		_, handshakeErr := server.ServerSideHandshake(serverTransport)
+		_, handshakeErr := server.ServerSideHandshake(framedMessages{serverTransport})
 		serverResult <- handshakeErr
 	}()
 	if _, err := clientTransport.Write(sealed); err != nil {
@@ -381,10 +381,10 @@ func completeKEMHandshake(t *testing.T) (client, server *noise.Handshake) {
 	}
 	serverResult := make(chan error, 1)
 	go func() {
-		_, handshakeErr := server.ServerSideHandshake(serverTransport)
+		_, handshakeErr := server.ServerSideHandshake(framedMessages{serverTransport})
 		serverResult <- handshakeErr
 	}()
-	if err := client.ClientSideHandshake(clientTransport); err != nil {
+	if err := client.ClientSideHandshake(framedMessages{clientTransport}); err != nil {
 		t.Fatalf("client KEM handshake: %v", err)
 	}
 	if err := <-serverResult; err != nil {
@@ -775,4 +775,17 @@ func TestServerRekeyCoordinator_Handle_StartRekeyError(t *testing.T) {
 	if ok {
 		t.Fatal("expected ok=false")
 	}
+}
+
+// framedMessages reads a framed conn, one frame per Read, as whole handshake
+// messages.
+type framedMessages struct{ net.Conn }
+
+func (c framedMessages) ReadMessage() ([]byte, error) {
+	buf := make([]byte, 8192)
+	n, err := c.Read(buf)
+	if err != nil {
+		return nil, err
+	}
+	return buf[:n], nil
 }

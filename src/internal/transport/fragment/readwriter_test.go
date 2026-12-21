@@ -56,12 +56,11 @@ func TestWriter_SplitsIntoMarkedFragmentsWithinBudget(t *testing.T) {
 				t.Fatalf("size %d: message %d does not start with Marker", size, i)
 			}
 		}
-		got := make([]byte, MaxFragmentedMessageSize)
-		rn, err := NewReader(conn).Read(got)
+		got, err := NewMessageReader(conn).ReadMessage()
 		if err != nil {
-			t.Fatalf("size %d: Read() error = %v", size, err)
+			t.Fatalf("size %d: ReadMessage() error = %v", size, err)
 		}
-		if !bytes.Equal(got[:rn], msg) {
+		if !bytes.Equal(got, msg) {
 			t.Fatalf("size %d: reassembled message differs from the written one", size)
 		}
 	}
@@ -102,10 +101,9 @@ func TestWriter_RejectsOversizedMessage(t *testing.T) {
 func TestReader_PassesWholeMessagesThrough(t *testing.T) {
 	conn := newMessageConn()
 	conn.messages = [][]byte{{1, 2, 3}}
-	got := make([]byte, 16)
-	n, err := NewReader(conn).Read(got)
-	if err != nil || !bytes.Equal(got[:n], []byte{1, 2, 3}) {
-		t.Fatalf("Read() = %x, %v, want 010203", got[:n], err)
+	got, err := NewMessageReader(conn).ReadMessage()
+	if err != nil || !bytes.Equal(got, []byte{1, 2, 3}) {
+		t.Fatalf("ReadMessage() = %x, %v, want 010203", got, err)
 	}
 }
 
@@ -120,41 +118,56 @@ func TestReader_SkipsJunkFragments(t *testing.T) {
 	conn.messages = append(conn.messages, src.messages[0], []byte{Marker}, []byte{Marker, 9, 5, 2, 'x'})
 	conn.messages = append(conn.messages, src.messages[1:]...)
 
-	got := make([]byte, MaxFragmentedMessageSize)
-	n, err := NewReader(conn).Read(got)
-	if err != nil || !bytes.Equal(got[:n], msg) {
-		t.Fatalf("Read() = %d bytes, %v; want the original message", n, err)
+	got, err := NewMessageReader(conn).ReadMessage()
+	if err != nil || !bytes.Equal(got, msg) {
+		t.Fatalf("ReadMessage() = %d bytes, %v; want the original message", len(got), err)
 	}
 }
 
-func TestReader_ShortBuffer(t *testing.T) {
+// Each message is a new slice owned by the caller: reading the next message
+// must not change one already returned, whole or assembled.
+func TestReader_ReturnedMessagesAreIndependent(t *testing.T) {
 	conn := newMessageConn()
-	if _, err := NewWriter(conn, 1232).Write(testData(3000)); err != nil {
+	whole := []byte{1, 2, 3}
+	conn.messages = [][]byte{whole, {4, 5, 6}}
+	assembled := testData(3000)
+	if _, err := NewWriter(conn, 1232).Write(assembled); err != nil {
 		t.Fatal(err)
 	}
-	// Large enough for one fragment, too small for the whole message.
-	if _, err := NewReader(conn).Read(make([]byte, 1232)); !errors.Is(err, io.ErrShortBuffer) {
-		t.Fatalf("Read() error = %v, want %v", err, io.ErrShortBuffer)
+	conn.messages = append(conn.messages, []byte{7, 8, 9})
+
+	r := NewMessageReader(conn)
+	var got [][]byte
+	for range 4 {
+		msg, err := r.ReadMessage()
+		if err != nil {
+			t.Fatalf("ReadMessage() error = %v", err)
+		}
+		got = append(got, msg)
+	}
+	for i, want := range [][]byte{whole, {4, 5, 6}, assembled, {7, 8, 9}} {
+		if !bytes.Equal(got[i], want) {
+			t.Fatalf("message %d changed after later reads: got %x, want %x", i, got[i][:min(len(got[i]), 8)], want[:min(len(want), 8)])
+		}
 	}
 }
 
 func TestReader_ReturnsUnderlyingReadError(t *testing.T) {
-	if _, err := NewReader(newMessageConn()).Read(make([]byte, 16)); !errors.Is(err, io.EOF) {
-		t.Fatalf("Read() error = %v, want %v", err, io.EOF)
+	if _, err := NewMessageReader(newMessageConn()).ReadMessage(); !errors.Is(err, io.EOF) {
+		t.Fatalf("ReadMessage() error = %v, want %v", err, io.EOF)
 	}
 }
 
-// The client handshake reads and writes through one ReadWriter.
-func TestReaderWriter_RoundTrip(t *testing.T) {
+// The client handshake reads and writes through one MessageReadWriter.
+func TestMessageReadWriter_RoundTrip(t *testing.T) {
 	conn := newMessageConn()
-	rw := NewReaderWriter(conn, conn, 600)
+	rw := NewMessageReadWriter(conn, conn, 600)
 	msg := testData(4769)
 	if _, err := rw.Write(msg); err != nil {
 		t.Fatal(err)
 	}
-	got := make([]byte, MaxFragmentedMessageSize)
-	n, err := rw.Read(got)
-	if err != nil || !bytes.Equal(got[:n], msg) {
-		t.Fatalf("Read() = %d bytes, %v; want the written message", n, err)
+	got, err := rw.ReadMessage()
+	if err != nil || !bytes.Equal(got, msg) {
+		t.Fatalf("ReadMessage() = %d bytes, %v; want the written message", len(got), err)
 	}
 }

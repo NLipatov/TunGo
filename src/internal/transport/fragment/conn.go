@@ -1,15 +1,17 @@
 package fragment
 
-import "io"
+import (
+	"io"
+)
 
-type ReaderWriter struct {
-	io.Reader
+type MessageReadWriter struct {
+	*MessageReader
 	io.Writer
 }
 
-func NewReaderWriter(r io.Reader, w io.Writer, budget int) io.ReadWriter {
-	return &ReaderWriter{
-		Reader: NewReader(r),
-		Writer: NewWriter(w, budget),
+func NewMessageReadWriter(r io.Reader, w io.Writer, budget int) *MessageReadWriter {
+	return &MessageReadWriter{
+		MessageReader: NewMessageReader(r),
+		Writer:        NewWriter(w, budget),
 	}
 }

@@ -49,21 +49,18 @@ func (q *registrationQueue) enqueue(pkt []byte) {
 	q.cond.Signal()
 }
 
-func (q *registrationQueue) ReadInto(dst []byte) (int, error) {
+func (q *registrationQueue) ReadMessage() ([]byte, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for len(q.data) == 0 && !q.closed {
 		q.cond.Wait()
 	}
 	if q.closed {
-		return 0, io.EOF
+		return nil, io.EOF
 	}
-	if len(dst) < len(q.data) {
-		return 0, io.ErrShortBuffer
-	}
-	n := copy(dst, q.data)
-	q.data = q.data[:0]
-	return n, nil
+	msg := q.data
+	q.data = nil
+	return msg, nil
 }
 
 func (q *registrationQueue) Close() {
