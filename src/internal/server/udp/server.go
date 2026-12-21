@@ -33,6 +33,7 @@ type Server struct {
 	registrar       *registrar
 	deriver         keys.DefaultKeyDeriver
 	transportBuffer []byte
+	responder       responder
 	mtu             int
 }
 
@@ -65,6 +66,7 @@ func New(
 			ipv4Subnet,
 			ipv6Subnet,
 		),
+		responder:       responder,
 		mtu:             mtu,
 		transportBuffer: make([]byte, transport.FrameBudget(mtu)),
 	}, nil
@@ -149,6 +151,10 @@ func (s *Server) handleDatagram(clientAddrPort netip.AddrPort, frame, oob []byte
 }
 
 func (s *Server) handleNewPeer(clientAddrPort netip.AddrPort, frame, oob []byte) error {
+	if len(frame) > 0 && frame[0] != fragment.Marker &&
+		!s.responder.Accepts(frame) {
+		return nil
+	}
 	serverAddr, err := datagramDestination(oob)
 	if err != nil {
 		return err

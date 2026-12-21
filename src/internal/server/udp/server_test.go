@@ -179,7 +179,7 @@ func TestServer_HandleDatagramLooksUpPeerByRouteID(t *testing.T) {
 	activatePeer(t, peers, session.NewPeer(&passthroughCrypto{routeID: routeID + 100}, nil, internal, external, nil))
 	peers.Stage(peer)
 	tun := &testTun{}
-	server := &Server{tun: tun, peers: peers}
+	server := &Server{tun: tun, peers: peers, responder: &udpRegResponder{}}
 	frame := make([]byte, chacha20.UDPOverhead)
 	binary.BigEndian.PutUint64(frame[:chacha20.UDPRouteIDSize], routeID)
 	roamed := netip.MustParseAddrPort("192.0.2.2:51820")
@@ -208,9 +208,40 @@ func TestServer_HandleDatagramLooksUpPeerByRouteID(t *testing.T) {
 	}
 }
 
+// A whole datagram the responder does not accept is dropped before the server
+// parses its destination or the registrar does any work; a fragment cannot be
+// screened yet and goes on to registration.
+func TestServer_ScreensWholeDatagramsBeforeRegistration(t *testing.T) {
+	responder := newRecordingResponder()
+	responder.rejects = true
+	r := newRegistrar(t.Context(), nil, nil, responder, nil, netip.Prefix{}, netip.Prefix{})
+	server := &Server{peers: session.NewRepository(), registrar: r, responder: responder}
+	remote := netip.MustParseAddrPort("192.0.2.1:51820")
+
+	// No destination metadata: parsing it would fail, so a nil error shows
+	// the datagram was dropped before the parse.
+	junk := make([]byte, chacha20.UDPOverhead)
+	junk[0] = byte(noise.NoiseIK)
+	if err := server.handleDatagram(remote, junk, nil); err != nil {
+		t.Fatalf("a rejected datagram must be dropped before its destination is parsed: %v", err)
+	}
+	if registrationCount(r) != 0 || responder.screened.Load() != 1 || responder.calls.Load() != 0 {
+		t.Fatalf("registrations=%d screened=%d started=%d; want 0, 1, 0", registrationCount(r), responder.screened.Load(), responder.calls.Load())
+	}
+
+	piece := make([]byte, chacha20.UDPOverhead)
+	piece[0] = fragment.Marker
+	if err := server.handleDatagram(remote, piece, nil); err == nil {
+		t.Fatal("a fragment must pass the screen and reach the destination parse")
+	}
+	if responder.screened.Load() != 1 {
+		t.Fatal("a fragment must not be screened before assembly")
+	}
+}
+
 func TestServer_RegistrationRequiresDestination(t *testing.T) {
 	r := newRegistrar(t.Context(), nil, nil, nil, nil, netip.Prefix{}, netip.Prefix{})
-	server := &Server{peers: session.NewRepository(), registrar: r}
+	server := &Server{peers: session.NewRepository(), registrar: r, responder: acceptingResponder{}}
 	frame := make([]byte, chacha20.UDPOverhead)
 	remote := netip.MustParseAddrPort("192.0.2.1:51820")
 	if err := server.handleDatagram(remote, frame, nil); err == nil {
@@ -303,7 +334,7 @@ func TestServer_RunTransportRegistersUnknownPeerAndClosesRegistrationsOnCancel(t
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	server := &Server{
-		ctx: ctx, conn: conn, peers: session.NewRepository(), registrar: r,
+		ctx: ctx, conn: conn, peers: session.NewRepository(), registrar: r, responder: h,
 		mtu:             settings.DefaultMTU,
 		transportBuffer: make([]byte, transport.FrameBudget(settings.DefaultMTU)),
 	}

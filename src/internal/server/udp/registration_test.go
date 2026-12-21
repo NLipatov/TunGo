@@ -781,23 +781,6 @@ func TestEnqueuePacket_RetryDoesNotStartAnotherRegistration(t *testing.T) {
 	}
 }
 
-// A whole datagram the responder does not accept is dropped before it costs a
-// registration: no table entry, no context, no goroutine.
-func TestEnqueuePacket_RejectedWholeDatagramCreatesNoRegistration(t *testing.T) {
-	responder := newRecordingResponder()
-	responder.rejects = true
-	r, key := newRecordingRegistrar(t, responder)
-
-	r.enqueuePacket(key, []byte{byte(noise.NoiseIK), 1, 2, 3})
-
-	if got := registrationCount(r); got != 0 {
-		t.Fatalf("registrations = %d, want 0", got)
-	}
-	if responder.screened.Load() != 1 || responder.calls.Load() != 0 {
-		t.Fatalf("screened %d messages, started %d registrations; want 1 and 0", responder.screened.Load(), responder.calls.Load())
-	}
-}
-
 // A fragment cannot be screened before assembly: it reaches its registration,
 // and only the assembled message is screened.
 func TestEnqueuePacket_ScreensFragmentsOnlyOnceAssembled(t *testing.T) {

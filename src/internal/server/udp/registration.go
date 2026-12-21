@@ -14,7 +14,6 @@ import (
 	"tungo/internal/protocol/noise"
 	"tungo/internal/protocol/rekey"
 	"tungo/internal/server/session"
-	"tungo/internal/transport/fragment"
 	transport "tungo/internal/transport/udp"
 )
 
@@ -113,10 +112,6 @@ func (r *registrar) closeAll() {
 }
 
 func (r *registrar) enqueuePacket(key registrationKey, packet []byte) {
-	if len(packet) > 0 && packet[0] != fragment.Marker &&
-		!r.responder.Accepts(packet) {
-		return
-	}
 	registration := r.getOrCreateRegistration(key)
 	if registration.queue.enqueue(packet) {
 		go r.registerClient(key, registration)
