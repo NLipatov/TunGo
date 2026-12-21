@@ -70,9 +70,10 @@ sidebar_position: 2
     "DialTimeout": "5s" // 接続タイムアウト: 5 秒
   },
 
-  "X25519PublicKey": "<server-public-key>", // 生成された設定に含まれるサーバーの公開鍵
-  "ClientPublicKey": "<client-public-key>", // サーバーに登録されたクライアントの公開鍵
-  "ClientPrivateKey": "<client-private-key>", // 生成された設定に含まれるクライアントの秘密鍵
+  "ServerMLKEMPublicKey": "<server-mlkem-public-key>", // 生成された設定に含まれるサーバーの ML-KEM-1024 公開鍵
+  "ClientMLKEMPublicKey": "<client-mlkem-public-key>", // サーバーに登録されたクライアントの ML-KEM-1024 公開鍵
+  "ClientMLKEMPrivateKey": "<client-mlkem-private-key>", // 生成された設定に含まれるクライアントの ML-KEM-1024 秘密鍵
+  "PresharedKey": "<client-preshared-key>", // サーバーに登録されたこのクライアントの事前共有鍵
 
   // VPN 経由でルーティングする IPv4 宛先サブネット。ここではフルトンネル
   "TunnelRoutesV4": ["0.0.0.0/1", "128.0.0.0/1"],

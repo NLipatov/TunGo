@@ -44,7 +44,7 @@ type AllowedPeer struct {
 	// This is the cryptographic identity.
 	X25519PublicKey []byte `json:"PublicKey"`
 
-	// MLKEMPublicKey is the client's ML-KEM static public key (32 bytes).
+	// MLKEMPublicKey is the client's ML-KEM static public key (1568 bytes).
 	// This is the cryptographic identity.
 	MLKEMPublicKey []byte `json:"MLKEMPublicKey"`
 

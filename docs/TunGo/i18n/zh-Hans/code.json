@@ -15,10 +15,10 @@
     "message": "内存占用低"
   },
   "feature.secure.title": {
-    "message": "现代加密技术"
+    "message": "后量子密码"
   },
   "feature.secure.description": {
-    "message": "采用 Noise IK、X25519 和 ChaCha20-Poly1305。"
+    "message": "ML-KEM-1024、每个客户端的预共享密钥以及 ChaCha20-Poly1305。"
   },
   "feature.multiTransport.title": {
     "message": "三种连接方式"

@@ -23,6 +23,7 @@
 
 ## Features
 
+- **Post-quantum handshake**: ML-KEM-1024 key exchange (FIPS 203) and a preshared key per client
 - UDP, TCP and WebSocket transports
 - **0 allocs/packet** on the dataplane hot path
 - Interactive TUI for Linux, macOS and Windows

@@ -70,9 +70,10 @@ sidebar_position: 2
     "DialTimeout": "5s" // مهلة الاتصال: 5 ثوانٍ
   },
 
-  "X25519PublicKey": "<server-public-key>", // المفتاح العام للخادم من ملف الإعدادات المُنشأ
-  "ClientPublicKey": "<client-public-key>", // المفتاح العام للعميل المسجّل على الخادم
-  "ClientPrivateKey": "<client-private-key>", // المفتاح الخاص للعميل من ملف الإعدادات المُنشأ
+  "ServerMLKEMPublicKey": "<server-mlkem-public-key>", // مفتاح الخادم العام ML-KEM-1024 من ملف الإعدادات المُنشأ
+  "ClientMLKEMPublicKey": "<client-mlkem-public-key>", // مفتاح العميل العام ML-KEM-1024 المسجَّل على الخادم
+  "ClientMLKEMPrivateKey": "<client-mlkem-private-key>", // مفتاح العميل الخاص ML-KEM-1024 من ملف الإعدادات المُنشأ
+  "PresharedKey": "<client-preshared-key>", // المفتاح المشترك مسبقاً لهذا العميل والمسجَّل على الخادم
 
   // شبكات وجهة IPv4 التي تمر عبر VPN؛ هنا نفق كامل
   "TunnelRoutesV4": ["0.0.0.0/1", "128.0.0.0/1"],

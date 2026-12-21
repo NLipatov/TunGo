@@ -15,10 +15,10 @@
     "message": "少ないメモリで動作"
   },
   "feature.secure.title": {
-    "message": "通信を暗号化"
+    "message": "耐量子暗号"
   },
   "feature.secure.description": {
-    "message": "Noise IK、X25519、ChaCha20-Poly1305 を採用。"
+    "message": "ML-KEM-1024、クライアントごとの事前共有鍵、ChaCha20-Poly1305。"
   },
   "feature.multiTransport.title": {
     "message": "3 種類の接続方式"

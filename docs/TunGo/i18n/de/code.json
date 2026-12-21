@@ -15,10 +15,10 @@
     "message": "Geringer RAM-Verbrauch"
   },
   "feature.secure.title": {
-    "message": "Moderne Kryptografie"
+    "message": "Post-Quanten-Kryptografie"
   },
   "feature.secure.description": {
-    "message": "Noise IK, X25519 und ChaCha20-Poly1305."
+    "message": "ML-KEM-1024, ein Pre-shared Key pro Client und ChaCha20-Poly1305."
   },
   "feature.multiTransport.title": {
     "message": "Drei Verbindungsarten"

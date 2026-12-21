@@ -15,10 +15,10 @@
     "message": "Bajo consumo de RAM"
   },
   "feature.secure.title": {
-    "message": "Criptografía moderna"
+    "message": "Criptografía poscuántica"
   },
   "feature.secure.description": {
-    "message": "Noise IK, X25519 y ChaCha20-Poly1305."
+    "message": "ML-KEM-1024, una clave precompartida por cliente y ChaCha20-Poly1305."
   },
   "feature.multiTransport.title": {
     "message": "Tres formas de conectarse"

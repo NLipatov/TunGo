@@ -15,10 +15,10 @@
     "message": "استهلاك منخفض للذاكرة"
   },
   "feature.secure.title": {
-    "message": "تقنيات تشفير حديثة"
+    "message": "تشفير مقاوم للحوسبة الكمومية"
   },
   "feature.secure.description": {
-    "message": "Noise IK وX25519 وChaCha20-Poly1305."
+    "message": "ML-KEM-1024 ومفتاح مشترك مسبقاً لكل عميل وChaCha20-Poly1305."
   },
   "feature.multiTransport.title": {
     "message": "ثلاث طرق للاتصال"

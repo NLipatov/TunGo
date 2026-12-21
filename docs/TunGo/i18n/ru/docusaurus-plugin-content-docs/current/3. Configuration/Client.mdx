@@ -70,9 +70,10 @@ sidebar_position: 2
     "DialTimeout": "5s" // Таймаут подключения: 5 секунд
   },
 
-  "X25519PublicKey": "<server-public-key>", // Публичный ключ сервера из сгенерированного конфига
-  "ClientPublicKey": "<client-public-key>", // Публичный ключ клиента, зарегистрированный на сервере
-  "ClientPrivateKey": "<client-private-key>", // Приватный ключ клиента из сгенерированного конфига
+  "ServerMLKEMPublicKey": "<server-mlkem-public-key>", // Публичный ключ ML-KEM-1024 сервера из сгенерированной конфигурации
+  "ClientMLKEMPublicKey": "<client-mlkem-public-key>", // Публичный ключ ML-KEM-1024 клиента, зарегистрированный на сервере
+  "ClientMLKEMPrivateKey": "<client-mlkem-private-key>", // Приватный ключ ML-KEM-1024 клиента из сгенерированной конфигурации
+  "PresharedKey": "<client-preshared-key>", // Общий секретный ключ (PSK), зарегистрированный на сервере для этого клиента
 
   // IPv4-подсети назначения, направляемые через VPN; здесь — полный туннель
   "TunnelRoutesV4": ["0.0.0.0/1", "128.0.0.0/1"],

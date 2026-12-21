@@ -40,8 +40,8 @@ export default function Features() {
                     <Feature Svg={require('@site/static/svg/raspberry-pi.svg').default} title={<Translate id="feature.ramEfficient.title">Low RAM usage</Translate>} />
                     <Feature
                         Svg={require('@site/static/svg/key.svg').default}
-                        title={<Translate id="feature.secure.title">Modern cryptography</Translate>}
-                        description={<Translate id="feature.secure.description">Noise IK, X25519 and ChaCha20-Poly1305.</Translate>}
+                        title={<Translate id="feature.secure.title">Post-quantum cryptography</Translate>}
+                        description={<Translate id="feature.secure.description">ML-KEM-1024, a preshared key per client and ChaCha20-Poly1305.</Translate>}
                         to="/docs/QuickStart"
                     />
                     <Feature

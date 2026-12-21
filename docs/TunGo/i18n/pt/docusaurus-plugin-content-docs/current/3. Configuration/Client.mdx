@@ -70,9 +70,10 @@ Informe `DialTimeout` como uma string com unidades de tempo: `"5s"` significa 5 
     "DialTimeout": "5s" // Tempo limite de conexão: 5 segundos
   },
 
-  "X25519PublicKey": "<server-public-key>", // Chave pública do servidor da configuração gerada
-  "ClientPublicKey": "<client-public-key>", // Chave pública do cliente registrada no servidor
-  "ClientPrivateKey": "<client-private-key>", // Chave privada do cliente da configuração gerada
+  "ServerMLKEMPublicKey": "<server-mlkem-public-key>", // Chave pública ML-KEM-1024 do servidor da configuração gerada
+  "ClientMLKEMPublicKey": "<client-mlkem-public-key>", // Chave pública ML-KEM-1024 do cliente registrada no servidor
+  "ClientMLKEMPrivateKey": "<client-mlkem-private-key>", // Chave privada ML-KEM-1024 do cliente da configuração gerada
+  "PresharedKey": "<client-preshared-key>", // Chave pré-compartilhada deste cliente registrada no servidor
 
   // Sub-redes IPv4 de destino roteadas pela VPN; aqui, túnel completo
   "TunnelRoutesV4": ["0.0.0.0/1", "128.0.0.0/1"],

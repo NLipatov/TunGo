@@ -70,9 +70,10 @@ Use a quoted duration for `DialTimeout`: `"5s"` means 5 seconds, `"500ms"` means
     "DialTimeout": "5s" // Connection timeout: 5 seconds
   },
 
-  "X25519PublicKey": "<server-public-key>", // Server public key from the generated configuration
-  "ClientPublicKey": "<client-public-key>", // Client public key registered on the server
-  "ClientPrivateKey": "<client-private-key>", // Client private key from the generated configuration
+  "ServerMLKEMPublicKey": "<server-mlkem-public-key>", // Server ML-KEM-1024 public key from the generated configuration
+  "ClientMLKEMPublicKey": "<client-mlkem-public-key>", // Client ML-KEM-1024 public key registered on the server
+  "ClientMLKEMPrivateKey": "<client-mlkem-private-key>", // Client ML-KEM-1024 private key from the generated configuration
+  "PresharedKey": "<client-preshared-key>", // Preshared key registered on the server for this client
 
   // IPv4 destination subnets routed through the VPN; full tunnel here
   "TunnelRoutesV4": ["0.0.0.0/1", "128.0.0.0/1"],

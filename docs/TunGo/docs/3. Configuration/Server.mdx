@@ -65,8 +65,8 @@ The server copies `DialTimeout` to generated client configurations. Use a quoted
   },
 
   "Host": "", // Domain/IP for generated clients; empty means automatic detection
-  "X25519PublicKey": "<server-public-key>", // Server public key; generated automatically on first start if not already set.
-  "X25519PrivateKey": "<server-private-key>", // Server private key; generated automatically on first start if not already set.
+  "MLKEMPublicKey": "<server-mlkem-public-key>", // Server ML-KEM-1024 public key; generated automatically on first start if not already set.
+  "MLKEMPrivateKey": "<server-mlkem-private-key>", // Server ML-KEM-1024 private key; generated automatically on first start if not already set.
   "ClientCounter": 1, // Number of clients generated
 
   "EnableTCP": true, // true enables the protocol; false disables it
@@ -77,7 +77,8 @@ The server copies `DialTimeout` to generated client configurations. Use a quoted
   "AllowedPeers": [
     {
       "Name": "client-1", // Optional client label
-      "PublicKey": "<client-public-key>", // Your client public key
+      "MLKEMPublicKey": "<client-mlkem-public-key>", // Client ML-KEM-1024 public key
+      "PresharedKey": "<client-preshared-key>", // Preshared key of this client
       "Enabled": true, // Allow this client to connect
       "ClientID": 1 // Client ID used to allocate its tunnel addresses
     }

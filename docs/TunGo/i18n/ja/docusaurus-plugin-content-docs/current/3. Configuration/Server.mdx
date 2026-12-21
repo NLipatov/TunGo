@@ -65,8 +65,8 @@ sidebar_position: 1
   },
 
   "Host": "", // 生成するクライアント用のドメイン/IP。空欄は自動検出
-  "X25519PublicKey": "<server-public-key>", // サーバー公開鍵。未設定の場合、初回起動時に自動生成されます。
-  "X25519PrivateKey": "<server-private-key>", // サーバー秘密鍵。未設定の場合、初回起動時に自動生成されます。
+  "MLKEMPublicKey": "<server-mlkem-public-key>", // サーバーの ML-KEM-1024 公開鍵。未設定の場合、初回起動時に自動生成されます。
+  "MLKEMPrivateKey": "<server-mlkem-private-key>", // サーバーの ML-KEM-1024 秘密鍵。未設定の場合、初回起動時に自動生成されます。
   "ClientCounter": 1, // 生成済みクライアント数
 
   "EnableTCP": true, // true でプロトコルを有効化、false で無効化
@@ -77,7 +77,8 @@ sidebar_position: 1
   "AllowedPeers": [
     {
       "Name": "client-1", // 省略可能なクライアント名
-      "PublicKey": "<client-public-key>", // 自分のクライアント公開鍵
+      "MLKEMPublicKey": "<client-mlkem-public-key>", // クライアントの ML-KEM-1024 公開鍵
+      "PresharedKey": "<client-preshared-key>", // このクライアントの事前共有鍵
       "Enabled": true, // このクライアントの接続を許可
       "ClientID": 1 // トンネルアドレスの割り当てに使うクライアント ID
     }

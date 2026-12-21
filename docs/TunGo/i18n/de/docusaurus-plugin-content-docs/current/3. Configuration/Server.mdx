@@ -65,8 +65,8 @@ Der Server übernimmt `DialTimeout` in die erzeugten Client-Konfigurationen. Gib
   },
 
   "Host": "", // Domain/IP für erzeugte Clients; leer bedeutet automatische Erkennung
-  "X25519PublicKey": "<server-public-key>", // Öffentlicher Serverschlüssel; wird beim ersten Start automatisch erzeugt, falls nicht gesetzt.
-  "X25519PrivateKey": "<server-private-key>", // Privater Serverschlüssel; wird beim ersten Start automatisch erzeugt, falls nicht gesetzt.
+  "MLKEMPublicKey": "<server-mlkem-public-key>", // Öffentlicher ML-KEM-1024-Serverschlüssel; wird beim ersten Start automatisch erzeugt, falls nicht gesetzt.
+  "MLKEMPrivateKey": "<server-mlkem-private-key>", // Privater ML-KEM-1024-Serverschlüssel; wird beim ersten Start automatisch erzeugt, falls nicht gesetzt.
   "ClientCounter": 1, // Anzahl der erzeugten Clients
 
   "EnableTCP": true, // true aktiviert das Protokoll; false deaktiviert es
@@ -77,7 +77,8 @@ Der Server übernimmt `DialTimeout` in die erzeugten Client-Konfigurationen. Gib
   "AllowedPeers": [
     {
       "Name": "client-1", // Optionale Client-Bezeichnung
-      "PublicKey": "<client-public-key>", // Ihr öffentlicher Clientschlüssel
+      "MLKEMPublicKey": "<client-mlkem-public-key>", // Öffentlicher ML-KEM-1024-Schlüssel des Clients
+      "PresharedKey": "<client-preshared-key>", // Pre-shared Key dieses Clients
       "Enabled": true, // Verbindungen dieses Clients erlauben
       "ClientID": 1 // Client-ID für die Zuweisung der Tunneladressen
     }

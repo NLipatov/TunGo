@@ -65,8 +65,8 @@ Le serveur copie `DialTimeout` dans les configurations client générées. Défi
   },
 
   "Host": "", // Domaine/IP pour les clients générés ; vide pour la détection automatique
-  "X25519PublicKey": "<server-public-key>", // Clé publique du serveur ; générée automatiquement au premier démarrage si elle n’est pas déjà définie.
-  "X25519PrivateKey": "<server-private-key>", // Clé privée du serveur ; générée automatiquement au premier démarrage si elle n’est pas déjà définie.
+  "MLKEMPublicKey": "<server-mlkem-public-key>", // Clé publique ML-KEM-1024 du serveur ; générée automatiquement au premier démarrage si elle n'est pas définie.
+  "MLKEMPrivateKey": "<server-mlkem-private-key>", // Clé privée ML-KEM-1024 du serveur ; générée automatiquement au premier démarrage si elle n'est pas définie.
   "ClientCounter": 1, // Nombre de clients générés
 
   "EnableTCP": true, // true active le protocole ; false le désactive
@@ -77,7 +77,8 @@ Le serveur copie `DialTimeout` dans les configurations client générées. Défi
   "AllowedPeers": [
     {
       "Name": "client-1", // Libellé facultatif du client
-      "PublicKey": "<client-public-key>", // Votre clé publique du client
+      "MLKEMPublicKey": "<client-mlkem-public-key>", // Clé publique ML-KEM-1024 du client
+      "PresharedKey": "<client-preshared-key>", // Clé pré-partagée de ce client
       "Enabled": true, // Autoriser ce client à se connecter
       "ClientID": 1 // ID du client pour attribuer ses adresses dans le tunnel
     }

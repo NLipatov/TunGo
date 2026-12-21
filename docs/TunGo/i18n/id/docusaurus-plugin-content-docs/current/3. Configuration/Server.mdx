@@ -65,8 +65,8 @@ Server menyalin `DialTimeout` ke konfigurasi klien yang dibuat. Isi `DialTimeout
   },
 
   "Host": "", // Domain/IP untuk klien yang dibuat; kosong untuk deteksi otomatis
-  "X25519PublicKey": "<server-public-key>", // Kunci publik server; dibuat otomatis saat server pertama kali dijalankan jika belum diatur.
-  "X25519PrivateKey": "<server-private-key>", // Kunci privat server; dibuat otomatis saat server pertama kali dijalankan jika belum diatur.
+  "MLKEMPublicKey": "<server-mlkem-public-key>", // Kunci publik ML-KEM-1024 server; dibuat otomatis saat start pertama jika belum diatur.
+  "MLKEMPrivateKey": "<server-mlkem-private-key>", // Kunci privat ML-KEM-1024 server; dibuat otomatis saat start pertama jika belum diatur.
   "ClientCounter": 1, // Jumlah klien yang telah dibuat
 
   "EnableTCP": true, // true mengaktifkan protokol; false menonaktifkannya
@@ -77,7 +77,8 @@ Server menyalin `DialTimeout` ke konfigurasi klien yang dibuat. Isi `DialTimeout
   "AllowedPeers": [
     {
       "Name": "client-1", // Label klien opsional
-      "PublicKey": "<client-public-key>", // Kunci publik klien Anda
+      "MLKEMPublicKey": "<client-mlkem-public-key>", // Kunci publik ML-KEM-1024 klien
+      "PresharedKey": "<client-preshared-key>", // Kunci pra-bagi (PSK) klien ini
       "Enabled": true, // Izinkan klien ini terhubung
       "ClientID": 1 // ID klien untuk mengalokasikan alamat tunnel
     }

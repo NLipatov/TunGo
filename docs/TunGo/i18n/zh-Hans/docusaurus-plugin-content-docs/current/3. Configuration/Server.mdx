@@ -65,8 +65,8 @@ sidebar_position: 1
   },
 
   "Host": "", // 生成客户端配置时使用的域名/IP；留空则自动检测
-  "X25519PublicKey": "<server-public-key>", // 服务器公钥；若尚未设置，会在首次启动时自动生成。
-  "X25519PrivateKey": "<server-private-key>", // 服务器私钥；若尚未设置，会在首次启动时自动生成。
+  "MLKEMPublicKey": "<server-mlkem-public-key>", // 服务器 ML-KEM-1024 公钥；若尚未设置，会在首次启动时自动生成。
+  "MLKEMPrivateKey": "<server-mlkem-private-key>", // 服务器 ML-KEM-1024 私钥；若尚未设置，会在首次启动时自动生成。
   "ClientCounter": 1, // 已生成的客户端数量
 
   "EnableTCP": true, // true 启用协议，false 禁用协议
@@ -77,7 +77,8 @@ sidebar_position: 1
   "AllowedPeers": [
     {
       "Name": "client-1", // 可选的客户端标签
-      "PublicKey": "<client-public-key>", // 你自己的客户端公钥
+      "MLKEMPublicKey": "<client-mlkem-public-key>", // 客户端 ML-KEM-1024 公钥
+      "PresharedKey": "<client-preshared-key>", // 该客户端的预共享密钥
       "Enabled": true, // 允许此客户端连接
       "ClientID": 1 // 用于分配隧道地址的客户端 ID
     }

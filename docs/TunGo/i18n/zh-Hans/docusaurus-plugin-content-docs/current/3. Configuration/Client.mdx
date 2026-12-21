@@ -70,9 +70,10 @@ sidebar_position: 2
     "DialTimeout": "5s" // 连接超时：5 秒
   },
 
-  "X25519PublicKey": "<server-public-key>", // 生成的配置中的服务器公钥
-  "ClientPublicKey": "<client-public-key>", // 已在服务器上注册的客户端公钥
-  "ClientPrivateKey": "<client-private-key>", // 生成的配置中的客户端私钥
+  "ServerMLKEMPublicKey": "<server-mlkem-public-key>", // 生成的配置中的服务器 ML-KEM-1024 公钥
+  "ClientMLKEMPublicKey": "<client-mlkem-public-key>", // 已在服务器注册的客户端 ML-KEM-1024 公钥
+  "ClientMLKEMPrivateKey": "<client-mlkem-private-key>", // 生成的配置中的客户端 ML-KEM-1024 私钥
+  "PresharedKey": "<client-preshared-key>", // 已在服务器注册的该客户端预共享密钥
 
   // 通过 VPN 路由的 IPv4 目标子网；此处为全隧道
   "TunnelRoutesV4": ["0.0.0.0/1", "128.0.0.0/1"],

@@ -15,10 +15,10 @@
     "message": "Небольшой расход памяти"
   },
   "feature.secure.title": {
-    "message": "Современная криптография"
+    "message": "Постквантовая криптография"
   },
   "feature.secure.description": {
-    "message": "Noise IK, X25519 и ChaCha20-Poly1305."
+    "message": "ML-KEM-1024, общий секретный ключ для каждого клиента и ChaCha20-Poly1305."
   },
   "feature.multiTransport.title": {
     "message": "Три способа подключения"
