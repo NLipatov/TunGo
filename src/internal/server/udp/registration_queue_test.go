@@ -193,6 +193,30 @@ func TestRegistrationQueue_Table(t *testing.T) {
 			},
 		},
 		{
+			// enqueue reports only the first whole message: the registrar
+			// starts one registration per queue.
+			name: "enqueue_reports_only_the_first_whole_message",
+			fn: func(t *testing.T) {
+				q := newRegistrationQueue()
+				datagrams := taggedFragments(t, testHandshakeMessage(1337), 400)
+				for i, d := range datagrams[:len(datagrams)-1] {
+					if q.enqueue(d) {
+						t.Fatalf("fragment %d reported a whole message", i)
+					}
+				}
+				if !q.enqueue(datagrams[len(datagrams)-1]) {
+					t.Fatal("the last fragment must report the first whole message")
+				}
+				awaitRead(t, readAsync(q))
+				if q.enqueue([]byte("retry")) {
+					t.Fatal("a later message must not report a first message")
+				}
+				if !hasMessage(q) {
+					t.Fatal("a later message must still be queued for the running registration")
+				}
+			},
+		},
+		{
 			name: "close_drops_waiting_message",
 			fn: func(t *testing.T) {
 				q := newRegistrationQueue()

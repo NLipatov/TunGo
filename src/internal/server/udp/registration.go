@@ -49,6 +49,12 @@ type registrationKey struct {
 	serverAddr     netip.Addr
 }
 
+type registration struct {
+	queue  *registrationQueue
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
 // registrar turns unknown UDP peers into established sessions using a
 // per-endpoint-pair packet queue.
 type registrar struct {
@@ -63,8 +69,8 @@ type registrar struct {
 	ipv6Subnet      netip.Prefix
 
 	mu            sync.Mutex
-	registrations map[registrationKey]*registrationQueue
-	ringBuffer    []*registrationQueue
+	registrations map[registrationKey]registration
+	ringBuffer    []registration
 	ringBufferCur int
 
 	responder responder
@@ -87,64 +93,63 @@ func newRegistrar(
 		newCrypto:       newCrypto,
 		interfaceSubnet: interfaceSubnet,
 		ipv6Subnet:      ipv6Subnet,
-		registrations:   make(map[registrationKey]*registrationQueue),
-		ringBuffer:      make([]*registrationQueue, maxConcurrentRegistrations),
-	}
-}
-
-func (r *registrar) enqueuePacket(key registrationKey, packet []byte) {
-	q, isNew := r.getOrCreateRegistrationQueue(key)
-	q.enqueue(packet)
-	if isNew {
-		go r.registerClient(key, q)
+		registrations:   make(map[registrationKey]registration),
+		ringBuffer:      make([]registration, maxConcurrentRegistrations),
 	}
 }
 
 func (r *registrar) closeAll() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, q := range r.registrations {
-		q.Close()
+	for _, registration := range r.registrations {
+		registration.cancel()
+		registration.queue.Close()
 	}
 	clear(r.registrations)
 	clear(r.ringBuffer)
 	r.ringBufferCur = 0
 }
 
-func (r *registrar) getOrCreateRegistrationQueue(key registrationKey) (*registrationQueue, bool) {
+func (r *registrar) enqueuePacket(key registrationKey, packet []byte) {
+	registration := r.getOrCreateRegistration(key)
+	if registration.queue.enqueue(packet) {
+		go r.registerClient(key, registration)
+	}
+}
+
+func (r *registrar) getOrCreateRegistration(key registrationKey) registration {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if q, ok := r.registrations[key]; ok {
-		return q, false
+	if reg, ok := r.registrations[key]; ok {
+		return reg
 	}
-	q := newRegistrationQueue()
-	r.registrations[key] = q
-	if r.ringBuffer[r.ringBufferCur] != nil {
-		r.ringBuffer[r.ringBufferCur].Close()
+	ctx, cancel := context.WithTimeout(r.ctx, settings.HandshakeTimeBudget)
+	reg := registration{
+		queue:  newRegistrationQueue(),
+		ctx:    ctx,
+		cancel: cancel,
 	}
-	r.ringBuffer[r.ringBufferCur] = q
+	context.AfterFunc(ctx, func() {
+		r.removeRegistration(key, reg)
+	})
+	r.registrations[key] = reg
+	if r.ringBuffer[r.ringBufferCur].queue != nil {
+		r.ringBuffer[r.ringBufferCur].cancel()
+		r.ringBuffer[r.ringBufferCur].queue.Close()
+	}
+	r.ringBuffer[r.ringBufferCur] = reg
 	r.ringBufferCur = (r.ringBufferCur + 1) % len(r.ringBuffer)
-	return q, true
+	return reg
 }
 
-func (r *registrar) removeRegistrationQueue(key registrationKey, queue *registrationQueue) {
-	r.mu.Lock()
-	q, ok := r.registrations[key]
-	if ok && q == queue {
-		q.Close()
-		delete(r.registrations, key)
-	}
-	r.mu.Unlock()
-}
-
-func (r *registrar) registerClient(key registrationKey, queue *registrationQueue) {
-	defer r.removeRegistrationQueue(key, queue)
+func (r *registrar) registerClient(key registrationKey, reg registration) {
+	defer r.removeRegistration(key, reg)
 	clientAddrPort := key.clientAddrPort
 	// Transport reads packets queued by the UDP receive loop during registration.
 	// and writes responses to the shared UDP socket.
-	regTransport := transport.NewRegistrationConn(r.listenerConn, clientAddrPort, key.serverAddr, queue)
+	regTransport := transport.NewRegistrationConn(r.listenerConn, clientAddrPort, key.serverAddr, reg.queue)
 
-	clientID, h, err := r.responder.Respond(r.ctx, settings.HandshakeTimeBudget, regTransport)
+	clientID, h, err := r.responder.Respond(reg.ctx, settings.HandshakeTimeBudget, regTransport)
 	if err != nil {
 		slog.Warn(
 			"UDP host failed registration",
@@ -187,4 +192,14 @@ func (r *registrar) registerClient(key registrationKey, queue *registrationQueue
 	)
 	r.sessionRepo.Stage(peer)
 	slog.Info("UDP client registered", "client", clientAddrPort.Addr(), "internal_ip", internalIP)
+}
+
+func (r *registrar) removeRegistration(key registrationKey, reg registration) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if cur, ok := r.registrations[key]; ok && cur.queue == reg.queue {
+		cur.cancel()
+		cur.queue.Close()
+		delete(r.registrations, key)
+	}
 }

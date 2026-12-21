@@ -8,11 +8,11 @@ import (
 )
 
 type registrationQueue struct {
-	mu        sync.Mutex
-	cond      *sync.Cond
-	data      []byte
-	closed    bool
-	assembler fragment.Assembler
+	mu                  sync.Mutex
+	cond                *sync.Cond
+	data                []byte
+	registering, closed bool
+	assembler           fragment.Assembler
 }
 
 func newRegistrationQueue() *registrationQueue {
@@ -21,32 +21,39 @@ func newRegistrationQueue() *registrationQueue {
 	return queue
 }
 
-func (q *registrationQueue) enqueue(pkt []byte) {
+// enqueue queues pkt, assembling fragments, and reports whether pkt completed
+// the queue's first whole message: the caller starts the registration then, and only then.
+func (q *registrationQueue) enqueue(pkt []byte) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.closed {
-		return
+		return false
 	}
 	if len(pkt) == 0 {
-		return
+		return false
 	}
 	if pkt[0] == fragment.Marker {
 		assembledPkt, done, err := q.assembler.Assemble(pkt[1:])
 		if err != nil || !done {
-			return
+			return false
 		}
 		pkt = assembledPkt
 	}
 	if len(q.data) > 0 {
 		// Drop new message if previous message was not yet processed.
-		return
+		return false
 	}
 	if len(pkt) > fragment.MaxFragmentedMessageSize {
 		// Registration message is too large
-		return
+		return false
 	}
 	q.data = append(q.data[:0], pkt...)
 	q.cond.Signal()
+	if q.registering {
+		return false
+	}
+	q.registering = true
+	return true
 }
 
 func (q *registrationQueue) ReadMessage() ([]byte, error) {

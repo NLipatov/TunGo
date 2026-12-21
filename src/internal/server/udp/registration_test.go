@@ -1,6 +1,7 @@
 package udp
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -188,6 +190,26 @@ func registrationCount(r *registrar) int {
 	return len(r.registrations)
 }
 
+func hasRegistration(r *registrar, key registrationKey) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, ok := r.registrations[key]
+	return ok
+}
+
+// waitFor waits up to a second for cond: AfterFunc removes registrations on a
+// goroutine of its own.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func TestNewRegistrar_CreatesEmptyRegistrations(t *testing.T) {
 	ctx := context.Background()
 	r := newRegistrar(ctx, nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
@@ -199,42 +221,39 @@ func TestNewRegistrar_CreatesEmptyRegistrations(t *testing.T) {
 	}
 }
 
-func TestGetOrCreateRegistrationQueue_CreatesNew(t *testing.T) {
-	ctx := context.Background()
-	r := newRegistrar(ctx, nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
+func TestGetOrCreateRegistration_CreatesNew(t *testing.T) {
+	r := newRegistrar(context.Background(), nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
+	key := registrationKey{clientAddrPort: netip.MustParseAddrPort("192.168.1.1:1234"), serverAddr: netip.MustParseAddr("192.0.2.1")}
 
-	addr := netip.MustParseAddrPort("192.168.1.1:1234")
-	key := registrationKey{clientAddrPort: addr, serverAddr: netip.MustParseAddr("192.0.2.1")}
-	q, isNew := r.getOrCreateRegistrationQueue(key)
-	if !isNew {
-		t.Fatal("expected isNew=true for first call")
+	reg := r.getOrCreateRegistration(key)
+	if reg.queue == nil || reg.ctx == nil || reg.cancel == nil {
+		t.Fatal("a new registration must have a queue and a context")
 	}
-	if q == nil {
-		t.Fatal("expected non-nil queue")
+	if again := r.getOrCreateRegistration(key); again.queue != reg.queue {
+		t.Fatal("expected the same registration on the second call")
 	}
+}
 
-	// Second call returns existing.
-	q2, isNew2 := r.getOrCreateRegistrationQueue(key)
-	if isNew2 {
-		t.Fatal("expected isNew=false for second call")
+// A registration lives for the handshake budget from its first packet: the
+// budget covers fragment assembly as well as the handshake.
+func TestGetOrCreateRegistration_ContextHasHandshakeBudget(t *testing.T) {
+	r := newRegistrar(context.Background(), nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
+	before := time.Now()
+	reg := r.getOrCreateRegistration(registrationKeyN(0))
+
+	deadline, ok := reg.ctx.Deadline()
+	if !ok {
+		t.Fatal("a registration context must have a deadline")
 	}
-	if q2 != q {
-		t.Fatal("expected same queue on second call")
+	if deadline.Before(before.Add(settings.HandshakeTimeBudget)) || deadline.After(time.Now().Add(settings.HandshakeTimeBudget)) {
+		t.Fatalf("deadline = %v after creation, want the handshake budget %v", deadline.Sub(before), settings.HandshakeTimeBudget)
 	}
 }
 
 func TestCloseAll_ClearsRegistrations(t *testing.T) {
-	ctx := context.Background()
-	r := newRegistrar(ctx, nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
-
-	q1, _ := r.getOrCreateRegistrationQueue(registrationKey{clientAddrPort: netip.MustParseAddrPort("192.168.1.1:1234"), serverAddr: netip.MustParseAddr("192.0.2.1")})
-	q2, _ := r.getOrCreateRegistrationQueue(registrationKey{clientAddrPort: netip.MustParseAddrPort("192.168.1.2:5678"), serverAddr: netip.MustParseAddr("192.0.2.1")})
-	defer func() {
-		if !queueClosed(q1) || !queueClosed(q2) {
-			t.Fatal("closeAll must close every queue")
-		}
-	}()
-
+	r := newRegistrar(context.Background(), nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
+	reg1 := r.getOrCreateRegistration(registrationKey{clientAddrPort: netip.MustParseAddrPort("192.168.1.1:1234"), serverAddr: netip.MustParseAddr("192.0.2.1")})
+	reg2 := r.getOrCreateRegistration(registrationKey{clientAddrPort: netip.MustParseAddrPort("192.168.1.2:5678"), serverAddr: netip.MustParseAddr("192.0.2.1")})
 	if registrationCount(r) != 2 {
 		t.Fatalf("expected 2 registrations, got %d", registrationCount(r))
 	}
@@ -244,9 +263,14 @@ func TestCloseAll_ClearsRegistrations(t *testing.T) {
 	if registrationCount(r) != 0 {
 		t.Fatalf("expected 0 registrations after CloseAll, got %d", registrationCount(r))
 	}
+	for i, reg := range []registration{reg1, reg2} {
+		if !queueClosed(reg.queue) || reg.ctx.Err() == nil {
+			t.Fatalf("registration %d: closeAll must close its queue and cancel its context", i+1)
+		}
+	}
 	r.mu.Lock()
 	cursor := r.ringBufferCur
-	ringEmpty := !slices.ContainsFunc(r.ringBuffer, func(q *registrationQueue) bool { return q != nil })
+	ringEmpty := !slices.ContainsFunc(r.ringBuffer, func(reg registration) bool { return reg.queue != nil })
 	r.mu.Unlock()
 	if cursor != 0 || !ringEmpty {
 		t.Fatalf("closeAll must reset the ring: cursor=%d empty=%v", cursor, ringEmpty)
@@ -270,12 +294,8 @@ func TestEnqueuePacket_CreatesQueueAndStartsRegistration(t *testing.T) {
 
 	r.enqueuePacket(key, []byte("hello"))
 
-	// After registration failure, the queue should be removed.
-	// Give time for the registration goroutine to complete.
-	time.Sleep(100 * time.Millisecond)
-	if registrationCount(r) != 0 {
-		t.Fatalf("expected registration removed after failure, got %d", registrationCount(r))
-	}
+	// After registration failure, the registration leaves the table.
+	waitFor(t, "the failed registration to leave the table", func() bool { return registrationCount(r) == 0 })
 }
 
 func TestRegisterClient_Success(t *testing.T) {
@@ -293,11 +313,12 @@ func TestRegisterClient_Success(t *testing.T) {
 
 	r := newRegistrar(ctx, listener, repo, responder, cf.FromHandshake, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
 
-	q, _ := r.getOrCreateRegistrationQueue(key)
+	reg := r.getOrCreateRegistration(key)
+	q := reg.queue
 
 	done := make(chan struct{})
 	go func() {
-		r.registerClient(key, q)
+		r.registerClient(key, reg)
 		close(done)
 	}()
 
@@ -308,6 +329,11 @@ func TestRegisterClient_Success(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("timeout waiting for RegisterClient to complete")
+	}
+	// The registration leaves the table as its goroutine exits, not later
+	// through its AfterFunc.
+	if hasRegistration(r, key) || reg.ctx.Err() == nil {
+		t.Fatal("a finished registration must leave the table and cancel its context at once")
 	}
 
 	// The client has no other session, so its first one takes its internal
@@ -334,11 +360,12 @@ func TestRegisterClient_CryptoFactoryError_FailsGracefully(t *testing.T) {
 
 	r := newRegistrar(ctx, listener, repo, responder, cf.FromHandshake, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
 
-	q, _ := r.getOrCreateRegistrationQueue(key)
+	reg := r.getOrCreateRegistration(key)
+	q := reg.queue
 
 	done := make(chan struct{})
 	go func() {
-		r.registerClient(key, q)
+		r.registerClient(key, reg)
 		close(done)
 	}()
 
@@ -374,11 +401,12 @@ func TestRegisterClient_NegativeClientID_FailsAllocation(t *testing.T) {
 
 	r := newRegistrar(ctx, listener, repo, responder, cf.FromHandshake, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
 
-	q, _ := r.getOrCreateRegistrationQueue(key)
+	reg := r.getOrCreateRegistration(key)
+	q := reg.queue
 
 	done := make(chan struct{})
 	go func() {
-		r.registerClient(key, q)
+		r.registerClient(key, reg)
 		close(done)
 	}()
 
@@ -408,87 +436,105 @@ func queueClosed(q *registrationQueue) bool {
 }
 
 // A full table evicts its oldest registration instead of refusing new ones,
-// so junk from spoofed addresses cannot lock out real clients.
-func TestGetOrCreateRegistrationQueue_FullTableEvictsOldest(t *testing.T) {
+// so junk from spoofed addresses cannot lock out real clients. The evicted
+// registration leaves the table, so the ring bounds it.
+func TestGetOrCreateRegistration_FullTableEvictsOldest(t *testing.T) {
 	r := newRegistrar(context.Background(), nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
-	queues := make([]*registrationQueue, maxConcurrentRegistrations)
-	for i := range queues {
-		queues[i], _ = r.getOrCreateRegistrationQueue(registrationKeyN(i))
+	regs := make([]registration, maxConcurrentRegistrations)
+	for i := range regs {
+		regs[i] = r.getOrCreateRegistration(registrationKeyN(i))
 	}
 
-	newest, isNew := r.getOrCreateRegistrationQueue(registrationKeyN(maxConcurrentRegistrations))
-	if !isNew || newest == nil || queueClosed(newest) {
+	newest := r.getOrCreateRegistration(registrationKeyN(maxConcurrentRegistrations))
+	if newest.queue == nil || queueClosed(newest.queue) {
 		t.Fatal("a full table must still accept a new registration")
 	}
-	if !queueClosed(queues[0]) {
+	if !queueClosed(regs[0].queue) || regs[0].ctx.Err() == nil {
 		t.Fatal("the oldest registration must be evicted")
 	}
-	for i, q := range queues[1:] {
-		if queueClosed(q) {
+	for i, reg := range regs[1:] {
+		if queueClosed(reg.queue) {
 			t.Fatalf("registration %d was evicted out of order", i+1)
 		}
 	}
+	waitFor(t, "the evicted registration to leave the table", func() bool {
+		return !hasRegistration(r, registrationKeyN(0)) && registrationCount(r) == maxConcurrentRegistrations
+	})
 
 	// The cursor moves on: the next new registration evicts the next oldest.
-	r.getOrCreateRegistrationQueue(registrationKeyN(maxConcurrentRegistrations + 1))
-	if !queueClosed(queues[1]) || queueClosed(queues[2]) {
+	r.getOrCreateRegistration(registrationKeyN(maxConcurrentRegistrations + 1))
+	if !queueClosed(regs[1].queue) || queueClosed(regs[2].queue) {
 		t.Fatal("the second new registration must evict the second oldest")
 	}
-
-	// An evicted registration leaves the map when its goroutine exits.
-	r.removeRegistrationQueue(registrationKeyN(0), queues[0])
-	r.removeRegistrationQueue(registrationKeyN(1), queues[1])
-	if got := registrationCount(r); got != maxConcurrentRegistrations {
-		t.Fatalf("registrations = %d, want %d", got, maxConcurrentRegistrations)
-	}
+	waitFor(t, "the second evicted registration to leave the table", func() bool {
+		return !hasRegistration(r, registrationKeyN(1)) && registrationCount(r) == maxConcurrentRegistrations
+	})
 }
 
 // A packet for an existing registration does not take a ring slot.
-func TestGetOrCreateRegistrationQueue_ExistingKeyDoesNotEvict(t *testing.T) {
+func TestGetOrCreateRegistration_ExistingKeyDoesNotEvict(t *testing.T) {
 	r := newRegistrar(context.Background(), nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
-	first, _ := r.getOrCreateRegistrationQueue(registrationKeyN(0))
+	first := r.getOrCreateRegistration(registrationKeyN(0))
 	for i := 1; i < maxConcurrentRegistrations; i++ {
-		r.getOrCreateRegistrationQueue(registrationKeyN(i))
+		r.getOrCreateRegistration(registrationKeyN(i))
 	}
 	for range maxConcurrentRegistrations {
-		r.getOrCreateRegistrationQueue(registrationKeyN(maxConcurrentRegistrations - 1))
+		r.getOrCreateRegistration(registrationKeyN(maxConcurrentRegistrations - 1))
 	}
-	if queueClosed(first) {
+	if queueClosed(first.queue) {
 		t.Fatal("repeated packets of one registration must not evict others")
 	}
 }
 
-// The goroutine of an old registration must not remove or close a newer
-// registration of the same endpoint pair when it exits.
-func TestRemoveRegistrationQueue_KeepsNewerRegistrationOfSameKey(t *testing.T) {
+// A late removal of an old registration, such as its AfterFunc running after
+// closeAll, must not remove or close a newer registration of the same key.
+func TestRemoveRegistration_KeepsNewerRegistrationOfSameKey(t *testing.T) {
 	r := newRegistrar(context.Background(), nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
 	key := registrationKeyN(0)
-	old, _ := r.getOrCreateRegistrationQueue(key)
+	old := r.getOrCreateRegistration(key)
 	r.closeAll()
-	newer, isNew := r.getOrCreateRegistrationQueue(key)
-	if !isNew || newer == old {
+	newer := r.getOrCreateRegistration(key)
+	if newer.queue == old.queue {
 		t.Fatal("expected a new registration for the same key")
 	}
 
-	r.removeRegistrationQueue(key, old)
+	r.removeRegistration(key, old)
 
 	if registrationCount(r) != 1 {
-		t.Fatal("the newer registration was removed from the map")
+		t.Fatal("the newer registration was removed from the table")
 	}
-	if queueClosed(newer) {
+	if queueClosed(newer.queue) || newer.ctx.Err() != nil {
 		t.Fatal("the newer registration was closed")
 	}
 }
 
-func TestRemoveRegistrationQueue_RemovesAndClosesOwnQueue(t *testing.T) {
+func TestRemoveRegistration_RemovesClosesAndCancelsOwnRegistration(t *testing.T) {
 	r := newRegistrar(context.Background(), nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
 	key := registrationKeyN(0)
-	q, _ := r.getOrCreateRegistrationQueue(key)
+	reg := r.getOrCreateRegistration(key)
 
-	r.removeRegistrationQueue(key, q)
+	r.removeRegistration(key, reg)
 
-	if registrationCount(r) != 0 || !queueClosed(q) {
-		t.Fatal("a registration must leave the map and close its queue")
+	if registrationCount(r) != 0 || !queueClosed(reg.queue) || reg.ctx.Err() == nil {
+		t.Fatal("a registration must leave the table, close its queue and cancel its context")
+	}
+}
+
+// A registration whose context ends leaves the table without a goroutine of
+// its own: one held by unfinished fragments is removed by its budget, and all
+// are removed when the server stops.
+func TestRegistration_ContextEndRemovesRegistrationWithoutGoroutine(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	r := newRegistrar(ctx, nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
+	datagrams := taggedFragments(t, testHandshakeMessage(1337), 1232)
+	r.enqueuePacket(registrationKeyN(0), datagrams[0]) // the last fragment never arrives
+	reg := r.getOrCreateRegistration(registrationKeyN(0))
+
+	cancel()
+
+	waitFor(t, "the registration to leave the table", func() bool { return registrationCount(r) == 0 })
+	if !queueClosed(reg.queue) {
+		t.Fatal("the registration's queue must be closed")
 	}
 }
 
@@ -513,11 +559,12 @@ func TestRegisterClient_KeepsClientKeyAndIPv6(t *testing.T) {
 		netip.MustParsePrefix("fd00::/64"),
 	)
 
-	q, _ := r.getOrCreateRegistrationQueue(key)
+	reg := r.getOrCreateRegistration(key)
+	q := reg.queue
 
 	done := make(chan struct{})
 	go func() {
-		r.registerClient(key, q)
+		r.registerClient(key, reg)
 		close(done)
 	}()
 
@@ -571,10 +618,11 @@ func TestRegisterClient_KeepsExistingSessionUntilPromoted(t *testing.T) {
 	repo.Stage(existing)
 	repo.Promote(existing)
 
-	q, _ := r.getOrCreateRegistrationQueue(key)
+	reg := r.getOrCreateRegistration(key)
+	q := reg.queue
 	done := make(chan struct{})
 	go func() {
-		r.registerClient(key, q)
+		r.registerClient(key, reg)
 		close(done)
 	}()
 	q.enqueue([]byte("client-hello"))
@@ -604,49 +652,122 @@ func TestRegisterClient_KeepsExistingSessionUntilPromoted(t *testing.T) {
 	}
 }
 
-func TestGetOrCreateRegistrationQueue_SecondCallReusesQueue(t *testing.T) {
-	ctx := context.Background()
-	r := newRegistrar(ctx, nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
-
+func TestGetOrCreateRegistration_SecondCallReusesRegistration(t *testing.T) {
+	r := newRegistrar(context.Background(), nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
 	addr := netip.MustParseAddrPort("192.168.1.1:1234")
 	key := registrationKey{clientAddrPort: addr, serverAddr: netip.MustParseAddr("192.0.2.1")}
 
-	q1, isNew1 := r.getOrCreateRegistrationQueue(key)
-	if !isNew1 {
-		t.Fatal("expected isNew=true for first call")
+	reg1 := r.getOrCreateRegistration(key)
+	if reg2 := r.getOrCreateRegistration(key); reg2.queue != reg1.queue {
+		t.Fatal("expected the same registration on the second call")
 	}
 
-	q2, isNew2 := r.getOrCreateRegistrationQueue(key)
-	if isNew2 {
-		t.Fatal("expected isNew=false for second call")
-	}
-	if q1 != q2 {
-		t.Fatal("expected same queue instance on second call")
-	}
-
-	// Different address gets a new queue.
-	addr2 := netip.MustParseAddrPort("192.168.1.2:5678")
-	q3, isNew3 := r.getOrCreateRegistrationQueue(registrationKey{clientAddrPort: addr2, serverAddr: key.serverAddr})
-	if !isNew3 {
-		t.Fatal("expected isNew=true for different address")
-	}
-	if q3 == q1 {
-		t.Fatal("expected different queue for different address")
+	// A different address gets a new registration.
+	reg3 := r.getOrCreateRegistration(registrationKey{clientAddrPort: netip.MustParseAddrPort("192.168.1.2:5678"), serverAddr: key.serverAddr})
+	if reg3.queue == reg1.queue {
+		t.Fatal("expected a different registration for a different address")
 	}
 
 	// A client can contact multiple IPs of a wildcard listener from one port.
 	// Each handshake must retain its own reply source, including cookie retries.
 	otherLocal := registrationKey{clientAddrPort: addr, serverAddr: netip.MustParseAddr("192.0.2.2")}
-	q4, isNew4 := r.getOrCreateRegistrationQueue(otherLocal)
-	if !isNew4 || q4 == q1 {
-		t.Fatal("handshakes to different local IPs must use different queues")
+	reg4 := r.getOrCreateRegistration(otherLocal)
+	if reg4.queue == reg1.queue {
+		t.Fatal("handshakes to different local IPs must use different registrations")
 	}
-	r.removeRegistrationQueue(key, q1)
-	if _, err := q1.ReadMessage(); err != io.EOF {
+	r.removeRegistration(key, reg1)
+	if _, err := reg1.queue.ReadMessage(); err != io.EOF {
 		t.Fatalf("removed queue read error = %v, want EOF", err)
 	}
-	q4.enqueue([]byte("retry"))
-	if msg, err := q4.ReadMessage(); err != nil || string(msg) != "retry" {
+	reg4.queue.enqueue([]byte("retry"))
+	if msg, err := reg4.queue.ReadMessage(); err != nil || string(msg) != "retry" {
 		t.Fatalf("other local IP's queue was affected: err=%v data=%q", err, msg)
+	}
+}
+
+// recordingResponder counts registrations and hands every message they read
+// to the test, until the registration's queue closes.
+type recordingResponder struct {
+	calls    atomic.Int32
+	messages chan []byte
+}
+
+func newRecordingResponder() *recordingResponder {
+	return &recordingResponder{messages: make(chan []byte, 4)}
+}
+
+func (r *recordingResponder) Respond(_ context.Context, _ time.Duration, transport noise.ServerTransportCloser) (int, *noise.Handshake, error) {
+	r.calls.Add(1)
+	for {
+		msg, err := transport.ReadMessage()
+		if err != nil {
+			_ = transport.Close()
+			return 0, nil, err
+		}
+		r.messages <- msg
+	}
+}
+
+func (r *recordingResponder) nextMessage(t *testing.T) []byte {
+	t.Helper()
+	select {
+	case msg := <-r.messages:
+		return msg
+	case <-time.After(time.Second):
+		t.Fatal("the registration did not read a message")
+		return nil
+	}
+}
+
+func newRecordingRegistrar(t *testing.T, responder *recordingResponder) (*registrar, registrationKey) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel) // ends every registration and its goroutine
+	listener, key := registrationTestSockets(t)
+	return newRegistrar(ctx, listener, session.NewRepository(), responder, nil,
+		netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}), key
+}
+
+// Fragments alone start no registration goroutine: it starts once msg1 is
+// whole, so junk fragments cost no goroutine.
+func TestEnqueuePacket_StartsRegistrationOnWholeMessage(t *testing.T) {
+	responder := newRecordingResponder()
+	r, key := newRecordingRegistrar(t, responder)
+	msg := testHandshakeMessage(1337)
+	datagrams := taggedFragments(t, msg, 400)
+
+	for _, d := range datagrams[:len(datagrams)-1] {
+		r.enqueuePacket(key, d)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if got := responder.calls.Load(); got != 0 {
+		t.Fatalf("registrations started on fragments = %d, want 0", got)
+	}
+
+	r.enqueuePacket(key, datagrams[len(datagrams)-1])
+
+	if got := responder.nextMessage(t); !bytes.Equal(got, msg) {
+		t.Fatal("the registration must read the assembled msg1")
+	}
+	if got := responder.calls.Load(); got != 1 {
+		t.Fatalf("registrations started = %d, want 1", got)
+	}
+}
+
+// A second whole message, such as a cookie retry, goes to the running
+// registration: a registration starts once.
+func TestEnqueuePacket_RetryDoesNotStartAnotherRegistration(t *testing.T) {
+	responder := newRecordingResponder()
+	r, key := newRecordingRegistrar(t, responder)
+
+	r.enqueuePacket(key, []byte("msg1"))
+	responder.nextMessage(t)
+	r.enqueuePacket(key, []byte("msg1 with cookie"))
+
+	if got := responder.nextMessage(t); string(got) != "msg1 with cookie" {
+		t.Fatalf("the running registration read %q, want the retry", got)
+	}
+	if got := responder.calls.Load(); got != 1 {
+		t.Fatalf("registrations started = %d, want 1", got)
 	}
 }
