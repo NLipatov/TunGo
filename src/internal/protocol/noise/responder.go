@@ -45,6 +45,25 @@ func NewResponder(
 	}
 }
 
+// Accepts reports whether msg can start a handshake with this server: a
+// sealed sealedMsg1 of a supported pattern whose size and MAC1 match the server's
+// key. Callers use it to drop junk before it costs a registration.
+func (r *Responder) Accepts(sealedMsg1 []byte) bool {
+	if len(sealedMsg1) == 0 {
+		return false
+	}
+	switch HandshakePattern(sealedMsg1[0]) {
+	case NoiseIK:
+		_, err := unsealMsg1(sealedMsg1, r.serverX25519PubKey, NoiseIK)
+		return err == nil
+	case NoiseIKnossPSK:
+		_, err := unsealMsg1(sealedMsg1, r.serverMLKEM1024PubKey, NoiseIKnossPSK)
+		return err == nil
+	default:
+		return false
+	}
+}
+
 // Respond is used to respond to client's handshake request.
 // On failure it closes the transport.
 func (r *Responder) Respond(

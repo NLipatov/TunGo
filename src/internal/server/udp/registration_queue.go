@@ -13,10 +13,13 @@ type registrationQueue struct {
 	data                []byte
 	registering, closed bool
 	assembler           fragment.Assembler
+	responder           responder
 }
 
-func newRegistrationQueue() *registrationQueue {
-	queue := &registrationQueue{}
+func newRegistrationQueue(r responder) *registrationQueue {
+	queue := &registrationQueue{
+		responder: r,
+	}
 	queue.cond = sync.NewCond(&queue.mu)
 	return queue
 }
@@ -33,11 +36,14 @@ func (q *registrationQueue) enqueue(pkt []byte) bool {
 		return false
 	}
 	if pkt[0] == fragment.Marker {
-		assembledPkt, done, err := q.assembler.Assemble(pkt[1:])
+		assembled, done, err := q.assembler.Assemble(pkt[1:])
 		if err != nil || !done {
 			return false
 		}
-		pkt = assembledPkt
+		if !q.responder.Accepts(assembled) {
+			return false
+		}
+		pkt = assembled
 	}
 	if len(q.data) > 0 {
 		// Drop new message if previous message was not yet processed.

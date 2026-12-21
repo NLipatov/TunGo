@@ -270,6 +270,8 @@ type blockingResponder struct {
 	ended   chan struct{}
 }
 
+func (*blockingResponder) Accepts([]byte) bool { return true }
+
 func (r *blockingResponder) Respond(_ context.Context, _ time.Duration, transport noise.ServerTransportCloser) (int, *noise.Handshake, error) {
 	if _, err := transport.ReadMessage(); err != nil {
 		return 0, nil, err

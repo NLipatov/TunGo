@@ -2,11 +2,25 @@ package udp
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"reflect"
 	"testing"
+	"time"
 
+	"tungo/internal/protocol/noise"
 	"tungo/internal/transport/fragment"
 )
+
+// acceptingResponder accepts every message as a msg1; queue tests check
+// queueing, not the handshake.
+type acceptingResponder struct{}
+
+func (acceptingResponder) Respond(context.Context, time.Duration, noise.ServerTransportCloser) (int, *noise.Handshake, error) {
+	return 0, nil, errors.New("queue tests run no handshake")
+}
+
+func (acceptingResponder) Accepts([]byte) bool { return true }
 
 // testHandshakeMessage returns n bytes that do not start with the fragment tag.
 func testHandshakeMessage(n int) []byte {
@@ -66,7 +80,7 @@ func TestRegistrationQueue_AssemblesFragmentsIntoOneMessage(t *testing.T) {
 		{"shuffled", []int{2, 0, 3, 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			q := newRegistrationQueue()
+			q := newRegistrationQueue(acceptingResponder{})
 			for _, i := range tc.order {
 				q.enqueue(datagrams[i])
 			}
@@ -88,7 +102,7 @@ func TestRegistrationQueue_AssemblesMsg1WithinIPv6Budget(t *testing.T) {
 		}
 	}
 
-	q := newRegistrationQueue()
+	q := newRegistrationQueue(acceptingResponder{})
 	for _, d := range datagrams {
 		q.enqueue(d)
 	}
@@ -100,7 +114,7 @@ func TestRegistrationQueue_AssemblesMsg1WithinIPv6Budget(t *testing.T) {
 // A retried handshake (after a cookie reply) sends a new message through the
 // same queue once the first one was read; both arrive whole.
 func TestRegistrationQueue_AssemblesConsecutiveMessages(t *testing.T) {
-	q := newRegistrationQueue()
+	q := newRegistrationQueue(acceptingResponder{})
 	first := testHandshakeMessage(1337)
 	second := testHandshakeMessage(1300)
 	for _, d := range taggedFragments(t, first, 1232) {
@@ -118,7 +132,7 @@ func TestRegistrationQueue_AssemblesConsecutiveMessages(t *testing.T) {
 }
 
 func TestRegistrationQueue_UnfinishedAssemblyQueuesNothing(t *testing.T) {
-	q := newRegistrationQueue()
+	q := newRegistrationQueue(acceptingResponder{})
 	datagrams := taggedFragments(t, testHandshakeMessage(1337), 1232)
 	q.enqueue(datagrams[0]) // the second fragment is lost
 
@@ -130,7 +144,7 @@ func TestRegistrationQueue_UnfinishedAssemblyQueuesNothing(t *testing.T) {
 // A closed queue stays in the eviction ring until its slot is reused, so Close
 // must release the fragments of an unfinished message.
 func TestRegistrationQueue_CloseReleasesUnfinishedFragments(t *testing.T) {
-	q := newRegistrationQueue()
+	q := newRegistrationQueue(acceptingResponder{})
 	datagrams := taggedFragments(t, testHandshakeMessage(1337), 400)
 	for _, d := range datagrams[:len(datagrams)-1] { // the last fragment never arrives
 		q.enqueue(d)
@@ -149,7 +163,7 @@ func TestRegistrationQueue_CloseReleasesUnfinishedFragments(t *testing.T) {
 // Malformed fragments and empty datagrams are dropped without taking the
 // message's place, and do not break the assembly in progress.
 func TestRegistrationQueue_JunkTakesNoSlot(t *testing.T) {
-	q := newRegistrationQueue()
+	q := newRegistrationQueue(acceptingResponder{})
 	msg := testHandshakeMessage(1337)
 	datagrams := taggedFragments(t, msg, 1232)
 
@@ -176,7 +190,7 @@ func TestRegistrationQueue_JunkTakesNoSlot(t *testing.T) {
 // Legacy IK clients send msg1 in one datagram starting with its pattern byte
 // (1); it is queued byte for byte.
 func TestRegistrationQueue_UntaggedDatagramQueuedAsIs(t *testing.T) {
-	q := newRegistrationQueue()
+	q := newRegistrationQueue(acceptingResponder{})
 	msg1 := append([]byte{1}, testHandshakeMessage(129)...)
 	q.enqueue(msg1)
 
@@ -187,7 +201,7 @@ func TestRegistrationQueue_UntaggedDatagramQueuedAsIs(t *testing.T) {
 
 // The queue must hold the largest message the assembler can produce.
 func TestRegistrationQueue_MaxSizeMessageFits(t *testing.T) {
-	q := newRegistrationQueue()
+	q := newRegistrationQueue(acceptingResponder{})
 	msg := testHandshakeMessage(fragment.MaxFragmentedMessageSize)
 	for _, d := range taggedFragments(t, msg, 1232) {
 		q.enqueue(d)

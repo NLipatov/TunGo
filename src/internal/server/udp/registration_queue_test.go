@@ -54,7 +54,7 @@ func TestRegistrationQueue_Table(t *testing.T) {
 			// reading: the read must return it without waiting for a signal.
 			name: "message_before_read_is_read_at_once",
 			fn: func(t *testing.T) {
-				q := newRegistrationQueue()
+				q := newRegistrationQueue(acceptingResponder{})
 				q.enqueue([]byte("hello"))
 
 				r := awaitRead(t, readAsync(q))
@@ -66,7 +66,7 @@ func TestRegistrationQueue_Table(t *testing.T) {
 		{
 			name: "read_blocks_until_enqueue",
 			fn: func(t *testing.T) {
-				q := newRegistrationQueue()
+				q := newRegistrationQueue(acceptingResponder{})
 				result := readAsync(q)
 
 				select {
@@ -85,7 +85,7 @@ func TestRegistrationQueue_Table(t *testing.T) {
 		{
 			name: "close_unblocks_reader_with_eof",
 			fn: func(t *testing.T) {
-				q := newRegistrationQueue()
+				q := newRegistrationQueue(acceptingResponder{})
 				result := readAsync(q)
 				time.Sleep(20 * time.Millisecond)
 				q.Close()
@@ -98,7 +98,7 @@ func TestRegistrationQueue_Table(t *testing.T) {
 		{
 			name: "message_arriving_while_one_waits_is_dropped",
 			fn: func(t *testing.T) {
-				q := newRegistrationQueue()
+				q := newRegistrationQueue(acceptingResponder{})
 				q.enqueue([]byte("first"))
 				q.enqueue([]byte("second")) // dropped
 
@@ -115,7 +115,7 @@ func TestRegistrationQueue_Table(t *testing.T) {
 			// A cookie retry arrives after the first message was read.
 			name: "read_frees_place_for_next_message",
 			fn: func(t *testing.T) {
-				q := newRegistrationQueue()
+				q := newRegistrationQueue(acceptingResponder{})
 				q.enqueue([]byte("first"))
 				awaitRead(t, readAsync(q))
 				q.enqueue([]byte("retry"))
@@ -131,7 +131,7 @@ func TestRegistrationQueue_Table(t *testing.T) {
 			// unfinished fragments, holds no message buffer.
 			name: "registration_without_message_holds_no_buffer",
 			fn: func(t *testing.T) {
-				q := newRegistrationQueue()
+				q := newRegistrationQueue(acceptingResponder{})
 				datagrams := taggedFragments(t, testHandshakeMessage(1337), 1232)
 				q.enqueue(datagrams[0]) // the second fragment never arrives
 
@@ -143,7 +143,7 @@ func TestRegistrationQueue_Table(t *testing.T) {
 		{
 			name: "message_too_large_is_dropped_without_allocation",
 			fn: func(t *testing.T) {
-				q := newRegistrationQueue()
+				q := newRegistrationQueue(acceptingResponder{})
 				q.enqueue(testHandshakeMessage(fragment.MaxFragmentedMessageSize + 1))
 
 				if hasMessage(q) {
@@ -158,7 +158,7 @@ func TestRegistrationQueue_Table(t *testing.T) {
 			// The buffer is sized by the message, not by the maximum.
 			name: "buffer_fits_the_message",
 			fn: func(t *testing.T) {
-				q := newRegistrationQueue()
+				q := newRegistrationQueue(acceptingResponder{})
 				msg := testHandshakeMessage(1337)
 				q.enqueue(msg)
 
@@ -173,7 +173,7 @@ func TestRegistrationQueue_Table(t *testing.T) {
 			// handshake still holds.
 			name: "next_message_does_not_overwrite_a_returned_one",
 			fn: func(t *testing.T) {
-				q := newRegistrationQueue()
+				q := newRegistrationQueue(acceptingResponder{})
 				first := testHandshakeMessage(1337)
 				q.enqueue(first)
 				r := awaitRead(t, readAsync(q))
@@ -197,7 +197,7 @@ func TestRegistrationQueue_Table(t *testing.T) {
 			// starts one registration per queue.
 			name: "enqueue_reports_only_the_first_whole_message",
 			fn: func(t *testing.T) {
-				q := newRegistrationQueue()
+				q := newRegistrationQueue(acceptingResponder{})
 				datagrams := taggedFragments(t, testHandshakeMessage(1337), 400)
 				for i, d := range datagrams[:len(datagrams)-1] {
 					if q.enqueue(d) {
@@ -219,7 +219,7 @@ func TestRegistrationQueue_Table(t *testing.T) {
 		{
 			name: "close_drops_waiting_message",
 			fn: func(t *testing.T) {
-				q := newRegistrationQueue()
+				q := newRegistrationQueue(acceptingResponder{})
 				q.enqueue([]byte("x"))
 				q.Close()
 
@@ -231,7 +231,7 @@ func TestRegistrationQueue_Table(t *testing.T) {
 		{
 			name: "close_multiple_times_is_safe",
 			fn: func(t *testing.T) {
-				q := newRegistrationQueue()
+				q := newRegistrationQueue(acceptingResponder{})
 				q.Close()
 				q.Close()
 				q.Close()
@@ -240,7 +240,7 @@ func TestRegistrationQueue_Table(t *testing.T) {
 		{
 			name: "enqueue_after_close_is_ignored",
 			fn: func(t *testing.T) {
-				q := newRegistrationQueue()
+				q := newRegistrationQueue(acceptingResponder{})
 				q.Close()
 				q.enqueue([]byte("x"))
 
@@ -254,7 +254,7 @@ func TestRegistrationQueue_Table(t *testing.T) {
 			// every reader returns, with a message or EOF.
 			name: "concurrent_readers_writers_and_close",
 			fn: func(t *testing.T) {
-				q := newRegistrationQueue()
+				q := newRegistrationQueue(acceptingResponder{})
 				var readers, writers sync.WaitGroup
 				for range 5 {
 					readers.Go(func() { _, _ = q.ReadMessage() })

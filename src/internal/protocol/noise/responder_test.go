@@ -249,3 +249,51 @@ func TestResponder_InterruptedHandshake_ClosesTransport(t *testing.T) {
 		})
 	}
 }
+
+// sentMsg1 returns the sealed msg1 a client sends; the client gets no reply.
+func sentMsg1(t *testing.T, client *Handshake) []byte {
+	t.Helper()
+	tr := &queueTransport{}
+	_ = client.ClientSideHandshake(tr)
+	if len(tr.writes) == 0 {
+		t.Fatal("the client sent no msg1")
+	}
+	return tr.writes[0]
+}
+
+func TestResponder_Accepts(t *testing.T) {
+	keys := newTestServerKeys(t)
+	other := newTestServerKeys(t)
+	responder := newTestResponder(t, keys, NewLoadMonitor(DefaultLoadThreshold))
+
+	kemMsg1 := sentMsg1(t, newTestKEMClient(t).handshake(keys))
+	ikClient, err := ikCipherSuite.GenerateKeypair(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ikMsg1 := newClientMsg1WithVersion(t, ikClient.Private, ikClient.Public, keys.x25519.Public)
+	relabeled := bytes.Clone(ikMsg1)
+	relabeled[0] = byte(NoiseIKnossPSK)
+
+	for _, tt := range []struct {
+		name string
+		msg  []byte
+		want bool
+	}{
+		{"IKnoss+psk2 msg1 for this server", kemMsg1, true},
+		{"legacy IK msg1 for this server", ikMsg1, true},
+		{"IKnoss+psk2 msg1 for another server", sentMsg1(t, newTestKEMClient(t).handshake(other)), false},
+		{"legacy IK msg1 for another server", newClientMsg1WithVersion(t, ikClient.Private, ikClient.Public, other.x25519.Public), false},
+		{"IK msg1 relabeled as IKnoss+psk2", relabeled, false},
+		{"truncated msg1", kemMsg1[:len(kemMsg1)/2], false},
+		{"unknown pattern", append([]byte{0xFF}, kemMsg1[1:]...), false},
+		{"pattern byte only", kemMsg1[:1], false},
+		{"empty", nil, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := responder.Accepts(tt.msg); got != tt.want {
+				t.Fatalf("Accepts() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}

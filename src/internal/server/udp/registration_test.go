@@ -53,6 +53,8 @@ type udpRegResponder struct {
 	err       error
 }
 
+func (*udpRegResponder) Accepts([]byte) bool { return true }
+
 func (r *udpRegResponder) Respond(_ context.Context, _ time.Duration, transport noise.ServerTransportCloser) (int, *noise.Handshake, error) {
 	clientID, h, err := r.respond(transport)
 	if err != nil {
@@ -690,6 +692,13 @@ func TestGetOrCreateRegistration_SecondCallReusesRegistration(t *testing.T) {
 type recordingResponder struct {
 	calls    atomic.Int32
 	messages chan []byte
+	rejects  bool         // Accepts rejects every message when set
+	screened atomic.Int32 // messages passed to Accepts
+}
+
+func (r *recordingResponder) Accepts([]byte) bool {
+	r.screened.Add(1)
+	return !r.rejects
 }
 
 func newRecordingResponder() *recordingResponder {
@@ -770,4 +779,134 @@ func TestEnqueuePacket_RetryDoesNotStartAnotherRegistration(t *testing.T) {
 	if got := responder.calls.Load(); got != 1 {
 		t.Fatalf("registrations started = %d, want 1", got)
 	}
+}
+
+// A whole datagram the responder does not accept is dropped before it costs a
+// registration: no table entry, no context, no goroutine.
+func TestEnqueuePacket_RejectedWholeDatagramCreatesNoRegistration(t *testing.T) {
+	responder := newRecordingResponder()
+	responder.rejects = true
+	r, key := newRecordingRegistrar(t, responder)
+
+	r.enqueuePacket(key, []byte{byte(noise.NoiseIK), 1, 2, 3})
+
+	if got := registrationCount(r); got != 0 {
+		t.Fatalf("registrations = %d, want 0", got)
+	}
+	if responder.screened.Load() != 1 || responder.calls.Load() != 0 {
+		t.Fatalf("screened %d messages, started %d registrations; want 1 and 0", responder.screened.Load(), responder.calls.Load())
+	}
+}
+
+// A fragment cannot be screened before assembly: it reaches its registration,
+// and only the assembled message is screened.
+func TestEnqueuePacket_ScreensFragmentsOnlyOnceAssembled(t *testing.T) {
+	responder := newRecordingResponder()
+	r, key := newRecordingRegistrar(t, responder)
+	datagrams := taggedFragments(t, testHandshakeMessage(1337), 400)
+
+	for _, d := range datagrams[:len(datagrams)-1] {
+		r.enqueuePacket(key, d)
+	}
+	if registrationCount(r) != 1 || responder.screened.Load() != 0 {
+		t.Fatalf("registrations = %d, screened = %d; want fragments queued unscreened", registrationCount(r), responder.screened.Load())
+	}
+
+	r.enqueuePacket(key, datagrams[len(datagrams)-1])
+	responder.nextMessage(t)
+	if responder.screened.Load() != 1 {
+		t.Fatalf("screened = %d, want the assembled message once", responder.screened.Load())
+	}
+}
+
+// An assembled message the responder does not accept starts no registration
+// goroutine.
+func TestEnqueuePacket_RejectedAssembledMessageStartsNoRegistration(t *testing.T) {
+	responder := newRecordingResponder()
+	responder.rejects = true
+	r, key := newRecordingRegistrar(t, responder)
+
+	for _, d := range taggedFragments(t, testHandshakeMessage(1337), 400) {
+		r.enqueuePacket(key, d)
+	}
+
+	time.Sleep(20 * time.Millisecond)
+	if got := responder.calls.Load(); got != 0 {
+		t.Fatalf("registrations started = %d, want 0", got)
+	}
+	if responder.screened.Load() != 1 {
+		t.Fatalf("screened = %d, want the assembled message once", responder.screened.Load())
+	}
+}
+
+// datagramRecorder keeps every Write as one datagram, as a UDP socket sends.
+type datagramRecorder struct{ datagrams [][]byte }
+
+func (d *datagramRecorder) Write(p []byte) (int, error) {
+	d.datagrams = append(d.datagrams, bytes.Clone(p))
+	return len(p), nil
+}
+
+func (*datagramRecorder) Read([]byte) (int, error) { return 0, io.EOF }
+
+// A real ML-KEM client's msg1 is too large for one datagram: its fragments
+// pass the screen, the assembled msg1 passes it, and the real responder
+// registers the client.
+func TestEnqueuePacket_RegistersFragmentedMLKEMClientThroughRealResponder(t *testing.T) {
+	serverMLKEM, err := noiselib.MLKEM1024.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverX25519, err := noiselib.DH25519.GenerateKeypair(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientMLKEM, err := noiselib.MLKEM1024.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	psk := make([]byte, protocol.PresharedKeyLength)
+	if _, err := rand.Read(psk); err != nil {
+		t.Fatal(err)
+	}
+	cookies, err := noise.NewCookieManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const budget = 1232
+	responder := noise.NewResponder(
+		serverMLKEM.Public, serverMLKEM.Private, serverX25519.Public, serverX25519.Private,
+		udpRegPeers{string(clientMLKEM.Public): {
+			MLKEMPublicKey: clientMLKEM.Public, PresharedKey: psk, Enabled: true, ClientID: 1,
+		}},
+		cookies, noise.NewLoadMonitor(noise.DefaultLoadThreshold),
+		func(w io.Writer) io.Writer { return fragment.NewWriter(w, budget) },
+	)
+
+	// The client sends msg1; its reply never comes, which ends the client side.
+	sent := &datagramRecorder{}
+	client := noise.NewHandshakeClient(clientMLKEM.Public, clientMLKEM.Private, psk, serverMLKEM.Public)
+	_ = client.ClientSideHandshake(fragment.NewMessageReadWriter(sent, sent, budget))
+	if len(sent.datagrams) < 2 {
+		t.Fatalf("msg1 went out in %d datagrams, want fragments", len(sent.datagrams))
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	listener, key := registrationTestSockets(t)
+	repo := session.NewRepository()
+	cf := &udpRegCryptoFactory{
+		crypto: udpRegCrypto{},
+		ctrl:   rekey.NewStateMachine(udpRegEpochManager{}, []byte("c2s"), []byte("s2c")),
+	}
+	r := newRegistrar(ctx, listener, repo, responder, cf.FromHandshake, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
+
+	for _, d := range sent.datagrams {
+		r.enqueuePacket(key, d)
+	}
+
+	waitFor(t, "the client to be registered", func() bool {
+		_, found := repo.GetByRouteID(0)
+		return found
+	})
 }

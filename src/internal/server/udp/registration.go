@@ -14,11 +14,13 @@ import (
 	"tungo/internal/protocol/noise"
 	"tungo/internal/protocol/rekey"
 	"tungo/internal/server/session"
+	"tungo/internal/transport/fragment"
 	transport "tungo/internal/transport/udp"
 )
 
 type responder interface {
 	Respond(ctx context.Context, budget time.Duration, transport noise.ServerTransportCloser) (int, *noise.Handshake, error)
+	Accepts(sealedMsg1 []byte) bool
 }
 
 type rekeyHandshake interface {
@@ -111,6 +113,10 @@ func (r *registrar) closeAll() {
 }
 
 func (r *registrar) enqueuePacket(key registrationKey, packet []byte) {
+	if len(packet) > 0 && packet[0] != fragment.Marker &&
+		!r.responder.Accepts(packet) {
+		return
+	}
 	registration := r.getOrCreateRegistration(key)
 	if registration.queue.enqueue(packet) {
 		go r.registerClient(key, registration)
@@ -125,7 +131,7 @@ func (r *registrar) getOrCreateRegistration(key registrationKey) registration {
 	}
 	ctx, cancel := context.WithTimeout(r.ctx, settings.HandshakeTimeBudget)
 	reg := registration{
-		queue:  newRegistrationQueue(),
+		queue:  newRegistrationQueue(r.responder),
 		ctx:    ctx,
 		cancel: cancel,
 	}
