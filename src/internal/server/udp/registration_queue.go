@@ -74,5 +74,6 @@ func (q *registrationQueue) Close() {
 	}
 	q.closed = true
 	q.data = nil
+	q.assembler = fragment.Assembler{}
 	q.cond.Broadcast()
 }

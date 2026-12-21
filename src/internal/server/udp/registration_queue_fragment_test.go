@@ -2,6 +2,7 @@ package udp
 
 import (
 	"bytes"
+	"reflect"
 	"testing"
 
 	"tungo/internal/transport/fragment"
@@ -124,6 +125,25 @@ func TestRegistrationQueue_UnfinishedAssemblyQueuesNothing(t *testing.T) {
 
 	if hasMessage(q) {
 		t.Fatal("an unfinished assembly must queue nothing")
+	}
+}
+
+// A closed queue stays in the eviction ring until its slot is reused, so Close
+// must release the fragments of an unfinished message.
+func TestRegistrationQueue_CloseReleasesUnfinishedFragments(t *testing.T) {
+	q := newRegistrationQueue()
+	datagrams := taggedFragments(t, testHandshakeMessage(1337), 400)
+	for _, d := range datagrams[:len(datagrams)-1] { // the last fragment never arrives
+		q.enqueue(d)
+	}
+	if reflect.ValueOf(q.assembler).IsZero() {
+		t.Fatal("the assembler must hold the fragments that arrived")
+	}
+
+	q.Close()
+
+	if !reflect.ValueOf(q.assembler).IsZero() {
+		t.Fatal("Close must release the fragments of an unfinished message")
 	}
 }
 
