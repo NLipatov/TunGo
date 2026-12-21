@@ -31,11 +31,18 @@ func taggedFragments(t *testing.T, msg []byte, maxDatagramSize int) [][]byte {
 	return datagrams
 }
 
-// readQueued reads one queued message; the queue must not be empty, so the
-// read never blocks.
+// hasMessage reports whether a message waits in q.
+func hasMessage(q *registrationQueue) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.data) > 0
+}
+
+// readQueued reads the waiting message; a message must wait, so the read
+// never blocks.
 func readQueued(t *testing.T, q *registrationQueue) []byte {
 	t.Helper()
-	if q.count == 0 {
+	if !hasMessage(q) {
 		t.Fatal("queue is empty, want a message")
 	}
 	dst := make([]byte, fragment.MaxFragmentedMessageSize)
@@ -59,12 +66,9 @@ func TestRegistrationQueue_AssemblesFragmentsIntoOneMessage(t *testing.T) {
 		{"shuffled", []int{2, 0, 3, 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			q := newRegistrationQueue(registrationQueueCapacity)
+			q := newRegistrationQueue()
 			for _, i := range tc.order {
 				q.enqueue(datagrams[i])
-			}
-			if q.count != 1 {
-				t.Fatalf("queued %d messages, want 1", q.count)
 			}
 			if got := readQueued(t, q); !bytes.Equal(got, msg) {
 				t.Fatal("queued message differs from the sent one")
@@ -84,7 +88,7 @@ func TestRegistrationQueue_AssemblesMsg1WithinIPv6Budget(t *testing.T) {
 		}
 	}
 
-	q := newRegistrationQueue(registrationQueueCapacity)
+	q := newRegistrationQueue()
 	for _, d := range datagrams {
 		q.enqueue(d)
 	}
@@ -93,20 +97,20 @@ func TestRegistrationQueue_AssemblesMsg1WithinIPv6Budget(t *testing.T) {
 	}
 }
 
-// A retried handshake (e.g. after a cookie reply) sends a new message through
-// the same queue; both arrive whole.
+// A retried handshake (after a cookie reply) sends a new message through the
+// same queue once the first one was read; both arrive whole.
 func TestRegistrationQueue_AssemblesConsecutiveMessages(t *testing.T) {
-	q := newRegistrationQueue(registrationQueueCapacity)
+	q := newRegistrationQueue()
 	first := testHandshakeMessage(1337)
 	second := testHandshakeMessage(1300)
 	for _, d := range taggedFragments(t, first, 1232) {
 		q.enqueue(d)
 	}
-	for _, d := range taggedFragments(t, second, 1232) {
-		q.enqueue(d)
-	}
 	if got := readQueued(t, q); !bytes.Equal(got, first) {
 		t.Fatal("first message differs")
+	}
+	for _, d := range taggedFragments(t, second, 1232) {
+		q.enqueue(d)
 	}
 	if got := readQueued(t, q); !bytes.Equal(got, second) {
 		t.Fatal("second message differs")
@@ -114,19 +118,19 @@ func TestRegistrationQueue_AssemblesConsecutiveMessages(t *testing.T) {
 }
 
 func TestRegistrationQueue_UnfinishedAssemblyQueuesNothing(t *testing.T) {
-	q := newRegistrationQueue(registrationQueueCapacity)
+	q := newRegistrationQueue()
 	datagrams := taggedFragments(t, testHandshakeMessage(1337), 1232)
 	q.enqueue(datagrams[0]) // the second fragment is lost
 
-	if q.count != 0 {
-		t.Fatalf("queued %d messages for an unfinished assembly, want 0", q.count)
+	if hasMessage(q) {
+		t.Fatal("an unfinished assembly must queue nothing")
 	}
 }
 
-// Malformed fragments and empty datagrams are dropped without taking a slot,
-// and do not break the assembly in progress.
+// Malformed fragments and empty datagrams are dropped without taking the
+// message's place, and do not break the assembly in progress.
 func TestRegistrationQueue_JunkTakesNoSlot(t *testing.T) {
-	q := newRegistrationQueue(1)
+	q := newRegistrationQueue()
 	msg := testHandshakeMessage(1337)
 	datagrams := taggedFragments(t, msg, 1232)
 
@@ -139,8 +143,8 @@ func TestRegistrationQueue_JunkTakesNoSlot(t *testing.T) {
 		{fragment.Marker, 9, 5, 2, 'x'}, // cur >= total
 	} {
 		q.enqueue(junk)
-		if q.count != 0 {
-			t.Fatalf("junk %x took a slot", junk)
+		if hasMessage(q) {
+			t.Fatalf("junk %x was queued", junk)
 		}
 	}
 	q.enqueue(datagrams[1])
@@ -153,7 +157,7 @@ func TestRegistrationQueue_JunkTakesNoSlot(t *testing.T) {
 // Legacy IK clients send msg1 in one datagram starting with its pattern byte
 // (1); it is queued byte for byte.
 func TestRegistrationQueue_UntaggedDatagramQueuedAsIs(t *testing.T) {
-	q := newRegistrationQueue(registrationQueueCapacity)
+	q := newRegistrationQueue()
 	msg1 := append([]byte{1}, testHandshakeMessage(129)...)
 	q.enqueue(msg1)
 
@@ -162,10 +166,10 @@ func TestRegistrationQueue_UntaggedDatagramQueuedAsIs(t *testing.T) {
 	}
 }
 
-// The slot must hold the largest message the assembler can produce.
-func TestRegistrationQueue_MaxSizeMessageFitsSlot(t *testing.T) {
-	q := newRegistrationQueue(registrationQueueCapacity)
-	msg := testHandshakeMessage(fragment.FragmentHeaderSize)
+// The queue must hold the largest message the assembler can produce.
+func TestRegistrationQueue_MaxSizeMessageFits(t *testing.T) {
+	q := newRegistrationQueue()
+	msg := testHandshakeMessage(fragment.MaxFragmentedMessageSize)
 	for _, d := range taggedFragments(t, msg, 1232) {
 		q.enqueue(d)
 	}

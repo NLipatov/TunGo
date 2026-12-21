@@ -1,11 +1,40 @@
 package udp
 
 import (
+	"errors"
 	"io"
 	"sync"
 	"testing"
 	"time"
+
+	"tungo/internal/transport/fragment"
 )
+
+// readAsync reads from q on its own goroutine.
+func readAsync(q *registrationQueue, dst []byte) <-chan readResult {
+	result := make(chan readResult, 1)
+	go func() {
+		n, err := q.ReadInto(dst)
+		result <- readResult{data: dst[:n], err: err}
+	}()
+	return result
+}
+
+type readResult struct {
+	data []byte
+	err  error
+}
+
+func awaitRead(t *testing.T, result <-chan readResult) readResult {
+	t.Helper()
+	select {
+	case r := <-result:
+		return r
+	case <-time.After(time.Second):
+		t.Fatal("ReadInto did not return")
+		return readResult{}
+	}
+}
 
 func TestRegistrationQueue_Table(t *testing.T) {
 	tests := []struct {
@@ -13,150 +42,128 @@ func TestRegistrationQueue_Table(t *testing.T) {
 		fn   func(t *testing.T)
 	}{
 		{
-			name: "enqueue_and_read_single_packet",
+			// The first message usually arrives before registration starts
+			// reading: the read must return it without waiting for a signal.
+			name: "message_before_read_is_read_at_once",
 			fn: func(t *testing.T) {
-				// Ensures that a basic enqueue->read works in concurrent mode.
-				q := newRegistrationQueue(2)
-				data := []byte("hello")
-				dst := make([]byte, 16)
+				q := newRegistrationQueue()
+				q.enqueue([]byte("hello"))
 
-				go func() {
-					time.Sleep(10 * time.Millisecond)
-					q.enqueue(data)
-				}()
-
-				n, err := q.ReadInto(dst)
-				if err != nil {
-					t.Fatalf("unexpected error: %v", err)
-				}
-				if n != len(data) {
-					t.Fatalf("unexpected length: got %d want %d", n, len(data))
-				}
-				if string(dst[:n]) != string(data) {
-					t.Fatalf("unexpected data: %q", string(dst[:n]))
+				r := awaitRead(t, readAsync(q, make([]byte, 16)))
+				if r.err != nil || string(r.data) != "hello" {
+					t.Fatalf("ReadInto = (%q, %v), want hello", r.data, r.err)
 				}
 			},
 		},
 		{
 			name: "read_blocks_until_enqueue",
 			fn: func(t *testing.T) {
-				// Confirms Wait() blocks until enqueue happens.
-				q := newRegistrationQueue(1)
-				dst := make([]byte, 8)
-
-				done := make(chan struct{})
-
-				go func() {
-					n, err := q.ReadInto(dst)
-					if err != nil {
-						t.Errorf("unexpected error: %v", err)
-					}
-					if n != 3 || string(dst[:n]) != "one" {
-						t.Errorf("bad data: %q", string(dst[:n]))
-					}
-					close(done)
-				}()
-
-				time.Sleep(20 * time.Millisecond)
-				q.enqueue([]byte("one"))
+				q := newRegistrationQueue()
+				result := readAsync(q, make([]byte, 8))
 
 				select {
-				case <-done:
-				case <-time.After(time.Second):
-					t.Fatal("read did not unblock")
+				case r := <-result:
+					t.Fatalf("ReadInto returned (%q, %v) before a message arrived", r.data, r.err)
+				case <-time.After(20 * time.Millisecond):
+				}
+				q.enqueue([]byte("one"))
+
+				r := awaitRead(t, result)
+				if r.err != nil || string(r.data) != "one" {
+					t.Fatalf("ReadInto = (%q, %v), want one", r.data, r.err)
 				}
 			},
 		},
 		{
 			name: "close_unblocks_reader_with_eof",
 			fn: func(t *testing.T) {
-				// Confirms that Close() wakes goroutine with EOF.
-				q := newRegistrationQueue(1)
-				dst := make([]byte, 4)
-
-				done := make(chan struct{})
-
-				go func() {
-					_, err := q.ReadInto(dst)
-					if err != io.EOF {
-						t.Errorf("expected EOF, got: %v", err)
-					}
-					close(done)
-				}()
-
+				q := newRegistrationQueue()
+				result := readAsync(q, make([]byte, 4))
 				time.Sleep(20 * time.Millisecond)
 				q.Close()
 
-				select {
-				case <-done:
-				case <-time.After(time.Second):
-					t.Fatal("reader not unblocked on close")
+				if r := awaitRead(t, result); !errors.Is(r.err, io.EOF) {
+					t.Fatalf("ReadInto error = %v, want EOF", r.err)
 				}
 			},
 		},
 		{
-			name: "queue_full_drops_packets",
+			name: "message_arriving_while_one_waits_is_dropped",
 			fn: func(t *testing.T) {
-				q := newRegistrationQueue(1)
+				q := newRegistrationQueue()
 				q.enqueue([]byte("first"))
-				q.enqueue([]byte("second")) // should be dropped
+				q.enqueue([]byte("second")) // dropped
 
-				dst := make([]byte, 16)
-				n, err := q.ReadInto(dst)
-				if err != nil {
-					t.Fatalf("unexpected error: %v", err)
+				r := awaitRead(t, readAsync(q, make([]byte, 16)))
+				if r.err != nil || string(r.data) != "first" {
+					t.Fatalf("ReadInto = (%q, %v), want first", r.data, r.err)
 				}
-				if string(dst[:n]) != "first" {
-					t.Errorf("unexpected data: %q", string(dst[:n]))
-				}
-
-				// No second packet expected.
-				done := make(chan struct{})
-				go func() {
-					_, err := q.ReadInto(dst)
-					if err != io.EOF {
-						t.Errorf("expected EOF, got %v", err)
-					}
-					close(done)
-				}()
-				q.Close()
-				<-done
-			},
-		},
-		{
-			name: "packet_too_large_is_dropped",
-			fn: func(t *testing.T) {
-				q := newRegistrationQueue(1)
-				big := make([]byte, len(q.queue[0].buffer)+1)
-
-				q.enqueue(big) // drop
-				q.enqueue([]byte("ok"))
-
-				dst := make([]byte, 16)
-				n, _ := q.ReadInto(dst)
-
-				if string(dst[:n]) != "ok" {
-					t.Errorf("bad packet: %q", string(dst[:n]))
+				if hasMessage(q) {
+					t.Fatal("the dropped message must not wait after the first is read")
 				}
 			},
 		},
 		{
-			name: "read_into_short_buffer_returns_error",
+			// A cookie retry arrives after the first message was read.
+			name: "read_frees_place_for_next_message",
 			fn: func(t *testing.T) {
-				q := newRegistrationQueue(1)
+				q := newRegistrationQueue()
+				q.enqueue([]byte("first"))
+				awaitRead(t, readAsync(q, make([]byte, 16)))
+				q.enqueue([]byte("retry"))
+
+				r := awaitRead(t, readAsync(q, make([]byte, 16)))
+				if r.err != nil || string(r.data) != "retry" {
+					t.Fatalf("ReadInto = (%q, %v), want retry", r.data, r.err)
+				}
+			},
+		},
+		{
+			name: "message_too_large_is_dropped",
+			fn: func(t *testing.T) {
+				q := newRegistrationQueue()
+				q.enqueue(testHandshakeMessage(fragment.MaxFragmentedMessageSize + 1))
+				if hasMessage(q) {
+					t.Fatal("a message above MaxFragmentedMessageSize must be dropped")
+				}
+				if got := cap(q.data); got != fragment.MaxFragmentedMessageSize {
+					t.Fatalf("buffer capacity = %d, want %d: a large message must not grow it", got, fragment.MaxFragmentedMessageSize)
+				}
+			},
+		},
+		{
+			// A short buffer gets an error and the message stays for a read
+			// with a buffer that fits it.
+			name: "short_buffer_keeps_message",
+			fn: func(t *testing.T) {
+				q := newRegistrationQueue()
 				q.enqueue([]byte("hello"))
 
-				dst := make([]byte, 2) // too small
-				_, err := q.ReadInto(dst)
-				if err != io.ErrShortBuffer {
-					t.Fatalf("expected ErrShortBuffer, got %v", err)
+				if _, err := q.ReadInto(make([]byte, 2)); !errors.Is(err, io.ErrShortBuffer) {
+					t.Fatalf("ReadInto error = %v, want %v", err, io.ErrShortBuffer)
+				}
+				r := awaitRead(t, readAsync(q, make([]byte, 16)))
+				if r.err != nil || string(r.data) != "hello" {
+					t.Fatalf("ReadInto = (%q, %v), want hello", r.data, r.err)
+				}
+			},
+		},
+		{
+			name: "close_drops_waiting_message",
+			fn: func(t *testing.T) {
+				q := newRegistrationQueue()
+				q.enqueue([]byte("x"))
+				q.Close()
+
+				if _, err := q.ReadInto(make([]byte, 4)); !errors.Is(err, io.EOF) {
+					t.Fatalf("ReadInto error = %v, want EOF", err)
 				}
 			},
 		},
 		{
 			name: "close_multiple_times_is_safe",
 			fn: func(t *testing.T) {
-				q := newRegistrationQueue(1)
+				q := newRegistrationQueue()
 				q.Close()
 				q.Close()
 				q.Close()
@@ -165,48 +172,39 @@ func TestRegistrationQueue_Table(t *testing.T) {
 		{
 			name: "enqueue_after_close_is_ignored",
 			fn: func(t *testing.T) {
-				q := newRegistrationQueue(1)
+				q := newRegistrationQueue()
 				q.Close()
 				q.enqueue([]byte("x"))
 
-				dst := make([]byte, 4)
-
-				_, err := q.ReadInto(dst)
-				if err != io.EOF {
-					t.Fatalf("expected EOF, got %v", err)
+				if _, err := q.ReadInto(make([]byte, 4)); !errors.Is(err, io.EOF) {
+					t.Fatalf("ReadInto error = %v, want EOF", err)
 				}
 			},
 		},
 		{
-			name: "multiple_concurrent_readers_and_writers",
+			// Concurrent writers, readers and Close for the race detector:
+			// every reader returns, with a message or EOF.
+			name: "concurrent_readers_writers_and_close",
 			fn: func(t *testing.T) {
-				// Stress test concurrency correctness.
-				q := newRegistrationQueue(8)
-				dst := make([]byte, 8)
-
-				var wg sync.WaitGroup
-
-				// Writers
-				for i := 0; i < 5; i++ {
-					wg.Add(1)
-					go func(i int) {
-						defer wg.Done()
-						// 0x10+i: whole packets, never the fragment tag.
-						q.enqueue([]byte{byte(0x10 + i)})
-					}(i)
+				q := newRegistrationQueue()
+				var readers, writers sync.WaitGroup
+				for range 5 {
+					readers.Go(func() { _, _ = q.ReadInto(make([]byte, 8)) })
 				}
-
-				// Readers
-				for i := 0; i < 5; i++ {
-					wg.Add(1)
-					go func() {
-						defer wg.Done()
-						_, _ = q.ReadInto(dst)
-					}()
+				for i := range 5 {
+					// 0x10+i: whole packets, never the fragment tag.
+					writers.Go(func() { q.enqueue([]byte{byte(0x10 + i)}) })
 				}
-
-				wg.Wait()
+				writers.Wait()
 				q.Close()
+
+				done := make(chan struct{})
+				go func() { readers.Wait(); close(done) }()
+				select {
+				case <-done:
+				case <-time.After(time.Second):
+					t.Fatal("a reader did not return after Close")
+				}
 			},
 		},
 	}

@@ -37,7 +37,6 @@ type epochController interface {
 type newCrypto func(chacha20.KeyMaterial, bool) (chacha20.Crypto, epochController, error)
 
 const (
-	registrationQueueCapacity = 2
 	// maxConcurrentRegistrations limits the number of simultaneous handshakes
 	// to prevent memory exhaustion from spoofed source addresses.
 	maxConcurrentRegistrations = 2000
@@ -118,7 +117,7 @@ func (r *registrar) getOrCreateRegistrationQueue(key registrationKey) (*registra
 	if q, ok := r.registrations[key]; ok {
 		return q, false
 	}
-	q := newRegistrationQueue(registrationQueueCapacity)
+	q := newRegistrationQueue()
 	r.registrations[key] = q
 	if r.ringBuffer[r.ringBufferCur] != nil {
 		r.ringBuffer[r.ringBufferCur].Close()
