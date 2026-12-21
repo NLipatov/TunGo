@@ -6,6 +6,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 
 	"tungo/internal/transport/fragment"
 )
@@ -18,6 +19,20 @@ func readAsync(q *registrationQueue, dst []byte) <-chan readResult {
 		result <- readResult{data: dst[:n], err: err}
 	}()
 	return result
+}
+
+// messageBufferCap returns the capacity of q's message buffer.
+func messageBufferCap(q *registrationQueue) int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return cap(q.data)
+}
+
+// messageBuffer returns the array behind q's message buffer.
+func messageBuffer(q *registrationQueue) *byte {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return unsafe.SliceData(q.data)
 }
 
 type readResult struct {
@@ -119,15 +134,59 @@ func TestRegistrationQueue_Table(t *testing.T) {
 			},
 		},
 		{
-			name: "message_too_large_is_dropped",
+			// A registration that got no whole message, such as one held by
+			// unfinished fragments, holds no message buffer.
+			name: "registration_without_message_holds_no_buffer",
+			fn: func(t *testing.T) {
+				q := newRegistrationQueue()
+				datagrams := taggedFragments(t, testHandshakeMessage(1337), 1232)
+				q.enqueue(datagrams[0]) // the second fragment never arrives
+
+				if got := messageBufferCap(q); got != 0 {
+					t.Fatalf("buffer capacity = %d, want 0", got)
+				}
+			},
+		},
+		{
+			name: "message_too_large_is_dropped_without_allocation",
 			fn: func(t *testing.T) {
 				q := newRegistrationQueue()
 				q.enqueue(testHandshakeMessage(fragment.MaxFragmentedMessageSize + 1))
+
 				if hasMessage(q) {
 					t.Fatal("a message above MaxFragmentedMessageSize must be dropped")
 				}
-				if got := cap(q.data); got != fragment.MaxFragmentedMessageSize {
-					t.Fatalf("buffer capacity = %d, want %d: a large message must not grow it", got, fragment.MaxFragmentedMessageSize)
+				if got := messageBufferCap(q); got != 0 {
+					t.Fatalf("buffer capacity = %d, want 0: a dropped message must not allocate", got)
+				}
+			},
+		},
+		{
+			// The buffer is sized by the message, not by the maximum.
+			name: "buffer_fits_the_message",
+			fn: func(t *testing.T) {
+				q := newRegistrationQueue()
+				msg := testHandshakeMessage(1337)
+				q.enqueue(msg)
+
+				if got := messageBufferCap(q); got < len(msg) || got >= fragment.MaxFragmentedMessageSize {
+					t.Fatalf("buffer capacity = %d, want the message size %d up to its size class", got, len(msg))
+				}
+			},
+		},
+		{
+			// A cookie retry has the size of the first message and reuses its
+			// buffer: a registration allocates once.
+			name: "retry_of_the_same_size_reuses_the_buffer",
+			fn: func(t *testing.T) {
+				q := newRegistrationQueue()
+				q.enqueue(testHandshakeMessage(1337))
+				first := messageBuffer(q)
+				awaitRead(t, readAsync(q, make([]byte, fragment.MaxFragmentedMessageSize)))
+				q.enqueue(testHandshakeMessage(1337))
+
+				if messageBuffer(q) != first {
+					t.Fatal("a retry of the same size must reuse the buffer of the first message")
 				}
 			},
 		},

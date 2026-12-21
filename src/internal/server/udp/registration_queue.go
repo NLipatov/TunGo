@@ -16,9 +16,7 @@ type registrationQueue struct {
 }
 
 func newRegistrationQueue() *registrationQueue {
-	queue := &registrationQueue{
-		data: make([]byte, 0, fragment.MaxFragmentedMessageSize),
-	}
+	queue := &registrationQueue{}
 	queue.cond = sync.NewCond(&queue.mu)
 	return queue
 }
