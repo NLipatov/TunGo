@@ -103,17 +103,13 @@ func (r *registrar) enqueuePacket(key registrationKey, packet []byte) {
 
 func (r *registrar) closeAll() {
 	r.mu.Lock()
-	queues := make([]*registrationQueue, 0, len(r.registrations))
+	defer r.mu.Unlock()
 	for _, q := range r.registrations {
-		queues = append(queues, q)
+		q.Close()
 	}
 	clear(r.registrations)
 	clear(r.ringBuffer)
 	r.ringBufferCur = 0
-	r.mu.Unlock()
-	for _, q := range queues {
-		q.Close()
-	}
 }
 
 func (r *registrar) getOrCreateRegistrationQueue(key registrationKey) (*registrationQueue, bool) {
