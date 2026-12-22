@@ -65,8 +65,8 @@ El servidor copia `DialTimeout` a las configuraciones de cliente generadas. Indi
   },
 
   "Host": "", // Dominio/IP para los clientes generados; vacío para detección automática
-  "X25519PublicKey": "<server-public-key>", // Clave pública del servidor; se genera automáticamente al primer inicio si no está definida.
-  "X25519PrivateKey": "<server-private-key>", // Clave privada del servidor; se genera automáticamente al primer inicio si no está definida.
+  "MLKEMPublicKey": "<server-mlkem-public-key>", // Clave pública ML-KEM-1024 del servidor; se genera automáticamente en el primer inicio si no está definida.
+  "MLKEMPrivateKey": "<server-mlkem-private-key>", // Clave privada ML-KEM-1024 del servidor; se genera automáticamente en el primer inicio si no está definida.
   "ClientCounter": 1, // Número de clientes generados
 
   "EnableTCP": true, // true habilita el protocolo; false lo deshabilita
@@ -77,7 +77,8 @@ El servidor copia `DialTimeout` a las configuraciones de cliente generadas. Indi
   "AllowedPeers": [
     {
       "Name": "client-1", // Etiqueta opcional del cliente
-      "PublicKey": "<client-public-key>", // Tu clave pública del cliente
+      "MLKEMPublicKey": "<client-mlkem-public-key>", // Clave pública ML-KEM-1024 del cliente
+      "PresharedKey": "<client-preshared-key>", // Clave precompartida de este cliente
       "Enabled": true, // Permitir que este cliente se conecte
       "ClientID": 1 // ID del cliente para asignar sus direcciones del túnel
     }

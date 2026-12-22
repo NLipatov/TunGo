@@ -4,23 +4,24 @@ import (
 	"io"
 	"net"
 	"time"
-	"tungo/internal/config/settings"
-	"tungo/internal/protocol/chacha20"
 )
 
 // clientConn - single goroutine only client UDP adapter
 type clientConn struct {
 	conn          *net.UDPConn
-	buf           [settings.DefaultEthernetMTU + chacha20.UDPOverhead]byte
+	buffer        []byte
 	writeDeadline time.Duration
 }
 
 func NewClientConn(
 	conn *net.UDPConn,
-	writeDeadline time.Duration) io.ReadWriteCloser {
+	writeDeadline time.Duration,
+	mtu int,
+) io.ReadWriteCloser {
 	return &clientConn{
 		conn:          conn,
 		writeDeadline: writeDeadline,
+		buffer:        make([]byte, FrameBudget(mtu)),
 	}
 }
 
@@ -39,15 +40,15 @@ func (c *clientConn) Write(buffer []byte) (int, error) {
 func (c *clientConn) Read(buffer []byte) (int, error) {
 	// Fast path: packet-loop buffers are already max-sized, so read directly
 	// into caller memory and avoid an extra copy.
-	if len(buffer) >= len(c.buf) {
-		n, _, _, _, err := c.conn.ReadMsgUDPAddrPort(buffer[:len(c.buf)], nil)
+	if len(buffer) >= len(c.buffer) {
+		n, _, _, _, err := c.conn.ReadMsgUDPAddrPort(buffer[:len(c.buffer)], nil)
 		if err != nil {
 			return 0, err
 		}
 		return n, nil
 	}
 
-	n, _, _, _, err := c.conn.ReadMsgUDPAddrPort(c.buf[:], nil)
+	n, _, _, _, err := c.conn.ReadMsgUDPAddrPort(c.buffer[:], nil)
 	if err != nil {
 		return 0, err
 	}
@@ -56,7 +57,7 @@ func (c *clientConn) Read(buffer []byte) (int, error) {
 		return 0, io.ErrShortBuffer
 	}
 
-	copy(buffer, c.buf[:n])
+	copy(buffer, c.buffer[:n])
 	return n, nil
 }
 

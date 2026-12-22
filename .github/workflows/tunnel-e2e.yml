@@ -18,9 +18,9 @@ jobs:
       matrix:
         include:
           - arch: amd64
-            runner: ubuntu-24.04
+            runner: ubuntu-26.04
           - arch: arm64
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-26.04-arm
     steps:
       - uses: actions/checkout@v7.0.0
         with:
@@ -57,10 +57,9 @@ jobs:
       fail-fast: false
       matrix:
         client:
-          - {os: linux, arch: amd64, runner: ubuntu-24.04}
-          - {os: linux, arch: arm64, runner: ubuntu-24.04-arm}
-          - {os: darwin, arch: amd64, runner: macos-15-intel}
-          - {os: darwin, arch: arm64, runner: macos-15}
+          - {os: linux, arch: amd64, runner: ubuntu-26.04}
+          - {os: linux, arch: arm64, runner: ubuntu-26.04-arm}
+          - {os: darwin, arch: arm64, runner: macos-26}
           - {os: windows, arch: amd64, runner: windows-2025}
           - {os: windows, arch: arm64, runner: windows-11-arm}
         server_arch: [amd64, arm64]
@@ -85,12 +84,21 @@ jobs:
       - name: Install macOS QEMU
         if: runner.os == 'macOS'
         run: brew install qemu jq
-      - name: Install native Windows QEMU, Wintun and OpenSSH
+      # MSYS2 ships native QEMU release builds for both Windows architectures.
+      - name: Install native Windows QEMU
+        id: msys2
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2.34.0
+        with:
+          msystem: ${{ matrix.client.arch == 'arm64' && 'CLANGARM64' || 'UCRT64' }}
+          install: ${{ matrix.client.arch == 'arm64' && 'mingw-w64-clang-aarch64-qemu' || 'mingw-w64-ucrt-x86_64-qemu' }}
+      - name: Install Wintun and OpenSSH
         if: runner.os == 'Windows'
         shell: pwsh
         env:
           CLIENT_ARCH: ${{ matrix.client.arch }}
-        run: .github/tests/tunnel/runner/windows/setup.ps1 -Architecture $env:CLIENT_ARCH
+          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
+        run: .github/tests/tunnel/runner/windows/setup.ps1 -Architecture $env:CLIENT_ARCH -Msys2Location $env:MSYS2_LOCATION
       - name: Build native client
         shell: bash
         env:

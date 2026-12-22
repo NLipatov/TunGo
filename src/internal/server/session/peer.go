@@ -1,7 +1,6 @@
 package session
 
 import (
-	"errors"
 	"net/netip"
 	"sync"
 	"sync/atomic"
@@ -9,9 +8,8 @@ import (
 
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/keys"
+	"tungo/internal/transport/fragment"
 )
-
-var ErrPeerClosed = errors.New("peer closed")
 
 // PeerSender is the egress path of a Peer.
 //
@@ -42,11 +40,12 @@ type Peer struct {
 	externalIP   netip.AddrPort
 	clientPubKey []byte
 	allowedAddrs map[netip.Addr]struct{}
-	allowedNets  []netip.Prefix
 	closed       atomic.Bool
 	lastActivity atomic.Int64 // unix seconds
 	roamedAddr   atomic.Pointer[netip.AddrPort]
 	cryptoMu     sync.RWMutex // protects crypto from concurrent zeroize
+	assembler    fragment.Assembler
+	isPromoted   atomic.Bool
 }
 
 func NewPeer(
@@ -93,14 +92,12 @@ func newPeerWithAuth(
 	sender PeerSender,
 ) *Peer {
 	allowedAddrs := make(map[netip.Addr]struct{}, len(allowedIPs))
-	allowedNets := make([]netip.Prefix, 0, len(allowedIPs))
 	for _, prefix := range allowedIPs {
 		prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits())
 		if prefix.IsSingleIP() {
 			allowedAddrs[prefix.Addr()] = struct{}{}
 			continue
 		}
-		allowedNets = append(allowedNets, prefix)
 	}
 
 	p := &Peer{
@@ -111,7 +108,6 @@ func newPeerWithAuth(
 		externalIP:   externalIP,
 		clientPubKey: append([]byte(nil), clientPubKey...),
 		allowedAddrs: allowedAddrs,
-		allowedNets:  allowedNets,
 	}
 	p.lastActivity.Store(time.Now().Unix())
 	return p
@@ -151,11 +147,6 @@ func (p *Peer) IsSourceAllowed(srcIP netip.Addr) bool {
 	}
 	if _, ok := p.allowedAddrs[srcIP]; ok {
 		return true
-	}
-	for _, prefix := range p.allowedNets {
-		if prefix.Contains(srcIP) {
-			return true
-		}
 	}
 	return false
 }
@@ -228,4 +219,15 @@ func (p *Peer) updateEgressAddr(addr netip.AddrPort) {
 // After this returns, crypto will be zeroed; callers must not use it.
 func (p *Peer) markClosed() {
 	p.closed.Store(true)
+}
+
+// AssembleFragment adds the body of one Fragment service frame and returns
+// the service packet once all of its fragments have arrived (see
+// fragment.Assembler.Assemble). The assembler is not safe for concurrent use.
+func (p *Peer) AssembleFragment(fragment []byte) ([]byte, bool, error) {
+	return p.assembler.Assemble(fragment)
+}
+
+func (p *Peer) IsPromoted() bool {
+	return p.isPromoted.Load()
 }

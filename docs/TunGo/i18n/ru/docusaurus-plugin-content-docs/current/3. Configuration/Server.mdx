@@ -65,8 +65,8 @@ sidebar_position: 1
   },
 
   "Host": "", // Домен/IP для клиентских конфигов; пусто — автоопределение
-  "X25519PublicKey": "<server-public-key>", // Публичный ключ сервера; генерируется автоматически при первом запуске, если не задан.
-  "X25519PrivateKey": "<server-private-key>", // Приватный ключ сервера; генерируется автоматически при первом запуске, если не задан.
+  "MLKEMPublicKey": "<server-mlkem-public-key>", // Публичный ключ ML-KEM-1024 сервера; генерируется автоматически при первом запуске, если не задан.
+  "MLKEMPrivateKey": "<server-mlkem-private-key>", // Приватный ключ ML-KEM-1024 сервера; генерируется автоматически при первом запуске, если не задан.
   "ClientCounter": 1, // Число созданных клиентов
 
   "EnableTCP": true, // true — включить протокол, false — выключить
@@ -77,7 +77,8 @@ sidebar_position: 1
   "AllowedPeers": [
     {
       "Name": "client-1", // Необязательная метка клиента
-      "PublicKey": "<client-public-key>", // Ваш публичный ключ клиента
+      "MLKEMPublicKey": "<client-mlkem-public-key>", // Публичный ключ ML-KEM-1024 клиента
+      "PresharedKey": "<client-preshared-key>", // Общий секретный ключ (PSK) этого клиента
       "Enabled": true, // Разрешить подключение этому клиенту
       "ClientID": 1 // ID клиента для выделения адресов в туннеле
     }

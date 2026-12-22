@@ -3,72 +3,77 @@ package udp
 import (
 	"io"
 	"sync"
+
+	"tungo/internal/transport/fragment"
 )
 
-// registrationQueue is a bounded ring buffer of UDPRegistrationPacket.
-// It is used only for a single client during handshake.
 type registrationQueue struct {
-	mu     sync.Mutex
-	cond   *sync.Cond
-	queue  []registrationPacket
-	head   int
-	tail   int
-	count  int
-	closed bool
+	mu                  sync.Mutex
+	cond                *sync.Cond
+	data                []byte
+	registering, closed bool
+	assembler           fragment.Assembler
+	responder           responder
 }
 
-func newRegistrationQueue(queueCapacity int) *registrationQueue {
+func newRegistrationQueue(r responder) *registrationQueue {
 	queue := &registrationQueue{
-		queue: make([]registrationPacket, queueCapacity),
+		responder: r,
 	}
 	queue.cond = sync.NewCond(&queue.mu)
 	return queue
 }
 
-// Enqueue copies the packet into the per-client buffer if there is space.
-// If the queue is full, the packet for this client is dropped, but other
-// clients remain unaffected.
-func (q *registrationQueue) enqueue(pkt []byte) {
+// enqueue queues pkt, assembling fragments, and reports whether pkt completed
+// the queue's first whole message: the caller starts the registration then, and only then.
+func (q *registrationQueue) enqueue(pkt []byte) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.closed {
-		return
+		return false
 	}
-	if q.count == len(q.queue) {
-		// Registration queue overflow for this client.
-		// We drop the packet to avoid blocking global UDP processing.
-		return
+	if len(pkt) == 0 {
+		return false
 	}
-	slot := &q.queue[q.tail]
-	if len(pkt) > len(slot.buffer) {
-		// Too large packet for our buffer, drop it.
-		return
+	if pkt[0] == fragment.Marker {
+		assembled, done, err := q.assembler.Assemble(pkt[1:])
+		if err != nil || !done {
+			return false
+		}
+		if !q.responder.Accepts(assembled) {
+			return false
+		}
+		pkt = assembled
 	}
-	slot.n = copy(slot.buffer[:], pkt)
-	q.tail = (q.tail + 1) % len(q.queue)
-	q.count++
+	if len(q.data) > 0 {
+		// Drop new message if previous message was not yet processed.
+		return false
+	}
+	if len(pkt) > fragment.MaxFragmentedMessageSize {
+		// Registration message is too large
+		return false
+	}
+	q.data = append(q.data[:0], pkt...)
 	q.cond.Signal()
+	if q.registering {
+		return false
+	}
+	q.registering = true
+	return true
 }
 
-// ReadInto blocks until there is a packet or the queue is closed.
-// It copies the next datagram into dst and returns its length.
-func (q *registrationQueue) ReadInto(dst []byte) (int, error) {
+func (q *registrationQueue) ReadMessage() ([]byte, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	for q.count == 0 && !q.closed {
+	for len(q.data) == 0 && !q.closed {
 		q.cond.Wait()
 	}
-	if q.count == 0 && q.closed {
-		return 0, io.EOF
+	if q.closed {
+		return nil, io.EOF
 	}
-	slot := &q.queue[q.head]
-	if len(dst) < slot.n {
-		return 0, io.ErrShortBuffer
-	}
-	n := copy(dst, slot.buffer[:slot.n])
-	q.head = (q.head + 1) % len(q.queue)
-	q.count--
-	return n, nil
+	msg := q.data
+	q.data = nil
+	return msg, nil
 }
 
 func (q *registrationQueue) Close() {
@@ -78,7 +83,7 @@ func (q *registrationQueue) Close() {
 		return
 	}
 	q.closed = true
-	q.queue = nil
-	q.head, q.tail, q.count = 0, 0, 0
+	q.data = nil
+	q.assembler = fragment.Assembler{}
 	q.cond.Broadcast()
 }

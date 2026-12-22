@@ -21,7 +21,7 @@ import (
 
 	clientconfig "tungo/internal/config/client"
 	"tungo/internal/config/settings"
-	"tungo/internal/protocol/keys"
+	"tungo/internal/protocol"
 )
 
 type clientTestTUN struct {
@@ -344,22 +344,10 @@ func TestRunSessionCancellationStopsForward(t *testing.T) {
 		accepted <- acceptResult{conn: conn, err: err}
 	}()
 
-	deriver := &keys.DefaultKeyDeriver{}
-	serverPublicKey, _, err := deriver.GenerateX25519KeyPair()
-	if err != nil {
-		t.Fatalf("generate server key: %v", err)
-	}
-	clientPublicKey, clientPrivateKey, err := deriver.GenerateX25519KeyPair()
-	if err != nil {
-		t.Fatalf("generate client key: %v", err)
-	}
-
 	client := newTestClient(t)
 	configuration := clientTestConfiguration()
 	configuration.TCPSettings.Port = listener.Addr().(*net.TCPAddr).Port
-	configuration.ClientPublicKey = clientPublicKey
-	configuration.ClientPrivateKey = clientPrivateKey[:]
-	configuration.X25519PublicKey = serverPublicKey
+	testKEMIdentity(t, &configuration)
 	importClientConfiguration(t, client.configurations, "server", configuration)
 	if err := client.configurations.Activate("server"); err != nil {
 		t.Fatal(err)
@@ -474,9 +462,10 @@ func clientTestConfiguration() clientconfig.Configuration {
 			MTU:      settings.DefaultMTU,
 			Protocol: settings.TCP,
 		},
-		X25519PublicKey:  make([]byte, 32),
-		ClientPublicKey:  make([]byte, 32),
-		ClientPrivateKey: make([]byte, 32),
+		ServerMLKEMPublicKey:  make([]byte, protocol.MLKEM1024PublicKeyLength),
+		ClientMLKEMPublicKey:  make([]byte, protocol.MLKEM1024PublicKeyLength),
+		ClientMLKEMPrivateKey: make([]byte, protocol.MLKEM1024PrivateKeyLength),
+		PresharedKey:          make([]byte, protocol.PresharedKeyLength),
 	}
 }
 

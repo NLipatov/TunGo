@@ -7,6 +7,7 @@ import (
 	"unicode"
 
 	"tungo/internal/config/settings"
+	protocol "tungo/internal/protocol"
 )
 
 // validate checks that the client configuration contains valid identifiers, keys, active settings, network addresses, subnets, MTU, and DNS servers. It returns the first validation error encountered.
@@ -14,14 +15,17 @@ func validate(configuration Configuration) error {
 	if configuration.ClientID <= 0 {
 		return fmt.Errorf("invalid ClientID %d: must be > 0", configuration.ClientID)
 	}
-	if len(configuration.ClientPublicKey) != 32 {
-		return fmt.Errorf("invalid ClientPublicKey length %d, expected 32", len(configuration.ClientPublicKey))
+	if len(configuration.ClientMLKEMPublicKey) != protocol.MLKEM1024PublicKeyLength {
+		return fmt.Errorf("invalid ClientMLKEMPublicKey length %d, expected %d", len(configuration.ClientMLKEMPublicKey), protocol.MLKEM1024PublicKeyLength)
 	}
-	if len(configuration.ClientPrivateKey) != 32 {
-		return fmt.Errorf("invalid ClientPrivateKey length %d, expected 32", len(configuration.ClientPrivateKey))
+	if len(configuration.ServerMLKEMPublicKey) != protocol.MLKEM1024PublicKeyLength {
+		return fmt.Errorf("invalid ServerMLKEMPublicKey length %d, expected %d", len(configuration.ServerMLKEMPublicKey), protocol.MLKEM1024PublicKeyLength)
 	}
-	if len(configuration.X25519PublicKey) != 32 {
-		return fmt.Errorf("invalid X25519PublicKey (server) length %d, expected 32", len(configuration.X25519PublicKey))
+	if len(configuration.ClientMLKEMPrivateKey) != protocol.MLKEM1024PrivateKeyLength {
+		return fmt.Errorf("invalid ClientMLKEMPrivateKey length %d, expected %d", len(configuration.ClientMLKEMPrivateKey), protocol.MLKEM1024PrivateKeyLength)
+	}
+	if len(configuration.PresharedKey) != protocol.PresharedKeyLength {
+		return fmt.Errorf("invalid PresharedKey length %d, expected %d", len(configuration.PresharedKey), protocol.PresharedKeyLength)
 	}
 	active, err := configuration.ActiveSettings()
 	if err != nil {

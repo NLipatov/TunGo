@@ -7,17 +7,17 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"time"
 
-	"golang.org/x/crypto/chacha20poly1305"
-
-	"tungo/internal/config/settings"
 	"tungo/internal/protocol/chacha20"
 	tcpcrypto "tungo/internal/protocol/chacha20/tcp"
 	"tungo/internal/protocol/ip"
 	"tungo/internal/protocol/keys"
-	"tungo/internal/protocol/noise"
 	"tungo/internal/protocol/servicepacket"
 	"tungo/internal/server/session"
+	"tungo/internal/transport/fragment"
+	tcptransport "tungo/internal/transport/tcp"
+	transport "tungo/internal/transport/tcp"
 )
 
 // Server moves packets between a TUN device and TCP-style client transports.
@@ -28,6 +28,7 @@ type Server struct {
 	peers     *session.Repository
 	registrar *registrar
 	deriver   keys.DefaultKeyDeriver
+	mtu       int
 }
 
 func New(
@@ -35,21 +36,24 @@ func New(
 	tun io.ReadWriter,
 	listener net.Listener,
 	peers *session.Repository,
-	newHandshake func() *noise.IKHandshake,
+	responder responder,
 	ipv4Subnet netip.Prefix,
 	ipv6Subnet netip.Prefix,
+	mtu int,
 ) *Server {
 	return &Server{
 		ctx: ctx, tun: tun, listener: listener,
 		peers: peers,
+		mtu:   mtu,
 		registrar: newRegistrar(
-			func() handshake { return newHandshake() },
+			responder,
 			func(material chacha20.KeyMaterial, isServer bool) (chacha20.Crypto, epochController, error) {
 				return tcpcrypto.NewFromHandshake(material, isServer)
 			},
 			peers,
 			ipv4Subnet,
 			ipv6Subnet,
+			mtu,
 		),
 	}
 }
@@ -71,27 +75,41 @@ func (s *Server) Run() error {
 
 func (s *Server) runTransport() error {
 	defer func() { _ = s.listener.Close() }()
-
-	go func() {
-		<-s.ctx.Done()
+	context.AfterFunc(s.ctx, func() {
 		_ = s.listener.Close()
-	}()
-
+	})
+	// retryDelay backs off a failing Accept, such as when file descriptors run
+	// out, instead of spinning: 5 ms at first, doubling up to 1 s, as net/http does.
+	var retryDelay time.Duration
 	for {
 		conn, err := s.listener.Accept()
 		if s.ctx.Err() != nil {
 			return nil
 		}
 		if err != nil {
-			slog.Warn("failed to accept connection", "err", err)
+			retryDelay = min(
+				max(2*retryDelay, 5*time.Millisecond),
+				time.Second,
+			)
+			slog.Warn(
+				"failed to accept connection", "err", err,
+				"retry_in", retryDelay,
+			)
+			afterDelay := time.After(retryDelay)
+			select {
+			case <-s.ctx.Done():
+				return nil
+			case <-afterDelay:
+			}
 			continue
 		}
+		retryDelay = 0
 		go s.serveClient(conn)
 	}
 }
 
 func (s *Server) serveClient(conn net.Conn) {
-	peer, sender, transport, err := s.registrar.registerClient(conn)
+	peer, sender, transport, err := s.registrar.registerClient(s.ctx, conn)
 	if err != nil {
 		slog.Warn("failed to register client", "err", err)
 		return
@@ -101,21 +119,19 @@ func (s *Server) serveClient(conn net.Conn) {
 		_ = transport.Close()
 		slog.Info("client disconnected", "peer", peer.ExternalAddrPort())
 	}()
-
-	var frame [settings.DefaultEthernetMTU + chacha20.TCPOverhead]byte
-
+	buffer := make([]byte, tcptransport.FrameBudget(s.mtu))
 	for {
 		if s.ctx.Err() != nil {
 			return
 		}
-		n, err := transport.Read(frame[:])
+		n, err := transport.Read(buffer)
 		if err != nil {
 			if !errors.Is(err, io.EOF) {
 				slog.Warn("failed to read from client", "err", err)
 			}
 			return
 		}
-		err = s.handleFrame(peer, sender, frame[:n])
+		err = s.handleFrame(peer, sender, buffer[:n])
 		if errors.Is(err, session.ErrPeerClosed) {
 			return
 		}
@@ -126,16 +142,25 @@ func (s *Server) serveClient(conn net.Conn) {
 	}
 }
 
-func (s *Server) handleFrame(peer *session.Peer, sender *peerSender, frame []byte) error {
-	if len(frame) < chacha20.TCPEpochPrefixSize+chacha20poly1305.Overhead || len(frame) > settings.DefaultEthernetMTU+chacha20.TCPOverhead {
+func (s *Server) handleFrame(
+	peer *session.Peer,
+	sender *peerSender,
+	frame []byte,
+) error {
+	if len(frame) < chacha20.TCPOverhead ||
+		len(frame) > tcptransport.FrameBudget(s.mtu) {
 		return nil
 	}
 	plaintext, epoch, err := peer.Decrypt(frame)
 	if err != nil {
 		return err
 	}
+	if !peer.IsPromoted() {
+		s.peers.Promote(peer)
+	}
+	peer.TouchActivity()
 	peer.ObservePeerEpoch(epoch)
-	if handled, err := s.handleService(peer, sender, epoch, plaintext); handled {
+	if handled, err := s.handleService(peer, sender, epoch, plaintext, frame); handled {
 		return err
 	}
 	source, ok := ip.ExtractSourceIP(plaintext)
@@ -149,12 +174,13 @@ func (s *Server) handleFrame(peer *session.Peer, sender *peerSender, frame []byt
 }
 
 func (s *Server) runTun() error {
-	var frame [settings.DefaultEthernetMTU]byte
+	// TUN yields IP packets of at most MTU bytes.
+	buffer := make([]byte, s.mtu)
 	for {
 		if s.ctx.Err() != nil {
 			return nil
 		}
-		n, err := s.tun.Read(frame[:])
+		n, err := s.tun.Read(buffer)
 		if err != nil {
 			if temporary, ok := err.(interface{ Temporary() bool }); ok && temporary.Temporary() {
 				continue
@@ -164,7 +190,7 @@ func (s *Server) runTun() error {
 		if n == 0 {
 			continue
 		}
-		destination, ok := ip.ExtractDestIP(frame[:n])
+		destination, ok := ip.ExtractDestIP(buffer[:n])
 		if !ok {
 			continue
 		}
@@ -172,7 +198,7 @@ func (s *Server) runTun() error {
 		if err != nil {
 			continue
 		}
-		err = peer.Send(frame[:n])
+		err = peer.Send(buffer[:n])
 		switch {
 		case err == nil:
 		case errors.Is(err, session.ErrPeerClosed):
@@ -185,26 +211,57 @@ func (s *Server) runTun() error {
 	}
 }
 
-func (s *Server) handleService(peer *session.Peer, sender *peerSender, carrierEpoch uint16, plaintext []byte) (bool, error) {
+func (s *Server) handleService(
+	peer *session.Peer,
+	sender *peerSender,
+	carrierEpoch uint16,
+	plaintext, frame []byte,
+) (bool, error) {
 	response, epoch, rekeyed, err := peer.HandleRekey(carrierEpoch, &s.deriver, plaintext)
 	if err != nil {
 		if errors.Is(err, chacha20.ErrEpochExhausted) {
-			return true, s.sendControl(sender, servicepacket.EpochExhausted, nil, nil)
+			return true, s.sendControl(sender, servicepacket.EpochExhausted, nil, frame, nil)
 		}
 		return true, nil
 	}
 	if rekeyed {
+		if kind, _, ok := servicepacket.Parse(response); ok && kind == servicepacket.RekeyAckV3 {
+			budget := transport.ServicePacketBudget(s.mtu)
+			fragments, err := fragment.Split(response, budget)
+			if err != nil {
+				return true, err
+			}
+			for i, fragment := range fragments {
+				var after func()
+				if i == len(fragments)-1 {
+					after = func() { peer.ActivateSendEpoch(epoch) }
+				}
+				if err := s.sendControl(sender, servicepacket.Fragment, fragment, frame, after); err != nil {
+					return true, err
+				}
+			}
+			return true, nil
+		}
 		return true, sender.SendControl(response, func() {
 			peer.ActivateSendEpoch(epoch)
 		})
 	}
-	kind, ok := servicepacket.Parse(plaintext)
+	kind, body, ok := servicepacket.Parse(plaintext)
 	if !ok {
 		return false, nil
 	}
 	switch kind {
 	case servicepacket.Ping:
-		return true, s.sendControl(sender, servicepacket.Pong, nil, nil)
+		return true, s.sendControl(sender, servicepacket.Pong, nil, frame, nil)
+	case servicepacket.Fragment:
+		assembled, done, err := peer.AssembleFragment(body)
+		if err != nil || !done {
+			return true, nil
+		}
+		if kind, _, ok := servicepacket.Parse(assembled); !ok || kind == servicepacket.Fragment {
+			return true, nil
+		}
+		return s.handleService(peer, sender, carrierEpoch, assembled, frame)
 	}
 	return true, nil
 }
@@ -212,12 +269,12 @@ func (s *Server) handleService(peer *session.Peer, sender *peerSender, carrierEp
 func (s *Server) sendControl(
 	sender *peerSender,
 	t servicepacket.HeaderType,
-	body []byte, after func(),
+	body, frame []byte, after func(),
 ) error {
-	data := make([]byte, 3+len(body))
-	copy(data[3:], body)
-	if err := servicepacket.Encode(t, data); err != nil {
+	payload := frame[:cap(frame)]
+	n, err := servicepacket.Put(payload, t, body)
+	if err != nil {
 		return err
 	}
-	return sender.SendControl(data, after)
+	return sender.SendControl(payload[:n], after)
 }

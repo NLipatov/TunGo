@@ -4,16 +4,26 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"golang.org/x/crypto/chacha20poly1305"
 	"io"
 	"log/slog"
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
+	"tungo/internal/transport/fragment"
+	tcptransport "tungo/internal/transport/tcp"
 
+	"tungo/internal/config/settings"
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/chacha20/rekey"
 	"tungo/internal/protocol/keys"
+	"tungo/internal/protocol/noise"
 	tunnelrekey "tungo/internal/protocol/rekey"
 	"tungo/internal/protocol/servicepacket"
 	"tungo/internal/server/session"
@@ -37,15 +47,17 @@ func TestServer_ServeClientReadError(t *testing.T) {
 			slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
 			t.Cleanup(func() { slog.SetDefault(originalLogger) })
 
-			hf := &tcpRegHandshakeFactory{handshake: &tcpRegHandshake{clientID: 1}}
+			responder := &tcpRegResponder{clientID: 1}
 			cf := &tcpRegCryptoFactory{crypto: tcpRegCrypto{}}
 			peers := session.NewRepository()
 			server := &Server{
 				ctx:   t.Context(),
 				peers: peers,
+				mtu:   settings.DefaultEthernetMTU,
 				registrar: newRegistrar(
-					hf.NewHandshake, cf.FromHandshake, peers,
+					responder, cf.FromHandshake, peers,
 					netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{},
+					settings.DefaultEthernetMTU,
 				),
 			}
 			conn := &tcpRegConn{
@@ -60,10 +72,10 @@ func TestServer_ServeClientReadError(t *testing.T) {
 			if !strings.Contains(logs.String(), "client disconnected") {
 				t.Errorf("missing disconnect log:\n%s", &logs)
 			}
-			if !conn.closed {
+			if !conn.closed.Load() {
 				t.Error("connection was not closed")
 			}
-			if _, err := peers.GetByInternalAddrPort(netip.MustParseAddr("10.0.0.2")); !errors.Is(err, session.ErrNotFound) {
+			if _, err := peers.FindByDestinationIP(netip.MustParseAddr("10.0.0.2")); !errors.Is(err, session.ErrNotFound) {
 				t.Errorf("peer was not removed: %v", err)
 			}
 		})
@@ -81,10 +93,82 @@ type epochManager struct {
 	epoch uint16
 }
 
-type rekeyV2Responder struct{}
+// rekeyResponder records the Noise pattern chosen by the coordinator.
+type rekeyResponder struct {
+	pattern *noise.HandshakePattern
+	msg2    []byte // "noise-msg2" when empty
+	msg1s   *[][]byte
+}
 
-func (rekeyV2Responder) RespondRekeyV2([]byte, []byte) ([]byte, []byte, []byte, error) {
-	return []byte("noise-msg2"), bytes.Repeat([]byte{3}, 32), bytes.Repeat([]byte{4}, 32), nil
+func (r rekeyResponder) RespondRekey(_, msg1 []byte, pattern noise.HandshakePattern) ([]byte, []byte, []byte, error) {
+	*r.pattern = pattern
+	if r.msg1s != nil {
+		*r.msg1s = append(*r.msg1s, bytes.Clone(msg1))
+	}
+	msg2 := r.msg2
+	if len(msg2) == 0 {
+		msg2 = []byte("noise-msg2")
+	}
+	return msg2, bytes.Repeat([]byte{3}, 32), bytes.Repeat([]byte{4}, 32), nil
+}
+
+// sendEpochRecorder records the server send epoch each frame is encrypted under.
+type sendEpochRecorder struct {
+	plaintextCrypto
+	fsm    *rekey.StateMachine
+	epochs []uint16
+}
+
+func (c *sendEpochRecorder) Encrypt(data []byte) ([]byte, error) {
+	c.epochs = append(c.epochs, c.fsm.SendEpoch())
+	return data, nil
+}
+
+// assembleAck reassembles the service packet the server sent as Fragment
+// service packets and checks every frame against FrameBudget for mtu.
+func assembleAck(t *testing.T, packets <-chan []byte, count, mtu int) []byte {
+	t.Helper()
+	var assembler fragment.Assembler
+	for i := range count {
+		frame := waitPacket(t, packets)
+		// The plaintext crypto keeps the epoch prefix and leaves out the tag.
+		if size := len(frame) + chacha20poly1305.Overhead; size > tcptransport.FrameBudget(mtu) {
+			t.Fatalf("frame %d is %d bytes once encrypted, exceeds %d", i, size, tcptransport.FrameBudget(mtu))
+		}
+		packet := frame[chacha20.TCPEpochPrefixSize:]
+		if kind, _, ok := servicepacket.Parse(packet); !ok || kind != servicepacket.Fragment {
+			t.Fatalf("frame %d kind=%v ok=%v, want Fragment", i, kind, ok)
+		}
+		msg, done, err := assembler.Assemble(packet[servicepacket.HeaderLen:])
+		if err != nil {
+			t.Fatalf("frame %d: %v", i, err)
+		}
+		if done {
+			if i != count-1 {
+				t.Fatalf("assembled after %d of %d frames", i+1, count)
+			}
+			return msg
+		}
+	}
+	t.Fatalf("ack not assembled from %d frames", count)
+	return nil
+}
+
+// fragmentCount is the number of Fragment service packets a message of size
+// bytes takes on TCP with mtu.
+func fragmentCount(size, mtu int) int {
+	piece := tcptransport.ServicePacketBudget(mtu) - fragment.FragmentHeaderSize
+	return (size + piece - 1) / piece
+}
+
+var noiseRekeyCases = []struct {
+	name    string
+	init    servicepacket.HeaderType
+	ack     servicepacket.HeaderType
+	pattern noise.HandshakePattern
+}{
+	{"v2", servicepacket.RekeyInitV2, servicepacket.RekeyAckV2, noise.NoiseIK},
+	{"v3", servicepacket.RekeyInitV3, servicepacket.RekeyAckV3, noise.NoiseIKnossPSK},
 }
 
 func (m *epochManager) StageEpoch(_, _ []byte) (uint16, error) {
@@ -130,8 +214,8 @@ func TestServer_RunTunRoutesPacketDirectlyToPeer(t *testing.T) {
 	sender := startPeerSender(t, writer, &plaintextCrypto{})
 	peer := session.NewPeer(&plaintextCrypto{}, nil, internal, netip.MustParseAddrPort("192.0.2.1:1"), sender)
 	peers := session.NewRepository()
-	peers.Add(peer)
-	server := &Server{ctx: context.Background(), tun: tun, peers: peers}
+	activatePeer(t, peers, peer)
+	server := &Server{ctx: context.Background(), tun: tun, peers: peers, mtu: settings.DefaultEthernetMTU}
 
 	if err := server.runTun(); err != io.EOF {
 		t.Fatalf("RunTun error = %v, want EOF", err)
@@ -151,7 +235,7 @@ func TestServer_RunTunRoutesPacketDirectlyToPeer(t *testing.T) {
 func TestServer_RunTunKeepsPeerWhenSendQueueIsFull(t *testing.T) {
 	internal := netip.MustParseAddr("10.0.0.2")
 	tun := &onePacketTun{packet: ipv4Packet(netip.MustParseAddr("1.1.1.1"), internal)}
-	sender := newPeerSender(newRecordingWriteCloser(), &plaintextCrypto{})
+	sender := newPeerSender(newRecordingWriteCloser(), &plaintextCrypto{}, settings.DefaultEthernetMTU)
 	for range cap(sender.dataq) {
 		if err := sender.Send([]byte("x")); err != nil {
 			t.Fatal(err)
@@ -159,8 +243,8 @@ func TestServer_RunTunKeepsPeerWhenSendQueueIsFull(t *testing.T) {
 	}
 	peer := session.NewPeer(&plaintextCrypto{}, nil, internal, netip.MustParseAddrPort("192.0.2.1:1"), sender)
 	peers := session.NewRepository()
-	peers.Add(peer)
-	server := &Server{ctx: context.Background(), tun: tun, peers: peers}
+	activatePeer(t, peers, peer)
+	server := &Server{ctx: context.Background(), tun: tun, peers: peers, mtu: settings.DefaultEthernetMTU}
 
 	if err := server.runTun(); err != io.EOF {
 		t.Fatalf("RunTun error = %v, want EOF", err)
@@ -176,15 +260,15 @@ func TestServer_PingDoesNotRequireRekey(t *testing.T) {
 	peer := session.NewPeer(&plaintextCrypto{}, nil, netip.Addr{}, netip.AddrPort{}, sender)
 	server := &Server{}
 	ping := make([]byte, 3)
-	if err := servicepacket.Encode(servicepacket.Ping, ping); err != nil {
+	if _, err := servicepacket.Put(ping, servicepacket.Ping, nil); err != nil {
 		t.Fatal(err)
 	}
 
-	handled, err := server.handleService(peer, sender, 0, ping)
+	handled, err := server.handleService(peer, sender, 0, ping, receivedFrame(settings.DefaultEthernetMTU, ping))
 	if err != nil || !handled {
 		t.Fatalf("handled=%v err=%v", handled, err)
 	}
-	kind, ok := servicepacket.Parse(waitPacket(t, writer.packets)[chacha20.TCPEpochPrefixSize:])
+	kind, _, ok := servicepacket.Parse(waitPacket(t, writer.packets)[chacha20.TCPEpochPrefixSize:])
 	if !ok || kind != servicepacket.Pong {
 		t.Fatalf("response kind=%v ok=%v", kind, ok)
 	}
@@ -197,8 +281,13 @@ func TestServer_HandleFrameDecryptsAuthorizesAndWritesTun(t *testing.T) {
 		&plaintextCrypto{plaintext: plaintext}, nil, internal, netip.MustParseAddrPort("192.0.2.1:1"), nil,
 	)
 	tun := &onePacketTun{}
-	server := &Server{tun: tun}
-	sender := newPeerSender(newRecordingWriteCloser(), &plaintextCrypto{})
+	peers := session.NewRepository()
+	// An active session of the client keeps the new one staged until it
+	// proves itself.
+	activatePeer(t, peers, session.NewPeer(&plaintextCrypto{}, nil, internal, netip.MustParseAddrPort("192.0.2.9:9"), nil))
+	peers.Stage(peer)
+	server := &Server{tun: tun, peers: peers}
+	sender := newPeerSender(newRecordingWriteCloser(), &plaintextCrypto{}, settings.DefaultEthernetMTU)
 	frame := make([]byte, chacha20.TCPEpochPrefixSize+16)
 
 	if err := server.handleFrame(peer, sender, frame); err != nil {
@@ -206,6 +295,10 @@ func TestServer_HandleFrameDecryptsAuthorizesAndWritesTun(t *testing.T) {
 	}
 	if len(tun.writes) != 1 || string(tun.writes[0]) != string(plaintext) {
 		t.Fatalf("TUN writes=%q", tun.writes)
+	}
+	// The first frame that decrypts proves the session and promotes it.
+	if routed, err := peers.FindByDestinationIP(internal); !peer.IsPromoted() || err != nil || routed != peer {
+		t.Fatalf("the first decrypted frame must promote the peer: promoted=%v routed=%p err=%v", peer.IsPromoted(), routed, err)
 	}
 
 	peer = session.NewPeer(
@@ -224,8 +317,7 @@ func TestServer_RekeySendsAckAndActivatesTCP(t *testing.T) {
 		t.Fatal(err)
 	}
 	init := make([]byte, testRekeyPacketLen)
-	copy(init[3:], clientPub[:])
-	if err := servicepacket.Encode(servicepacket.RekeyInit, init); err != nil {
+	if _, err := servicepacket.Put(init, servicepacket.RekeyInit, clientPub[:]); err != nil {
 		t.Fatal(err)
 	}
 	fsm := rekey.NewStateMachine(&epochManager{}, bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32))
@@ -235,7 +327,7 @@ func TestServer_RekeySendsAckAndActivatesTCP(t *testing.T) {
 	peer := session.NewPeer(&plaintextCrypto{}, coordinator, netip.Addr{}, netip.AddrPort{}, sender)
 	server := &Server{}
 
-	handled, err := server.handleService(peer, sender, 0, init)
+	handled, err := server.handleService(peer, sender, 0, init, receivedFrame(settings.DefaultEthernetMTU, init))
 	if err != nil || !handled {
 		t.Fatalf("handled=%v err=%v", handled, err)
 	}
@@ -244,7 +336,7 @@ func TestServer_RekeySendsAckAndActivatesTCP(t *testing.T) {
 	if err := sender.Close(); err != nil {
 		t.Fatal(err)
 	}
-	kind, ok := servicepacket.Parse(ack[chacha20.TCPEpochPrefixSize:])
+	kind, _, ok := servicepacket.Parse(ack[chacha20.TCPEpochPrefixSize:])
 	if !ok || kind != servicepacket.RekeyAck {
 		t.Fatalf("response kind=%v ok=%v", kind, ok)
 	}
@@ -253,32 +345,269 @@ func TestServer_RekeySendsAckAndActivatesTCP(t *testing.T) {
 	}
 }
 
-func TestServer_RekeyV2SendsNoiseAckAndActivatesTCP(t *testing.T) {
-	init := append(make([]byte, 3), []byte("noise-msg1")...)
-	if err := servicepacket.Encode(servicepacket.RekeyInitV2, init); err != nil {
-		t.Fatal(err)
-	}
-	fsm := rekey.NewStateMachine(&epochManager{}, bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32))
-	coordinator := tunnelrekey.NewServerRekeyCoordinator(fsm, rekeyV2Responder{})
-	writer := newRecordingWriteCloser()
-	sender := startPeerSender(t, writer, &plaintextCrypto{})
-	peer := session.NewPeer(&plaintextCrypto{}, coordinator, netip.Addr{}, netip.AddrPort{}, sender)
-	server := &Server{}
+// receivedFrame stands for the connection's frame buffer after a Read of a
+// frame carrying plaintext: its length is that frame, its capacity the whole
+// FrameBudget(mtu) buffer the server writes replies into.
+func receivedFrame(mtu int, plaintext []byte) []byte {
+	return make([]byte, tcptransport.FrameBudget(mtu))[:chacha20.TCPOverhead+len(plaintext)]
+}
 
-	handled, err := server.handleService(peer, sender, 0, init)
-	if err != nil || !handled {
-		t.Fatalf("handled=%v err=%v", handled, err)
+func TestServer_NoiseRekeySendsAckAndActivatesTCP(t *testing.T) {
+	for _, tc := range noiseRekeyCases {
+		t.Run(tc.name, func(t *testing.T) {
+			init := make([]byte, servicepacket.HeaderLen+len("noise-msg1"))
+			if _, err := servicepacket.Put(init, tc.init, []byte("noise-msg1")); err != nil {
+				t.Fatal(err)
+			}
+			var pattern noise.HandshakePattern
+			fsm := rekey.NewStateMachine(&epochManager{}, bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32))
+			coordinator := tunnelrekey.NewServerRekeyCoordinator(fsm, rekeyResponder{pattern: &pattern})
+			writer := newRecordingWriteCloser()
+			sender := startPeerSender(t, writer, &plaintextCrypto{})
+			peer := session.NewPeer(&plaintextCrypto{}, coordinator, netip.Addr{}, netip.AddrPort{}, sender)
+			server := &Server{mtu: settings.DefaultEthernetMTU}
+
+			handled, err := server.handleService(peer, sender, 0, init, receivedFrame(settings.DefaultEthernetMTU, init))
+			if err != nil || !handled {
+				t.Fatalf("handled=%v err=%v", handled, err)
+			}
+			var response []byte
+			if tc.ack == servicepacket.RekeyAckV3 {
+				// The V3 ack always travels as Fragment service packets.
+				response = assembleAck(t, writer.packets, 1, settings.DefaultEthernetMTU)
+			} else {
+				response = waitPacket(t, writer.packets)[chacha20.TCPEpochPrefixSize:]
+			}
+			// Close waits for the writer, so the activation scheduled after the ack has run.
+			if err := sender.Close(); err != nil {
+				t.Fatal(err)
+			}
+			kind, _, ok := servicepacket.Parse(response)
+			if !ok || kind != tc.ack || string(response[3:]) != "noise-msg2" {
+				t.Fatalf("unexpected response: kind=%v ok=%v body=%q", kind, ok, response[3:])
+			}
+			if pattern != tc.pattern {
+				t.Fatalf("responder pattern=%d, want %d", pattern, tc.pattern)
+			}
+			if got := fsm.SendEpoch(); got != 1 {
+				t.Fatalf("send epoch=%d, want 1", got)
+			}
+		})
 	}
-	response := waitPacket(t, writer.packets)[chacha20.TCPEpochPrefixSize:]
-	// Close waits for the writer, so the activation scheduled after the ack has run.
-	if err := sender.Close(); err != nil {
+}
+
+// An ML-KEM RekeyAckV3 (~3.2 KB) goes out as Fragment service packets that
+// each fit FrameBudget, all under the old send epoch: the server switches to
+// the new epoch only after the last fragment, once the client can rekey.
+func TestServer_RekeyAckV3FragmentsFitFrameAndKeepOldEpoch(t *testing.T) {
+	msg2 := bytes.Repeat([]byte{7}, 3184) // Noise IKnoss+psk2+mlkem msg2 with an empty payload
+	for _, mtu := range []int{settings.MinimumIPv4MTU, settings.DefaultMTU, settings.MaximumMTU} {
+		t.Run(fmt.Sprintf("mtu_%d", mtu), func(t *testing.T) {
+			init := make([]byte, servicepacket.HeaderLen+len("noise-msg1"))
+			if _, err := servicepacket.Put(init, servicepacket.RekeyInitV3, []byte("noise-msg1")); err != nil {
+				t.Fatal(err)
+			}
+			var pattern noise.HandshakePattern
+			fsm := rekey.NewStateMachine(&epochManager{}, bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32))
+			coordinator := tunnelrekey.NewServerRekeyCoordinator(fsm, rekeyResponder{pattern: &pattern, msg2: msg2})
+			writer := newRecordingWriteCloser()
+			crypto := &sendEpochRecorder{fsm: fsm}
+			sender := newPeerSender(writer, crypto, mtu)
+			go sender.processSendQueue()
+			t.Cleanup(func() { _ = sender.Close() })
+			peer := session.NewPeer(&plaintextCrypto{}, coordinator, netip.Addr{}, netip.AddrPort{}, sender)
+			server := &Server{mtu: mtu}
+
+			// The init frame is small; the reply fragments use the whole frame buffer.
+			if handled, err := server.handleService(peer, sender, 0, init, receivedFrame(mtu, init)); err != nil || !handled {
+				t.Fatalf("handled=%v err=%v", handled, err)
+			}
+			count := fragmentCount(servicepacket.HeaderLen+len(msg2), mtu)
+			ack := assembleAck(t, writer.packets, count, mtu)
+			if err := sender.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if kind, _, ok := servicepacket.Parse(ack); !ok || kind != servicepacket.RekeyAckV3 {
+				t.Fatalf("assembled kind=%v ok=%v, want RekeyAckV3", kind, ok)
+			}
+			if !bytes.Equal(ack[servicepacket.HeaderLen:], msg2) {
+				t.Fatal("assembled ack body differs from msg2")
+			}
+			for i, epoch := range crypto.epochs {
+				if epoch != 0 {
+					t.Fatalf("fragment %d encrypted under epoch %d, want the old epoch 0", i, epoch)
+				}
+			}
+			if got := fsm.SendEpoch(); got != 1 {
+				t.Fatalf("send epoch=%d after the ack, want 1", got)
+			}
+		})
+	}
+}
+
+// A RekeyInitV3 split into Fragment service packets is reassembled and
+// answered once, after its last fragment.
+func TestServer_AssemblesFragmentedRekeyInit(t *testing.T) {
+	msg1 := bytes.Repeat([]byte{5}, 4736) // Noise IKnoss+psk2+mlkem msg1 with an empty payload
+	init := make([]byte, servicepacket.HeaderLen+len(msg1))
+	if _, err := servicepacket.Put(init, servicepacket.RekeyInitV3, msg1); err != nil {
 		t.Fatal(err)
 	}
-	kind, ok := servicepacket.Parse(response)
-	if !ok || kind != servicepacket.RekeyAckV2 || string(response[3:]) != "noise-msg2" {
-		t.Fatalf("unexpected response: kind=%v ok=%v body=%q", kind, ok, response[3:])
+	pieces, err := fragment.Split(init, tcptransport.ServicePacketBudget(settings.DefaultMTU))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := fsm.SendEpoch(); got != 1 {
-		t.Fatalf("send epoch=%d, want 1", got)
+	var pattern noise.HandshakePattern
+	var msg1s [][]byte
+	fsm := rekey.NewStateMachine(&epochManager{}, bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32))
+	coordinator := tunnelrekey.NewServerRekeyCoordinator(fsm, rekeyResponder{pattern: &pattern, msg1s: &msg1s})
+	sender := startPeerSender(t, newRecordingWriteCloser(), &plaintextCrypto{})
+	peer := session.NewPeer(&plaintextCrypto{}, coordinator, netip.Addr{}, netip.AddrPort{}, sender)
+	server := &Server{mtu: settings.DefaultMTU}
+
+	for i, piece := range pieces {
+		packet := make([]byte, servicepacket.HeaderLen+len(piece))
+		if _, err := servicepacket.Put(packet, servicepacket.Fragment, piece); err != nil {
+			t.Fatal(err)
+		}
+		if handled, err := server.handleService(peer, sender, 0, packet, receivedFrame(settings.DefaultMTU, packet)); err != nil || !handled {
+			t.Fatalf("fragment %d: handled=%v err=%v", i, handled, err)
+		}
+		if last := i == len(pieces)-1; (len(msg1s) == 1) != last {
+			t.Fatalf("after fragment %d: responder called %d times", i, len(msg1s))
+		}
 	}
+	if !bytes.Equal(msg1s[0], msg1) || pattern != noise.NoiseIKnossPSK {
+		t.Fatalf("responder got %d bytes with pattern %d, want the whole msg1 as IKnoss+psk2", len(msg1s[0]), pattern)
+	}
+}
+
+// activatePeer registers a peer the way the server does: staged at
+// registration, promoted by its first authenticated packet.
+func activatePeer(t *testing.T, peers *session.Repository, peer *session.Peer) {
+	t.Helper()
+	peers.Stage(peer)
+	peers.Promote(peer)
+}
+
+// Every frame that decrypts refreshes the session's activity, so a busy TCP
+// session stays protected from a replayed handshake however old it is.
+func TestServer_HandleFrameRefreshesActivity(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		internal := netip.MustParseAddr("10.0.0.2")
+		active := session.NewPeer(
+			&plaintextCrypto{plaintext: ipv4Packet(internal, netip.MustParseAddr("1.1.1.1"))},
+			nil, internal, netip.MustParseAddrPort("192.0.2.1:1"), nil,
+		)
+		peers := session.NewRepository()
+		activatePeer(t, peers, active)
+		server := &Server{tun: &onePacketTun{}, peers: peers}
+		sender := newPeerSender(newRecordingWriteCloser(), &plaintextCrypto{}, settings.DefaultEthernetMTU)
+
+		time.Sleep(settings.StaleSessionAge + 2*time.Second)
+		if err := server.handleFrame(active, sender, make([]byte, chacha20.TCPEpochPrefixSize+16)); err != nil {
+			t.Fatal(err)
+		}
+		replayed := session.NewPeer(&plaintextCrypto{}, nil, internal, netip.MustParseAddrPort("192.0.2.2:2"), nil)
+		peers.Stage(replayed)
+
+		if replayed.IsPromoted() || active.IsClosed() {
+			t.Fatal("a session that just received a frame must not be replaced at registration")
+		}
+	})
+}
+
+var errTooManyOpenFiles = errors.New("accept tcp [::]:8080: accept: too many open files")
+
+// failingListener fails every Accept, as a listener does once the process
+// runs out of file descriptors. A loop that spins on it would keep the
+// synctest clock from moving, so past spinLimit calls Accept blocks until
+// Close and the test fails on the call count instead of hanging.
+type failingListener struct {
+	accepts   atomic.Int32
+	closeOnce sync.Once
+	closed    chan struct{}
+}
+
+const spinLimit = 100
+
+func newFailingListener() *failingListener {
+	return &failingListener{closed: make(chan struct{})}
+}
+
+func (l *failingListener) Accept() (net.Conn, error) {
+	if l.accepts.Add(1) > spinLimit {
+		<-l.closed
+		return nil, net.ErrClosed
+	}
+	return nil, errTooManyOpenFiles
+}
+
+func (l *failingListener) Close() error {
+	l.closeOnce.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (*failingListener) Addr() net.Addr { return &net.TCPAddr{} }
+
+// A failing Accept is retried after a pause that starts at 5 ms and doubles up
+// to 1 s, so the loop does not spin while file descriptors are out.
+func TestRunTransport_BacksOffFailingAccept(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		listener := newFailingListener()
+		server := &Server{ctx: ctx, listener: listener}
+		started := time.Now()
+		done := make(chan error, 1)
+		go func() { done <- server.runTransport() }()
+
+		// Retries at 0, 5, 15, 35, 75, 155, 315, 635 and 1275 ms, then every
+		// second: 2275, 3275, ..., 9275 ms.
+		for _, tt := range []struct {
+			at    time.Duration
+			calls int32
+		}{
+			{100 * time.Millisecond, 5},
+			{time.Second, 8},
+			{10 * time.Second, 17},
+		} {
+			time.Sleep(time.Until(started.Add(tt.at)))
+			synctest.Wait()
+			if got := listener.accepts.Load(); got != tt.calls {
+				t.Fatalf("Accept calls by %v = %d, want %d", tt.at, got, tt.calls)
+			}
+		}
+
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("runTransport() = %v, want nil on shutdown", err)
+			}
+		default:
+			t.Fatal("runTransport did not return on shutdown")
+		}
+	})
+}
+
+// Stopping the server ends a pause at once instead of waiting it out.
+func TestRunTransport_ShutdownEndsAcceptPause(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		server := &Server{ctx: ctx, listener: newFailingListener()}
+		done := make(chan error, 1)
+		go func() { done <- server.runTransport() }()
+
+		time.Sleep(10 * time.Second) // the pause has grown to 1 s
+		synctest.Wait()
+		stoppedAt := time.Now()
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatalf("runTransport() = %v, want nil on shutdown", err)
+		}
+		if waited := time.Since(stoppedAt); waited != 0 {
+			t.Fatalf("shutdown waited %v for the pause to end, want 0", waited)
+		}
+	})
 }

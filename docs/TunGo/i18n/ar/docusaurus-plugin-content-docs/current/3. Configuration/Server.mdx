@@ -65,8 +65,8 @@ sidebar_position: 1
   },
 
   "Host": "", // النطاق/IP لإعدادات العملاء المُنشأة؛ فارغ للاكتشاف التلقائي
-  "X25519PublicKey": "<server-public-key>", // مفتاح الخادم العام؛ يُولَّد تلقائياً عند التشغيل الأول إذا لم يكن محدداً.
-  "X25519PrivateKey": "<server-private-key>", // مفتاح الخادم الخاص؛ يُولَّد تلقائياً عند التشغيل الأول إذا لم يكن محدداً.
+  "MLKEMPublicKey": "<server-mlkem-public-key>", // مفتاح الخادم العام ML-KEM-1024؛ يُولَّد تلقائياً عند التشغيل الأول إن لم يكن مُعيَّناً.
+  "MLKEMPrivateKey": "<server-mlkem-private-key>", // مفتاح الخادم الخاص ML-KEM-1024؛ يُولَّد تلقائياً عند التشغيل الأول إن لم يكن مُعيَّناً.
   "ClientCounter": 1, // عدد العملاء الذين تم إنشاؤهم
 
   "EnableTCP": true, // true لتفعيل البروتوكول وfalse لتعطيله
@@ -77,7 +77,8 @@ sidebar_position: 1
   "AllowedPeers": [
     {
       "Name": "client-1", // تسمية اختيارية للعميل
-      "PublicKey": "<client-public-key>", // مفتاح عميلك العام
+      "MLKEMPublicKey": "<client-mlkem-public-key>", // مفتاح العميل العام ML-KEM-1024
+      "PresharedKey": "<client-preshared-key>", // المفتاح المشترك مسبقاً لهذا العميل
       "Enabled": true, // السماح لهذا العميل بالاتصال
       "ClientID": 1 // معرّف العميل لتخصيص عناوينه في النفق
     }

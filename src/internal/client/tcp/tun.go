@@ -7,9 +7,11 @@ import (
 	"net/netip"
 	"time"
 
-	"tungo/internal/config/settings"
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/ip"
+	"tungo/internal/protocol/servicepacket"
+	"tungo/internal/transport/fragment"
+	transport "tungo/internal/transport/tcp"
 )
 
 type rekeyInitiator interface {
@@ -17,12 +19,14 @@ type rekeyInitiator interface {
 }
 
 type tunHandler struct {
-	ctx              context.Context
-	reader           io.Reader // abstraction over TUN device
-	egress           sender
-	rekeyInit        rekeyInitiator
-	allowedSources   map[netip.Addr]struct{}
-	controlPacketBuf [settings.DefaultEthernetMTU + chacha20.TCPOverhead]byte
+	ctx            context.Context
+	reader         io.Reader // abstraction over TUN device
+	egress         sender
+	rekeyInit      rekeyInitiator
+	allowedSources map[netip.Addr]struct{}
+	mtu            int
+	rekeyBuffer    [fragment.MaxFragmentedMessageSize + chacha20.TCPOverhead +
+		servicepacket.HeaderLen + fragment.FragmentHeaderSize]byte
 }
 
 func newTunHandler(ctx context.Context,
@@ -30,6 +34,7 @@ func newTunHandler(ctx context.Context,
 	egress sender,
 	rekeyInit rekeyInitiator,
 	allowedSources map[netip.Addr]struct{},
+	mtu int,
 ) *tunHandler {
 	return &tunHandler{
 		ctx:            ctx,
@@ -37,14 +42,13 @@ func newTunHandler(ctx context.Context,
 		egress:         egress,
 		rekeyInit:      rekeyInit,
 		allowedSources: allowedSources,
+		mtu:            mtu,
 	}
 }
 
 func (t *tunHandler) HandleTun() error {
-	// Buffer layout: [2B epoch reserved][plaintext up to MTU][16B AEAD tag capacity]
-	var buffer [settings.DefaultEthernetMTU + chacha20.TCPOverhead]byte
-	payload := buffer[chacha20.TCPEpochPrefixSize : settings.DefaultEthernetMTU+chacha20.TCPEpochPrefixSize]
-
+	buffer := make([]byte, transport.FrameBudget(t.mtu))
+	payload := buffer[chacha20.TCPEpochPrefixSize : t.mtu+chacha20.TCPEpochPrefixSize]
 	for {
 		select {
 		case <-t.ctx.Done():
@@ -68,19 +72,29 @@ func (t *tunHandler) HandleTun() error {
 				slog.Error("write to TCP failed", "err", err)
 				return err
 			}
-
-			if t.rekeyInit != nil {
-				now := time.Now().UTC()
-				dst := t.controlPacketBuf[chacha20.TCPEpochPrefixSize : chacha20.TCPEpochPrefixSize+settings.DefaultEthernetMTU]
-				servicePayload, ok, err := t.rekeyInit.MaybeBuildRekeyInit(now, dst)
+			servicePayload, ok, err := t.rekeyInit.MaybeBuildRekeyInit(
+				time.Now().UTC(),
+				t.rekeyBuffer[chacha20.TCPEpochPrefixSize:],
+			)
+			if err != nil {
+				slog.Warn("failed to prepare rekey init", "err", err)
+				continue
+			}
+			if ok {
+				fragments, err := fragment.Split(servicePayload, transport.ServicePacketBudget(t.mtu))
 				if err != nil {
-					slog.Warn("failed to prepare rekey init", "err", err)
+					slog.Warn("failed to split rekey init", "err", err)
 					continue
 				}
-				if ok {
-					spWithPrefix := t.controlPacketBuf[:chacha20.TCPEpochPrefixSize+len(servicePayload)]
-					if err := t.egress.Send(spWithPrefix); err != nil {
+				for _, fragment := range fragments {
+					n, err := servicepacket.Put(t.rekeyBuffer[chacha20.TCPEpochPrefixSize:], servicepacket.Fragment, fragment)
+					if err != nil {
+						slog.Warn("failed to encode rekey init fragment", "err", err)
+						break
+					}
+					if err := t.egress.Send(t.rekeyBuffer[:chacha20.TCPEpochPrefixSize+n]); err != nil {
 						slog.Warn("failed to send rekey init", "err", err)
+						break
 					}
 				}
 			}

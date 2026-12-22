@@ -12,12 +12,19 @@ import (
 	"time"
 
 	serverconfig "tungo/internal/config/server"
+	"tungo/internal/config/settings"
+	"tungo/internal/protocol"
+	"tungo/internal/protocol/chacha20"
 	udpcrypto "tungo/internal/protocol/chacha20/udp"
 	"tungo/internal/protocol/keys"
 	"tungo/internal/protocol/noise"
 	"tungo/internal/protocol/servicepacket"
 	"tungo/internal/server/session"
 	serverudp "tungo/internal/server/udp"
+	"tungo/internal/transport/fragment"
+	udptransport "tungo/internal/transport/udp"
+
+	noiselib "github.com/flynn/noise"
 )
 
 // Loopback clients address secondary local IPs so that a wildcard socket's
@@ -31,11 +38,16 @@ func TestUDPRepliesUseRequestDestination(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	clientPub, clientPriv, err := deriver.GenerateX25519KeyPair()
+	serverMLKEM, err := noiselib.MLKEM1024.GenerateKeypair()
 	if err != nil {
 		t.Fatal(err)
 	}
-	allowed := newAllowedPeers([]serverconfig.AllowedPeer{{PublicKey: clientPub, Enabled: true, ClientID: 1}})
+	clientMLKEM, err := noiselib.MLKEM1024.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	psk := bytes.Repeat([]byte{7}, protocol.PresharedKeyLength)
+	allowed := newAllowedPeers([]serverconfig.AllowedPeer{{MLKEMPublicKey: clientMLKEM.Public, PresharedKey: psk, Enabled: true, ClientID: 1}})
 	for _, tc := range []struct {
 		name, network, bind string
 		target              netip.Addr
@@ -71,13 +83,21 @@ func TestUDPRepliesUseRequestDestination(t *testing.T) {
 			destination := netip.AddrPortFrom(tc.target, listener.LocalAddr().(*net.UDPAddr).AddrPort().Port())
 			ctx, cancel := context.WithCancel(t.Context())
 			tunReader, tunWriter := io.Pipe()
+			cookies, err := noise.NewCookieManager()
+			if err != nil {
+				t.Fatal(err)
+			}
 			repo := session.NewRepository()
 			srv, err := serverudp.New(ctx, struct {
 				io.Reader
 				io.Writer
-			}{tunReader, io.Discard}, listener, repo, func() *noise.IKHandshake {
-				return noise.NewIKHandshakeServer(serverPub, serverPriv[:], allowed, nil, nil)
-			}, netip.MustParsePrefix("10.0.1.0/24"), netip.Prefix{})
+			}{tunReader, io.Discard}, listener, repo, noise.NewResponder(
+				serverMLKEM.Public, serverMLKEM.Private, serverPub, serverPriv[:], allowed, cookies,
+				noise.NewLoadMonitor(noise.DefaultLoadThreshold),
+				func(w io.Writer) io.Writer {
+					return fragment.NewWriter(w, udptransport.FragmentBudget(settings.DefaultMTU))
+				},
+			), netip.MustParsePrefix("10.0.1.0/24"), netip.Prefix{}, settings.DefaultMTU)
 			if err != nil {
 				cancel()
 				_ = tunReader.Close()
@@ -114,8 +134,8 @@ func TestUDPRepliesUseRequestDestination(t *testing.T) {
 				return conn
 			}
 			client := dial()
-			handshake := noise.NewIKHandshakeClient(clientPub, clientPriv[:], serverPub)
-			if err := handshake.ClientSideHandshake(client); err != nil {
+			handshake := noise.NewHandshakeClient(clientMLKEM.Public, clientMLKEM.Private, psk, serverMLKEM.Public)
+			if err := handshake.ClientSideHandshake(fragment.NewMessageReadWriter(client, client, udptransport.FragmentBudget(settings.DefaultMTU))); err != nil {
 				t.Fatalf("handshake with %s: %v", destination, err)
 			}
 			clientCrypto, _, err := udpcrypto.NewFromHandshake(handshake, false)
@@ -125,7 +145,8 @@ func TestUDPRepliesUseRequestDestination(t *testing.T) {
 			deadline := time.Now().Add(time.Second)
 			var peer *session.Peer
 			for peer == nil {
-				peer, _ = repo.GetByInternalAddrPort(netip.MustParseAddr("10.0.1.2"))
+				// Registration stages the session; it is found by its route ID.
+				peer, _ = repo.GetByRouteID(clientCrypto.RouteID())
 				if time.Now().After(deadline) {
 					t.Fatal("client was not registered")
 				}
@@ -134,8 +155,8 @@ func TestUDPRepliesUseRequestDestination(t *testing.T) {
 				}
 			}
 			payload := []byte("packet sent through Peer")
-			frame := make([]byte, udpcrypto.PayloadOffset+len(payload), udpcrypto.PayloadOffset+len(payload)+16)
-			copy(frame[udpcrypto.PayloadOffset:], payload)
+			frame := make([]byte, chacha20.UDPPayloadOffset+len(payload), chacha20.UDPOverhead+len(payload))
+			copy(frame[chacha20.UDPPayloadOffset:], payload)
 			if err := peer.Send(frame); err != nil {
 				t.Fatal(err)
 			}
@@ -161,8 +182,8 @@ func TestUDPRepliesUseRequestDestination(t *testing.T) {
 			// A valid packet from a new client port updates the destination, while
 			// the server must keep the same source address for its response.
 			roamed := dial()
-			ping := make([]byte, udpcrypto.PayloadOffset+3, udpcrypto.PayloadOffset+3+16)
-			if err := servicepacket.Encode(servicepacket.Ping, ping[udpcrypto.PayloadOffset:]); err != nil {
+			ping := make([]byte, chacha20.UDPPayloadOffset+servicepacket.HeaderLen, chacha20.UDPOverhead+servicepacket.HeaderLen)
+			if _, err := servicepacket.Put(ping[chacha20.UDPPayloadOffset:], servicepacket.Ping, nil); err != nil {
 				t.Fatal(err)
 			}
 			ciphertext, err := clientCrypto.Encrypt(ping)
@@ -172,7 +193,7 @@ func TestUDPRepliesUseRequestDestination(t *testing.T) {
 			if _, err := roamed.Write(ciphertext); err != nil {
 				t.Fatal(err)
 			}
-			if kind, ok := servicepacket.Parse(receive(roamed)); !ok || kind != servicepacket.Pong {
+			if kind, _, ok := servicepacket.Parse(receive(roamed)); !ok || kind != servicepacket.Pong {
 				t.Fatalf("response after roaming = %v, valid=%v", kind, ok)
 			}
 		})

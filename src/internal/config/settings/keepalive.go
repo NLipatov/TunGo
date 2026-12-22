@@ -11,6 +11,9 @@ const (
 	// data before tearing down the session (server unreachable).
 	PingRestartTimeout = 15 * time.Second
 
+	// StaleSessionAge  is how long a silent session counts as alive.
+	StaleSessionAge = 3 * PingInterval
+
 	// ServerIdleTimeout is how long the server waits without receiving any
 	// data before closing a client session (client presumed dead).
 	// Must be significantly larger than PingInterval to tolerate jitter.

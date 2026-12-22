@@ -70,9 +70,10 @@ Isi `DialTimeout` dengan string yang menyertakan satuan waktu: `"5s"` berarti 5 
     "DialTimeout": "5s" // Batas waktu koneksi: 5 detik
   },
 
-  "X25519PublicKey": "<server-public-key>", // Kunci publik server dari konfigurasi yang dihasilkan
-  "ClientPublicKey": "<client-public-key>", // Kunci publik klien yang terdaftar di server
-  "ClientPrivateKey": "<client-private-key>", // Kunci privat klien dari konfigurasi yang dihasilkan
+  "ServerMLKEMPublicKey": "<server-mlkem-public-key>", // Kunci publik ML-KEM-1024 server dari konfigurasi yang dihasilkan
+  "ClientMLKEMPublicKey": "<client-mlkem-public-key>", // Kunci publik ML-KEM-1024 klien yang terdaftar di server
+  "ClientMLKEMPrivateKey": "<client-mlkem-private-key>", // Kunci privat ML-KEM-1024 klien dari konfigurasi yang dihasilkan
+  "PresharedKey": "<client-preshared-key>", // Kunci pra-bagi (PSK) klien ini yang terdaftar di server
 
   // Subnet tujuan IPv4 yang dirutekan melalui VPN; di sini, tunnel penuh
   "TunnelRoutesV4": ["0.0.0.0/1", "128.0.0.0/1"],

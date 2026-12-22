@@ -15,34 +15,21 @@ import (
 // ---------------------------
 
 type mockQueue struct {
-	readResults []struct {
-		n   int
-		err error
-		buf []byte
-	}
-	readIdx  int
-	enqueued [][]byte
+	messages [][]byte // returned in order, then io.EOF
+	readErr  error    // returned instead of a message when set
 	closed   bool
 }
 
-func (m *mockQueue) Enqueue(pkt []byte) {
-	cp := make([]byte, len(pkt))
-	copy(cp, pkt)
-	m.enqueued = append(m.enqueued, cp)
-}
-
-func (m *mockQueue) ReadInto(dst []byte) (int, error) {
-	if m.readIdx >= len(m.readResults) {
-		return 0, io.EOF
+func (m *mockQueue) ReadMessage() ([]byte, error) {
+	if m.readErr != nil {
+		return nil, m.readErr
 	}
-	r := m.readResults[m.readIdx]
-	m.readIdx++
-
-	if len(dst) < r.n {
-		return 0, io.ErrShortBuffer
+	if len(m.messages) == 0 {
+		return nil, io.EOF
 	}
-	copy(dst, r.buf[:r.n])
-	return r.n, r.err
+	msg := m.messages[0]
+	m.messages = m.messages[1:]
+	return msg, nil
 }
 
 func (m *mockQueue) Close() {
@@ -113,58 +100,32 @@ func TestRegistrationConn_Write_Error(t *testing.T) {
 	}
 }
 
-// Read should call queue.ReadInto.
-func TestRegistrationConn_Read_OK(t *testing.T) {
-	q := &mockQueue{
-		readResults: []struct {
-			n   int
-			err error
-			buf []byte
-		}{
-			{n: 3, buf: []byte{0xaa, 0xbb, 0xcc}},
-		},
-	}
+// ReadMessage returns the queue's message as it is.
+func TestRegistrationConn_ReadMessage_OK(t *testing.T) {
+	q := &mockQueue{messages: [][]byte{{0xaa, 0xbb, 0xcc}}}
+	adapter := NewRegistrationConn(nil, netip.MustParseAddrPort("10.0.0.1:8888"), netip.MustParseAddr("192.0.2.1"), q)
 
-	addr := netip.MustParseAddrPort("10.0.0.1:8888")
-
-	adapter := NewRegistrationConn(nil, addr, netip.MustParseAddr("192.0.2.1"), q)
-
-	dst := make([]byte, 10)
-	n, err := adapter.Read(dst)
+	msg, err := adapter.ReadMessage()
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if n != 3 {
-		t.Fatalf("expected read 3 bytes, got %d", n)
-	}
-	if !bytes.Equal(dst[:3], []byte{0xaa, 0xbb, 0xcc}) {
-		t.Fatalf("data mismatch: %x", dst[:3])
+	if !bytes.Equal(msg, []byte{0xaa, 0xbb, 0xcc}) {
+		t.Fatalf("data mismatch: %x", msg)
 	}
 }
 
-// Read should forward errors from queue.ReadInto.
-func TestRegistrationConn_Read_Error(t *testing.T) {
-	q := &mockQueue{
-		readResults: []struct {
-			n   int
-			err error
-			buf []byte
-		}{
-			{n: 0, err: io.EOF},
-		},
-	}
-	addr := netip.MustParseAddrPort("10.0.0.1:7777")
+// ReadMessage forwards errors from the queue.
+func TestRegistrationConn_ReadMessage_Error(t *testing.T) {
+	q := &mockQueue{readErr: io.EOF}
+	adapter := NewRegistrationConn(nil, netip.MustParseAddrPort("10.0.0.1:7777"), netip.MustParseAddr("192.0.2.1"), q)
 
-	adapter := NewRegistrationConn(nil, addr, netip.MustParseAddr("192.0.2.1"), q)
-
-	_, err := adapter.Read(make([]byte, 10))
-	if err != io.EOF {
+	if _, err := adapter.ReadMessage(); !errors.Is(err, io.EOF) {
 		t.Fatalf("expected EOF, got %v", err)
 	}
 }
 
-// Close should do nothing (no panic, no close of UDP socket).
-func TestRegistrationConn_Close_NoEffect(t *testing.T) {
+// Close closes the registration's queue but not the shared UDP socket.
+func TestRegistrationConn_Close_ClosesQueueOnly(t *testing.T) {
 	q := &mockQueue{}
 	listener := listenRegistrationUDP(t)
 	addr := netip.MustParseAddrPort("10.0.0.1:6666")
@@ -174,6 +135,9 @@ func TestRegistrationConn_Close_NoEffect(t *testing.T) {
 	err := adapter.Close()
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
+	}
+	if !q.closed {
+		t.Fatal("Close must close the registration queue")
 	}
 
 	if err := listener.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {

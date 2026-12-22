@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"errors"
 	"io"
@@ -17,25 +18,30 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	noiselib "github.com/flynn/noise"
 	"golang.org/x/net/dns/dnsmessage"
 
 	clientconfig "tungo/internal/config/client"
+	serverconfig "tungo/internal/config/server"
 	"tungo/internal/config/settings"
+	"tungo/internal/protocol"
 	"tungo/internal/protocol/chacha20"
-	"tungo/internal/protocol/keys"
 	"tungo/internal/protocol/noise"
 	"tungo/internal/protocol/servicepacket"
 	transportaddr "tungo/internal/transport"
+	"tungo/internal/transport/fragment"
 	transport "tungo/internal/transport/tcp"
+	udptransport "tungo/internal/transport/udp"
 	transportws "tungo/internal/transport/ws"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 type testPeer struct {
-	PublicKey []byte
-	Enabled   bool
-	ClientID  int
+	PublicKey    []byte
+	PresharedKey []byte
+	Enabled      bool
+	ClientID     int
 }
 
 type testPeers map[string]testPeer
@@ -48,9 +54,74 @@ func newTestAllowedPeers(peers []testPeer) testPeers {
 	return lookup
 }
 
-func (p testPeers) Lookup(publicKey []byte) (int, bool, bool) {
+// Lookup returns peers as ML-KEM peers, the only kind a new client can be.
+func (p testPeers) Lookup(publicKey []byte) (serverconfig.AllowedPeer, bool) {
 	peer, found := p[string(publicKey)]
-	return peer.ClientID, peer.Enabled, found
+	if !found {
+		return serverconfig.AllowedPeer{}, false
+	}
+	return serverconfig.AllowedPeer{
+		MLKEMPublicKey: peer.PublicKey,
+		PresharedKey:   peer.PresharedKey,
+		Enabled:        peer.Enabled,
+		ClientID:       peer.ClientID,
+	}, true
+}
+
+// testKEMIdentity sets fresh ML-KEM client keys, a PSK and the server ML-KEM
+// public key on configuration, and returns a server handshake that accepts them.
+func testKEMIdentity(t *testing.T, configuration *clientconfig.Configuration) *noise.Handshake {
+	t.Helper()
+	serverX25519, err := noiselib.NewCipherSuite(noiselib.DH25519, noiselib.CipherChaChaPoly, noiselib.HashSHA256).GenerateKeypair(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverMLKEM, err := noiselib.MLKEM1024.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientMLKEM, err := noiselib.MLKEM1024.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	psk := make([]byte, protocol.PresharedKeyLength)
+	if _, err := rand.Read(psk); err != nil {
+		t.Fatal(err)
+	}
+	configuration.ServerMLKEMPublicKey = serverMLKEM.Public
+	configuration.ClientMLKEMPublicKey = clientMLKEM.Public
+	configuration.ClientMLKEMPrivateKey = clientMLKEM.Private
+	configuration.PresharedKey = psk
+	cookies, err := noise.NewCookieManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return noise.NewHandshakeServer(
+		serverMLKEM.Public,
+		serverMLKEM.Private,
+		serverX25519.Public,
+		serverX25519.Private,
+		newTestAllowedPeers([]testPeer{{PublicKey: clientMLKEM.Public, PresharedKey: psk, Enabled: true, ClientID: 1}}),
+		cookies,
+		noise.NewLoadMonitor(noise.DefaultLoadThreshold),
+		func(w io.Writer) io.Writer { return fragment.NewWriter(w, testFragmentBudget) },
+	)
+}
+
+// testFragmentBudget fits every test transport: one UDP datagram on any path
+// and one frame of the default TCP and WS limits.
+var testFragmentBudget = udptransport.FragmentBudget(settings.DefaultMTU)
+
+type remoteAddresser interface{ RemoteAddr() net.Addr }
+
+// serverHandshakeConn reads msg1 through fragment reassembly, as the server's
+// TCP registration does, and writes and reports the address through conn.
+func serverHandshakeConn(conn net.Conn) noise.ServerTransport {
+	return struct {
+		noise.MessageReader
+		io.Writer
+		remoteAddresser
+	}{fragment.NewMessageReader(conn), conn, conn}
 }
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -107,31 +178,18 @@ func connectionTestClient(t *testing.T, configuration clientconfig.Configuration
 	return client
 }
 
-func connectionTestHandshake(t *testing.T, s settings.Settings) (clientconfig.Configuration, *noise.IKHandshake) {
+func connectionTestHandshake(t *testing.T, s settings.Settings) (clientconfig.Configuration, *noise.Handshake) {
 	t.Helper()
-	deriver := &keys.DefaultKeyDeriver{}
-	serverPublic, serverPrivate, err := deriver.GenerateX25519KeyPair()
-	if err != nil {
-		t.Fatal(err)
-	}
-	clientPublic, clientPrivate, err := deriver.GenerateX25519KeyPair()
-	if err != nil {
-		t.Fatal(err)
-	}
 	configuration := testConfigurationWithSettings(s)
-	configuration.ClientPublicKey = clientPublic
-	configuration.ClientPrivateKey = clientPrivate[:]
-	configuration.X25519PublicKey = serverPublic
-	server := noise.NewIKHandshakeServer(serverPublic, serverPrivate[:],
-		newTestAllowedPeers([]testPeer{{PublicKey: clientPublic, Enabled: true, ClientID: 1}}), nil, nil)
+	server := testKEMIdentity(t, &configuration)
 	return configuration, server
 }
 
 // The transport stays open for one echo after the handshake. This verifies that
 // connect's deferred cancellation does not close an established connection.
-func connectionTestEcho(t *testing.T, handshake *noise.IKHandshake, conn net.Conn) {
+func connectionTestEcho(t *testing.T, handshake *noise.Handshake, conn net.Conn) {
 	t.Helper()
-	if _, err := handshake.ServerSideHandshake(conn); err != nil {
+	if _, err := handshake.ServerSideHandshake(serverHandshakeConn(conn)); err != nil {
 		t.Errorf("server handshake: %v", err)
 		return
 	}
@@ -152,7 +210,7 @@ func connectionTestWSHandler(t *testing.T, ctx context.Context, handle func(net.
 		defer func() { _ = conn.CloseNow() }()
 		stop := context.AfterFunc(ctx, func() { _ = conn.CloseNow() })
 		defer stop()
-		framed, err := transport.NewFramedConn(transportws.NewConn(ctx, conn, nil, nil),
+		framed, err := transport.NewFramedConn(transportws.NewConn(ctx, conn, nil, nil, settings.DefaultEthernetMTU),
 			settings.DefaultEthernetMTU+chacha20.TCPOverhead)
 		if err != nil {
 			t.Error(err)
@@ -163,23 +221,54 @@ func connectionTestWSHandler(t *testing.T, ctx context.Context, handle func(net.
 }
 
 // A single peer is sufficient for these local UDP handshake fixtures.
+// Like the server's registration queue, Read assembles datagrams tagged
+// fragment.Marker into a whole message and passes others through.
 type connectionTestUDPConn struct {
 	*net.UDPConn
-	peer  *net.UDPAddr
-	first []byte
+	peer      *net.UDPAddr
+	first     []byte
+	assembler fragment.Assembler
+}
+
+func (c *connectionTestUDPConn) ReadMessage() ([]byte, error) {
+	buf := make([]byte, fragment.MaxFragmentedMessageSize)
+	n, err := c.Read(buf)
+	if err != nil {
+		return nil, err
+	}
+	return buf[:n], nil
 }
 
 func (c *connectionTestUDPConn) Read(p []byte) (int, error) {
+	for {
+		datagram, err := c.readDatagram()
+		if err != nil {
+			return 0, err
+		}
+		if len(datagram) == 0 || datagram[0] != fragment.Marker {
+			return copy(p, datagram), nil
+		}
+		msg, done, err := c.assembler.Assemble(datagram[1:])
+		if err != nil || !done {
+			continue
+		}
+		return copy(p, msg), nil
+	}
+}
+
+func (c *connectionTestUDPConn) readDatagram() ([]byte, error) {
 	if c.first != nil {
-		n := copy(p, c.first)
+		datagram := c.first
 		c.first = nil
-		return n, nil
+		return datagram, nil
 	}
-	n, peer, err := c.ReadFromUDP(p)
-	if err == nil {
-		c.peer = peer
+	buf := make([]byte, settings.DefaultEthernetMTU+chacha20.UDPOverhead)
+	n, peer, err := c.ReadFromUDP(buf)
+	if err != nil {
+		return nil, err
 	}
-	return n, err
+	c.peer = peer
+	return buf[:n], nil
 }
 
 func (c *connectionTestUDPConn) RemoteAddr() net.Addr { return c.peer }
@@ -333,7 +422,7 @@ func TestDialTCP_Success(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	adapter, err := dialTCP(ctx, ap.String())
+	adapter, err := dialTCP(ctx, ap.String(), settings.DefaultEthernetMTU)
 	if err != nil {
 		t.Fatalf("dialTCP failed: %v", err)
 	}
@@ -354,7 +443,7 @@ func TestDialTCP_Refused(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 
-	adapter, err := dialTCP(ctx, ap.String())
+	adapter, err := dialTCP(ctx, ap.String(), settings.DefaultEthernetMTU)
 	if err == nil {
 		_ = adapter.Close()
 		t.Fatalf("expected error dialing to closed port")
@@ -386,7 +475,7 @@ func TestDialWS_Success(t *testing.T) {
 	host, port, shutdown := ConnectionFactoryMockWSServer(t)
 	defer shutdown()
 
-	adapter, err := dialWS(context.Background(), context.Background(), "ws", net.JoinHostPort(host, port), "")
+	adapter, err := dialWS(context.Background(), context.Background(), "ws", net.JoinHostPort(host, port), "", settings.DefaultEthernetMTU)
 	if err != nil {
 		t.Fatalf("dialWS failed: %v", err)
 	}
@@ -404,7 +493,7 @@ func TestDialWS_Success_DomainEndpointHasRemoteAddr(t *testing.T) {
 	_, port, shutdown := ConnectionFactoryMockWSServer(t)
 	defer shutdown()
 
-	adapter, err := dialWS(context.Background(), context.Background(), "ws", net.JoinHostPort("localhost", port), "")
+	adapter, err := dialWS(context.Background(), context.Background(), "ws", net.JoinHostPort("localhost", port), "", settings.DefaultEthernetMTU)
 	if err != nil {
 		t.Fatalf("dialWS failed: %v", err)
 	}
@@ -420,7 +509,7 @@ func TestDialWS_Success_DomainEndpointHasRemoteAddr(t *testing.T) {
 func TestDialWS_Error_NoServer(t *testing.T) {
 	t.Parallel()
 	// Use a port with no WS server
-	adapter, err := dialWS(context.Background(), context.Background(), "ws", net.JoinHostPort("127.0.0.1", "1"), "")
+	adapter, err := dialWS(context.Background(), context.Background(), "ws", net.JoinHostPort("127.0.0.1", "1"), "", settings.DefaultEthernetMTU)
 	if err == nil {
 		_ = adapter.Close()
 		t.Fatalf("expected error when no WS server is listening")
@@ -544,7 +633,7 @@ func (t *cfBlockingTransport) Close() error {
 func TestHandshake_ConfigurationErrorClosesAdapter(t *testing.T) {
 	client := newTestClient(t)
 	tr := &cfUnitTransport{}
-	conn, crypto, rekey, err := client.handshake(t.Context(), tr, settings.TCP)
+	conn, crypto, rekey, err := client.handshake(t.Context(), tr, testFragmentBudget, settings.TCP)
 	if err == nil || conn != nil || crypto != nil || rekey != nil {
 		t.Fatalf("handshake with no configuration: conn=%v crypto=%v rekey=%v err=%v", conn, crypto, rekey, err)
 	}
@@ -561,6 +650,7 @@ func TestHandshake_HandshakeError_ClosesAdapter(t *testing.T) {
 	_, _, _, err := client.handshake(
 		context.Background(),
 		tr,
+		testFragmentBudget,
 		settings.TCP,
 	)
 	if !errors.Is(err, io.ErrUnexpectedEOF) {
@@ -579,11 +669,17 @@ func TestHandshake_CancelClosesAdapter(t *testing.T) {
 
 	errCh := make(chan error, 1)
 	go func() {
-		_, _, _, err := client.handshake(ctx, transport, settings.TCP)
+		_, _, _, err := client.handshake(ctx, transport, testFragmentBudget, settings.TCP)
 		errCh <- err
 	}()
 
-	<-transport.readStarted
+	select {
+	case <-transport.readStarted:
+	case err := <-errCh:
+		t.Fatalf("handshake ended before reading msg2: %v", err)
+	case <-time.After(time.Second):
+		t.Fatal("handshake did not start reading msg2")
+	}
 	cancel()
 
 	select {
@@ -607,7 +703,7 @@ func TestDialErrorBranches(t *testing.T) {
 	defer cancel()
 
 	t.Run("dialTCP error", func(t *testing.T) {
-		_, err := dialTCP(ctx, "127.0.0.1:1")
+		_, err := dialTCP(ctx, "127.0.0.1:1", settings.DefaultEthernetMTU)
 		if err == nil {
 			t.Fatal("expected dialTCP error")
 		}
@@ -625,7 +721,7 @@ func TestDialErrorBranches(t *testing.T) {
 	})
 
 	t.Run("dialWS error", func(t *testing.T) {
-		_, err := dialWS(ctx, context.Background(), "ws", net.JoinHostPort("127.0.0.1", "1"), "")
+		_, err := dialWS(ctx, context.Background(), "ws", net.JoinHostPort("127.0.0.1", "1"), "", settings.DefaultEthernetMTU)
 		if err == nil {
 			t.Fatal("expected dialWS error")
 		}
@@ -640,24 +736,25 @@ func TestHandshake_Success(t *testing.T) {
 	defer func() { _ = clientConn.Close() }()
 	defer func() { _ = serverConn.Close() }()
 
-	clientAdapter, err := transport.NewFramedConn(clientConn, 2048)
+	clientAdapter, err := transport.NewFramedConn(clientConn, 8192)
 	if err != nil {
 		t.Fatalf("client framing adapter failed: %v", err)
 	}
-	serverAdapter, err := transport.NewFramedConn(serverConn, 2048)
+	serverAdapter, err := transport.NewFramedConn(serverConn, 8192)
 	if err != nil {
 		t.Fatalf("server framing adapter failed: %v", err)
 	}
 
 	serverErrCh := make(chan error, 1)
 	go func() {
-		_, serr := serverHS.ServerSideHandshake(serverAdapter)
+		_, serr := serverHS.ServerSideHandshake(serverHandshakeConn(serverAdapter))
 		serverErrCh <- serr
 	}()
 
 	adapter, crypto, coordinator, err := client.handshake(
 		context.Background(),
 		clientAdapter,
+		testFragmentBudget,
 		settings.TCP,
 	)
 	if err != nil {
@@ -669,15 +766,17 @@ func TestHandshake_Success(t *testing.T) {
 	if serr := <-serverErrCh; serr != nil {
 		t.Fatalf("server handshake failed: %v", serr)
 	}
+	// The client builds RekeyInitV3 whole before splitting it: an ML-KEM init
+	// is larger than one MTU.
 	init, ok, err := coordinator.MaybeBuildRekeyInit(
 		time.Now().Add(settings.DefaultRekeyInterval+time.Second),
-		make([]byte, settings.DefaultEthernetMTU),
+		make([]byte, fragment.MaxFragmentedMessageSize),
 	)
 	if err != nil || !ok {
-		t.Fatalf("build negotiated rekey init: ok=%v err=%v", ok, err)
+		t.Fatalf("build rekey init: ok=%v err=%v", ok, err)
 	}
-	if kind, parsed := servicepacket.Parse(init); !parsed || kind != servicepacket.RekeyInitV2 {
-		t.Fatalf("unexpected negotiated rekey type: kind=%v parsed=%v", kind, parsed)
+	if kind, _, parsed := servicepacket.Parse(init); !parsed || kind != servicepacket.RekeyInitV3 {
+		t.Fatalf("unexpected rekey type: kind=%v parsed=%v", kind, parsed)
 	}
 }
 
@@ -863,7 +962,12 @@ func TestConnect_TriesAllDomainAddresses(t *testing.T) {
 		t.Run(protocol.String(), func(t *testing.T) {
 			// The first address has no listener. The second must still be tried.
 			connectionTestDNS(t, "127.0.0.2", "127.0.0.1")
-			s := settings.Settings{Network: settings.Network{Server: settings.Host{Domain: "connect.test"}}, Protocol: protocol}
+			s := settings.Settings{
+				Network:  settings.Network{Server: settings.Host{Domain: "connect.test"}},
+				Protocol: protocol,
+				// Short, so the unreachable first address does not take the default timeout.
+				DialTimeout: settings.HumanReadableDuration(300 * time.Millisecond),
+			}
 			configuration, handshake := connectionTestHandshake(t, s)
 			port := connectionTestListen(t, protocol, "127.0.0.1", 0, func(conn net.Conn) {
 				connectionTestEcho(t, handshake, conn)
@@ -920,19 +1024,21 @@ func TestConnect_HandshakeFailureFallsBack(t *testing.T) {
 				started := make(chan struct{})
 				closed := make(chan struct{})
 				connectionTestListen(t, protocol, "127.0.0.1", port, func(conn net.Conn) {
-					buf := make([]byte, settings.DefaultEthernetMTU)
-					if _, err := conn.Read(buf); err != nil {
+					// msg1 arrives as fragments; read it as one message.
+					reader := fragment.NewMessageReader(conn)
+					if _, err := reader.ReadMessage(); err != nil {
 						t.Errorf("first handshake request: %v", err)
 						return
 					}
 					close(started)
 					if failure == "invalid response" {
-						if _, err := conn.Write([]byte{0}); err != nil {
+						// Not the fragment marker: the client takes it as a whole, invalid msg2.
+						if _, err := conn.Write([]byte{0xFF}); err != nil {
 							t.Errorf("reject handshake: %v", err)
 							return
 						}
 					}
-					if _, err := conn.Read(buf); err == nil {
+					if _, err := reader.ReadMessage(); err == nil {
 						t.Error("unexpected packet after failed handshake")
 					}
 					close(closed)
@@ -1028,12 +1134,14 @@ func TestConnect_DNSFailureStillTriesExplicitAddress(t *testing.T) {
 			connectionTestDNS(t)
 			started := make(chan struct{})
 			port := connectionTestListen(t, protocol, "127.0.0.1", 0, func(conn net.Conn) {
-				if _, err := conn.Read(make([]byte, settings.DefaultEthernetMTU)); err != nil {
+				// msg1 arrives as fragments; read it as one message.
+				reader := fragment.NewMessageReader(conn)
+				if _, err := reader.ReadMessage(); err != nil {
 					t.Errorf("handshake request: %v", err)
 					return
 				}
 				close(started)
-				_, _ = conn.Read(make([]byte, settings.DefaultEthernetMTU))
+				_, _ = reader.ReadMessage()
 			})
 			s := settings.Settings{Network: settings.Network{Server: settings.Host{Domain: "connect.test", IPv4: "127.0.0.1"}, Port: port}, Protocol: protocol}
 			configuration, _ := connectionTestHandshake(t, s)
@@ -1053,6 +1161,60 @@ func TestConnect_DNSFailureStillTriesExplicitAddress(t *testing.T) {
 				t.Fatal("failed attempts returned session state")
 			}
 		})
+	}
+}
+
+// msg1 travels as tagged fragments, but the session must get the plain conn:
+// tunnel datagrams go out whole, never through the fragmenting handshake conn.
+func TestConnect_UDPSessionDatagramsAreNotFragmented(t *testing.T) {
+	s := connectionTestSettings("127.0.0.1", 0, settings.UDP)
+	configuration, handshake := connectionTestHandshake(t, s)
+	handshakeDatagrams := make(chan int, 1)
+	sessionDatagram := make(chan []byte, 1)
+	port := connectionTestListen(t, settings.UDP, "127.0.0.1", 0, func(conn net.Conn) {
+		udpConn := conn.(*connectionTestUDPConn)
+		fragmented := udpConn.first[0] == fragment.Marker
+		if _, err := handshake.ServerSideHandshake(udpConn); err != nil {
+			t.Errorf("server handshake: %v", err)
+			return
+		}
+		if !fragmented {
+			t.Error("msg1 was not sent as tagged fragments")
+		}
+		handshakeDatagrams <- 1
+		buf := make([]byte, settings.DefaultEthernetMTU)
+		n, _, err := udpConn.ReadFromUDP(buf) // raw: bypass test assembly
+		if err != nil {
+			t.Errorf("read session datagram: %v", err)
+			return
+		}
+		sessionDatagram <- buf[:n]
+	})
+	configuration.UDPSettings.Port = port
+	client := connectionTestClient(t, configuration)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	conn, _, _, err := client.connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	if _, ok := conn.(*net.UDPConn); !ok {
+		t.Fatalf("connect returned %T as the session transport, want the plain *net.UDPConn", conn)
+	}
+	<-handshakeDatagrams
+
+	if _, err := conn.Write([]byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-sessionDatagram:
+		if string(got) != "ping" {
+			t.Fatalf("session datagram = %x, want %x as is", got, "ping")
+		}
+	case <-ctx.Done():
+		t.Fatal("session datagram did not arrive")
 	}
 }
 

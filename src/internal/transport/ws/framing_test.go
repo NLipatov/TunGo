@@ -45,7 +45,7 @@ func TestFramedConn_WebSocketClose(t *testing.T) {
 					return
 				}
 				defer func() { _ = conn.CloseNow() }()
-				framed, err := tcp.NewFramedConn(NewConn(ctx, conn, nil, nil), settings.DefaultEthernetMTU)
+				framed, err := tcp.NewFramedConn(NewConn(ctx, conn, nil, nil, settings.DefaultEthernetMTU), settings.DefaultEthernetMTU)
 				if err != nil {
 					result <- err
 					return
@@ -167,7 +167,7 @@ func TestFramedConn_WebSocketMessagesAndLegacyPeer(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { _ = conn.CloseNow() }()
-			framed, err := tcp.NewFramedConn(NewConn(ctx, conn, nil, nil), legacyLimit)
+			framed, err := tcp.NewFramedConn(NewConn(ctx, conn, nil, nil, settings.DefaultEthernetMTU), legacyLimit)
 			if err != nil {
 				t.Fatal(err)
 			}

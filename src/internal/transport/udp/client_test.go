@@ -1,12 +1,15 @@
 package udp
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"net"
 	"os"
 	"testing"
 	"time"
+
+	"tungo/internal/config/settings"
 )
 
 // helper: returns client-side adapter and matching UDP server socket
@@ -24,7 +27,7 @@ func newPair(tb testing.TB) (*clientConn, *net.UDPConn) {
 	}
 
 	// Keep writes bounded; reads are interrupted by closing the connection.
-	ad := NewClientConn(client, time.Second)
+	ad := NewClientConn(client, time.Second, settings.MaximumMTU)
 	return ad.(*clientConn), server
 }
 
@@ -93,14 +96,14 @@ func TestReadFastPath(t *testing.T) {
 	defer func() { _ = ad.Close() }()
 	defer func() { _ = srv.Close() }()
 
-	msg := []byte("fast path")
+	msg := bytes.Repeat([]byte{0xa5}, FrameBudget(settings.MaximumMTU))
 	if _, err := srv.WriteToUDP(msg, ad.conn.LocalAddr().(*net.UDPAddr)); err != nil {
 		t.Fatalf("server write: %v", err)
 	}
 
-	buffer := make([]byte, len(ad.buf))
-	if n, err := ad.Read(buffer); err != nil || string(buffer[:n]) != string(msg) {
-		t.Fatalf("Read = (%q, %v), want (%q, nil)", buffer[:n], err, msg)
+	buffer := make([]byte, len(msg))
+	if n, err := ad.Read(buffer); err != nil || !bytes.Equal(buffer[:n], msg) {
+		t.Fatalf("Read = (%d bytes, %v), want full %d-byte datagram", n, err, len(msg))
 	}
 }
 

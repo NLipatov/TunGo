@@ -92,6 +92,69 @@ func TestFilePrepareCreatesConfigurationWithKeys(t *testing.T) {
 	if err := validateX25519KeyPair(configuration.X25519PublicKey, configuration.X25519PrivateKey); err != nil {
 		t.Fatalf("prepared configuration has no valid key pair: %v", err)
 	}
+	if err := validateMLKEM1024KeyPair(configuration.MLKEMPublicKey, configuration.MLKEMPrivateKey); err != nil {
+		t.Fatalf("prepared configuration has no valid ML-KEM key pair: %v", err)
+	}
+}
+
+func TestFilePrepareMLKEMKeys(t *testing.T) {
+	t.Run("preserves existing keys across prepares", func(t *testing.T) {
+		file := NewFile(filepath.Join(t.TempDir(), "server_configuration.json"))
+		if err := file.Prepare(); err != nil {
+			t.Fatal(err)
+		}
+		first, err := file.Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := file.Prepare(); err != nil {
+			t.Fatal(err)
+		}
+		second, err := file.Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(first.MLKEMPublicKey, second.MLKEMPublicKey) ||
+			!bytes.Equal(first.MLKEMPrivateKey, second.MLKEMPrivateKey) {
+			t.Fatal("Prepare replaced an existing ML-KEM key pair")
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(*Configuration)
+	}{
+		{"mismatched public key", func(c *Configuration) { c.MLKEMPublicKey[0] ^= 1 }},
+		{"public key only", func(c *Configuration) { c.MLKEMPrivateKey = nil }},
+		{"private key only", func(c *Configuration) { c.MLKEMPublicKey = nil }},
+		{"short private key", func(c *Configuration) { c.MLKEMPrivateKey = c.MLKEMPrivateKey[:32] }},
+	} {
+		t.Run("rejects "+tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "server_configuration.json")
+			file := NewFile(path)
+			if err := file.Prepare(); err != nil {
+				t.Fatal(err)
+			}
+			configuration, err := file.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.mutate(configuration)
+			writeServerConfiguration(t, path, *configuration)
+
+			if err := file.Prepare(); err == nil || !strings.Contains(err.Error(), "ML-KEM-1024") {
+				t.Fatalf("expected ML-KEM key pair error, got %v", err)
+			}
+			after, err := file.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(after.MLKEMPublicKey, configuration.MLKEMPublicKey) ||
+				!bytes.Equal(after.MLKEMPrivateKey, configuration.MLKEMPrivateKey) {
+				t.Fatal("an invalid ML-KEM key pair must not be overwritten")
+			}
+		})
+	}
 }
 
 func TestFilePrepareKeepsExistingConfiguration(t *testing.T) {
@@ -255,7 +318,7 @@ func TestFileMutationPersistsEnvironmentOverrides(t *testing.T) {
 	configuration := newConfiguration()
 	configuration.Host = "configured.example"
 	configuration.AllowedPeers = []AllowedPeer{{
-		Name: "one", PublicKey: make([]byte, 32), Enabled: true, ClientID: 1,
+		Name: "one", X25519PublicKey: make([]byte, 32), Enabled: true, ClientID: 1,
 	}}
 	writeServerConfiguration(t, path, *configuration)
 	t.Setenv("Host", "environment.example")
@@ -465,7 +528,7 @@ func TestFilePeerMutationsAndCopies(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "server_configuration.json")
 	configuration := newConfiguration()
 	configuration.AllowedPeers = []AllowedPeer{{
-		Name: "one", PublicKey: make([]byte, 32), Enabled: true, ClientID: 1,
+		Name: "one", X25519PublicKey: make([]byte, 32), Enabled: true, ClientID: 1,
 	}}
 	writeServerConfiguration(t, path, *configuration)
 	file := NewFile(path)
@@ -474,12 +537,12 @@ func TestFilePeerMutationsAndCopies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	peers[0].PublicKey[0] = 9
+	peers[0].X25519PublicKey[0] = 9
 	again, err := file.Peers()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if again[0].PublicKey[0] != 0 {
+	if again[0].X25519PublicKey[0] != 0 {
 		t.Fatal("Peers returned an aliased public key")
 	}
 	if err := file.SetPeerEnabled(2, false); err == nil {

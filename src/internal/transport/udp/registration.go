@@ -10,7 +10,7 @@ import (
 )
 
 type registrationQueue interface {
-	ReadInto(dst []byte) (int, error)
+	ReadMessage() ([]byte, error)
 	Close()
 }
 
@@ -46,8 +46,8 @@ func NewRegistrationConn(
 	return a
 }
 
-func (t *registrationConn) Read(p []byte) (int, error) {
-	return t.queue.ReadInto(p)
+func (t *registrationConn) ReadMessage() ([]byte, error) {
+	return t.queue.ReadMessage()
 }
 
 func (t *registrationConn) Write(p []byte) (int, error) {
@@ -57,6 +57,7 @@ func (t *registrationConn) Write(p []byte) (int, error) {
 
 func (t *registrationConn) Close() error {
 	// The server owns the shared socket; the registrar owns the queue.
+	t.queue.Close()
 	return nil
 }
 

@@ -2,7 +2,6 @@ package udp
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -12,14 +11,13 @@ import (
 	"tungo/internal/config/settings"
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/servicepacket"
+	udptransport "tungo/internal/transport/udp"
 
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
-type transportRekey interface {
-	ObservePeerEpoch(epoch uint16)
-	ActivateSendEpoch(epoch uint16)
-	HandleRekeyAck(carrierEpoch uint16, plaindata []byte) (ok bool, err error)
+type serviceHandler interface {
+	Handle(carrierEpoch uint16, plaintext []byte) (bool, error)
 }
 
 type transportHandler struct {
@@ -27,11 +25,13 @@ type transportHandler struct {
 	reader         io.Reader
 	writer         io.Writer
 	crypto         chacha20.Crypto
-	rekey          transportRekey
 	egress         sender
 	lastPingSentAt time.Time
 	pingBuf        []byte
 	readActivity   *stopwatch.Stopwatch
+	rekey          rekeySession
+	serviceHandler serviceHandler
+	mtu            int
 }
 
 func newTransportHandler(
@@ -39,25 +39,28 @@ func newTransportHandler(
 	reader io.Reader,
 	writer io.Writer,
 	crypto chacha20.Crypto,
-	rekey transportRekey,
 	egress sender,
+	rekey rekeySession,
+	serviceHandler serviceHandler,
+	mtu int,
 ) *transportHandler {
-	const pingLen = udpPayloadOffset + 3
+	const pingLen = chacha20.UDPPayloadOffset + servicepacket.HeaderLen
 	return &transportHandler{
-		ctx:          ctx,
-		reader:       reader,
-		writer:       writer,
-		crypto:       crypto,
-		rekey:        rekey,
-		egress:       egress,
-		pingBuf:      make([]byte, pingLen, pingLen+chacha20poly1305.Overhead),
-		readActivity: stopwatch.New(),
+		ctx:            ctx,
+		reader:         reader,
+		writer:         writer,
+		crypto:         crypto,
+		egress:         egress,
+		pingBuf:        make([]byte, pingLen, pingLen+chacha20poly1305.Overhead),
+		readActivity:   stopwatch.New(),
+		rekey:          rekey,
+		serviceHandler: serviceHandler,
+		mtu:            mtu,
 	}
 }
 
 func (t *transportHandler) HandleTransport() error {
-	var buffer [settings.DefaultEthernetMTU + chacha20.UDPOverhead]byte
-
+	buffer := make([]byte, udptransport.FrameBudget(t.mtu))
 	for {
 		select {
 		case <-t.ctx.Done():
@@ -83,7 +86,7 @@ func (t *transportHandler) handleDatagram(pkt []byte) (int, error) {
 		return 0, nil
 	}
 
-	decrypted, carrierEpoch, decryptionErr := t.crypto.Decrypt(pkt)
+	plaintext, epoch, decryptionErr := t.crypto.Decrypt(pkt)
 	if decryptionErr != nil {
 		// Drop undecryptable packets without terminating session.
 		// If session is truly broken, keepalive timeout will detect it.
@@ -91,60 +94,19 @@ func (t *transportHandler) handleDatagram(pkt []byte) (int, error) {
 		return 0, nil
 	}
 	t.readActivity.Reset()
-
-	if t.rekey != nil {
-		// Authentication proves the peer epoch; UDP uses the same event to promote send.
-		t.rekey.ObservePeerEpoch(carrierEpoch)
-		t.rekey.ActivateSendEpoch(carrierEpoch)
-	}
-
-	if handled, err := t.handleControlplane(carrierEpoch, decrypted); handled {
+	t.rekey.ObservePeerEpoch(epoch)
+	t.rekey.ActivateSendEpoch(epoch)
+	if handled, err := t.serviceHandler.Handle(epoch, plaintext); handled {
 		return 0, err
 	}
-
-	_, writeErr := t.writer.Write(decrypted)
+	_, writeErr := t.writer.Write(plaintext)
 	if writeErr != nil {
 		if t.ctx.Err() != nil {
 			return 0, nil
 		}
 		return 0, fmt.Errorf("failed to write to TUN: %s", writeErr)
 	}
-	return len(decrypted), nil
-}
-
-// errEpochExhausted is returned when server signals epoch exhaustion.
-// Client should reconnect with a fresh handshake.
-var errEpochExhausted = errors.New("epoch exhausted; reconnect required")
-
-func (t *transportHandler) handleControlplane(
-	carrierEpoch uint16,
-	plaintext []byte,
-) (handled bool, err error) {
-	spType, spOk := servicepacket.Parse(plaintext)
-	if !spOk {
-		return false, nil
-	}
-
-	switch spType {
-	case servicepacket.EpochExhausted:
-		// Server cannot create new epochs - reconnect immediately.
-		slog.Warn("received EpochExhausted from server, initiating reconnect")
-		return true, errEpochExhausted
-	case servicepacket.RekeyAck, servicepacket.RekeyAckV2:
-		if t.rekey == nil {
-			return true, nil
-		}
-		if _, err := t.rekey.HandleRekeyAck(carrierEpoch, plaintext); err != nil {
-			slog.Error("rekey ack install/apply failed", "err", err)
-			if errors.Is(err, chacha20.ErrEpochExhausted) {
-				return true, errEpochExhausted
-			}
-		}
-		return true, nil
-	default:
-		// ignore unknown service_packet packets (including Pong — recv timer already reset above)
-		return true, nil
-	}
+	return len(plaintext), nil
 }
 
 func (t *transportHandler) checkLiveness() error {
@@ -152,8 +114,7 @@ func (t *transportHandler) checkLiveness() error {
 	if idleFor > settings.PingRestartTimeout {
 		return fmt.Errorf("server unreachable (no data for %s)", settings.PingRestartTimeout)
 	}
-	if t.egress != nil &&
-		idleFor > settings.PingInterval &&
+	if idleFor > settings.PingInterval &&
 		time.Since(t.lastPingSentAt) > settings.PingInterval {
 		t.sendPing()
 	}
@@ -161,11 +122,12 @@ func (t *transportHandler) checkLiveness() error {
 }
 
 func (t *transportHandler) sendPing() {
-	payload := t.pingBuf[udpPayloadOffset:]
-	if err := servicepacket.Encode(servicepacket.Ping, payload); err != nil {
+	n, err := servicepacket.Put(t.pingBuf[chacha20.UDPPayloadOffset:], servicepacket.Ping, nil)
+	if err != nil {
+		slog.Warn("keepalive failed to encode ping", "err", err)
 		return
 	}
-	if err := t.egress.Send(t.pingBuf[:]); err != nil {
+	if err := t.egress.Send(t.pingBuf[:chacha20.UDPPayloadOffset+n]); err != nil {
 		return
 	}
 	t.lastPingSentAt = time.Now()

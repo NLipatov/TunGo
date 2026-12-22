@@ -15,10 +15,10 @@
     "message": "Penggunaan RAM rendah"
   },
   "feature.secure.title": {
-    "message": "Kriptografi modern"
+    "message": "Kriptografi pasca-kuantum"
   },
   "feature.secure.description": {
-    "message": "Noise IK, X25519, dan ChaCha20-Poly1305."
+    "message": "ML-KEM-1024, kunci pra-bagi per klien, dan ChaCha20-Poly1305."
   },
   "feature.multiTransport.title": {
     "message": "Tiga pilihan koneksi"

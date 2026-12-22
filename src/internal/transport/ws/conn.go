@@ -6,8 +6,8 @@ import (
 	"io"
 	"net"
 	"time"
-	"tungo/internal/config/settings"
-	"tungo/internal/protocol/chacha20"
+
+	transport "tungo/internal/transport/tcp"
 
 	"github.com/coder/websocket"
 )
@@ -17,9 +17,6 @@ type socket interface {
 	Write(context.Context, websocket.MessageType, []byte) error
 	Close(websocket.StatusCode, string) error
 }
-
-// Keep messages within the receive limit of existing servers.
-const maxMessagePayload = settings.DefaultEthernetMTU + chacha20.TCPOverhead
 
 var _ net.Conn = (*Conn)(nil)
 
@@ -31,18 +28,21 @@ type Conn struct {
 	lAddr                       net.Addr
 	rAddr                       net.Addr
 	readDeadline, writeDeadline time.Time
+	mtu                         int
 }
 
 func NewConn(
 	ctx context.Context,
 	conn *websocket.Conn,
 	lAddr, rAddr net.Addr,
+	mtu int,
 ) *Conn {
 	return &Conn{
 		ctx:   ctx,
 		conn:  conn,
 		lAddr: lAddr,
 		rAddr: rAddr,
+		mtu:   mtu,
 	}
 }
 
@@ -62,7 +62,7 @@ func (a *Conn) Write(data []byte) (int, error) {
 
 	// Balance oversized writes across messages instead of emitting a tiny tail
 	// when the framing prefix takes a full-size payload over the old peer limit.
-	messages := 1 + (len(data)-1)/maxMessagePayload
+	messages := 1 + (len(data)-1)/transport.FrameBudget(a.mtu)
 	messageSize := 1 + (len(data)-1)/messages
 	written := 0
 	for written < len(data) {

@@ -6,7 +6,6 @@ import (
 	"io"
 	"sync"
 
-	"tungo/internal/config/settings"
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/server/session"
 	transport "tungo/internal/transport/tcp"
@@ -15,25 +14,16 @@ import (
 var errSendQueueFull = errors.New("send queue full")
 
 const (
-	frameCap = settings.DefaultEthernetMTU + chacha20.TCPOverhead
 	batchCap = 1024 * 64
 )
 
-type frame = [frameCap]byte
-
-var pool = sync.Pool{
-	New: func() any {
-		return new(frame)
-	},
-}
-
 type dataSendTask struct {
-	data *frame
+	data *[]byte
 	n    int
 }
 
 type controlSendTask struct {
-	data  *frame
+	data  *[]byte
 	n     int
 	after func()
 }
@@ -48,25 +38,36 @@ type peerSender struct {
 	done, closing chan struct{}
 	closeOnce     sync.Once
 	err           error
+	bufferPool    sync.Pool
+	maxFrameSize  int
 }
 
 func newPeerSender(
 	writeCloser io.WriteCloser,
 	crypto interface {
 		Encrypt([]byte) ([]byte, error)
-	}) *peerSender {
+	},
+	mtu int,
+) *peerSender {
 	return &peerSender{
-		writeCloser: writeCloser,
-		crypto:      crypto,
-		controlq:    make(chan controlSendTask, 4),
-		dataq:       make(chan dataSendTask, 1024),
-		closing:     make(chan struct{}),
-		done:        make(chan struct{}),
+		writeCloser:  writeCloser,
+		crypto:       crypto,
+		controlq:     make(chan controlSendTask, 4),
+		dataq:        make(chan dataSendTask, 1024),
+		closing:      make(chan struct{}),
+		done:         make(chan struct{}),
+		maxFrameSize: transport.FrameBudget(mtu),
+		bufferPool: sync.Pool{
+			New: func() any {
+				buffer := make([]byte, transport.FrameBudget(mtu))
+				return &buffer
+			},
+		},
 	}
 }
 
 func (p *peerSender) Send(plaintext []byte) error {
-	if len(plaintext)+chacha20.TCPOverhead > frameCap {
+	if len(plaintext)+chacha20.TCPOverhead > p.maxFrameSize {
 		return io.ErrShortBuffer
 	}
 	select {
@@ -76,22 +77,22 @@ func (p *peerSender) Send(plaintext []byte) error {
 		return session.ErrPeerClosed
 	default:
 	}
-	buf := pool.Get().(*frame)
-	copied := copy(buf[chacha20.TCPEpochPrefixSize:], plaintext)
+	buf := p.bufferPool.Get().(*[]byte)
+	copied := copy((*buf)[chacha20.TCPEpochPrefixSize:], plaintext)
 	select {
 	case p.dataq <- dataSendTask{
 		data: buf,
 		n:    chacha20.TCPEpochPrefixSize + copied,
 	}:
 	default:
-		pool.Put(buf)
+		p.bufferPool.Put(buf)
 		return errSendQueueFull
 	}
 	return nil
 }
 
 func (p *peerSender) SendControl(plaintext []byte, after func()) error {
-	if len(plaintext)+chacha20.TCPOverhead > frameCap {
+	if len(plaintext)+chacha20.TCPOverhead > p.maxFrameSize {
 		return io.ErrShortBuffer
 	}
 	select {
@@ -101,14 +102,14 @@ func (p *peerSender) SendControl(plaintext []byte, after func()) error {
 		return session.ErrPeerClosed
 	default:
 	}
-	buf := pool.Get().(*frame)
-	copied := copy(buf[chacha20.TCPEpochPrefixSize:], plaintext)
+	buf := p.bufferPool.Get().(*[]byte)
+	copied := copy((*buf)[chacha20.TCPEpochPrefixSize:], plaintext)
 	select {
 	case <-p.done:
-		pool.Put(buf)
+		p.bufferPool.Put(buf)
 		return p.err
 	case <-p.closing:
-		pool.Put(buf)
+		p.bufferPool.Put(buf)
 		return session.ErrPeerClosed
 	case p.controlq <- controlSendTask{
 		data:  buf,
@@ -145,8 +146,8 @@ func (p *peerSender) processSendQueue() {
 				return
 			}
 		case task := <-p.controlq:
-			err := p.encryptAndWrite(batch, task.data[:task.n])
-			pool.Put(task.data)
+			err := p.encryptAndWrite(batch, (*task.data)[:task.n])
+			p.bufferPool.Put(task.data)
 			if err != nil {
 				p.err = err
 				_ = p.writeCloser.Close()
@@ -173,15 +174,15 @@ func (p *peerSender) encryptAndWrite(batch, plaintext []byte) error {
 func (p *peerSender) sendBatch(batch []byte, task dataSendTask) error {
 	var err error
 	var drain bool
-	batch, err = p.appendFrame(batch[:0], task.data[:task.n])
-	pool.Put(task.data)
+	batch, err = p.appendFrame(batch[:0], (*task.data)[:task.n])
+	p.bufferPool.Put(task.data)
 	for err == nil &&
 		!drain &&
-		len(batch)+transport.LengthPrefix+frameCap <= cap(batch) {
+		len(batch)+transport.LengthPrefix+p.maxFrameSize <= cap(batch) {
 		select {
 		case task = <-p.dataq:
-			batch, err = p.appendFrame(batch, task.data[:task.n])
-			pool.Put(task.data)
+			batch, err = p.appendFrame(batch, (*task.data)[:task.n])
+			p.bufferPool.Put(task.data)
 		default:
 			drain = true
 		}

@@ -56,17 +56,17 @@ func TestNewListenerValidation(t *testing.T) {
 	listener := newBlockingListener()
 
 	//nolint:staticcheck // This test verifies that a nil context is rejected.
-	if _, err := NewListener(nil, listener); err == nil {
+	if _, err := NewListener(nil, listener, settings.DefaultEthernetMTU); err == nil {
 		t.Fatal("expected nil context error")
 	}
-	if _, err := NewListener(context.Background(), nil); err == nil {
+	if _, err := NewListener(context.Background(), nil, settings.DefaultEthernetMTU); err == nil {
 		t.Fatal("expected nil listener error")
 	}
 }
 
 func TestListenerAcceptReturnsServeError(t *testing.T) {
 	want := errors.New("accept failed")
-	listener, err := NewListener(context.Background(), errorListener{err: want})
+	listener, err := NewListener(context.Background(), errorListener{err: want}, settings.DefaultEthernetMTU)
 	if err != nil {
 		t.Fatalf("NewListener() error = %v", err)
 	}
@@ -78,7 +78,7 @@ func TestListenerAcceptReturnsServeError(t *testing.T) {
 
 func TestListenerContextCancellationClosesAccept(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	listener, err := NewListener(ctx, newBlockingListener())
+	listener, err := NewListener(ctx, newBlockingListener(), settings.DefaultEthernetMTU)
 	if err != nil {
 		t.Fatalf("NewListener() error = %v", err)
 	}
@@ -123,6 +123,45 @@ func TestListenerEnqueuesConnection(t *testing.T) {
 
 	if conn.LocalAddr() == nil || conn.RemoteAddr() == nil {
 		t.Fatalf("connection addresses must be populated: local=%v remote=%v", conn.LocalAddr(), conn.RemoteAddr())
+	}
+}
+
+func TestListenerAcceptedConnWritesFullFrameInOneMessage(t *testing.T) {
+	const mtu = 2000
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	raw, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := NewListener(ctx, raw, mtu)
+	if err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+
+	client := dialTestWebSocket(t, "http://"+listener.Addr().String()+defaultPath)
+	conn, err := listener.Accept()
+	if err != nil {
+		_ = client.CloseNow()
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = client.CloseNow()
+		_ = conn.Close()
+	}()
+
+	payload := make([]byte, mtu+chacha20.TCPOverhead)
+	if _, err := conn.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	_, message, err := client.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(message) != len(payload) {
+		t.Fatalf("first WebSocket message has %d bytes, want %d", len(message), len(payload))
 	}
 }
 
@@ -173,7 +212,7 @@ func TestUpgradeEnforcesReadLimit(t *testing.T) {
 	}
 	defer func() { _ = conn.CloseNow() }()
 
-	payload := make([]byte, settings.DefaultEthernetMTU+chacha20.TCPOverhead+1)
+	payload := make([]byte, settings.MaximumMTU+chacha20.TCPOverhead+1)
 	if err := conn.Write(ctx, websocket.MessageBinary, payload); err != nil {
 		t.Fatalf("Write() error = %v", err)
 	}

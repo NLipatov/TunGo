@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"tungo/internal/protocol"
 
 	"tungo/internal/config/settings"
 )
@@ -335,12 +336,12 @@ func TestValidateAllowedPeers_ValidConfig(t *testing.T) {
 	cfg := mkValid()
 	cfg.AllowedPeers = []AllowedPeer{
 		{
-			PublicKey: make([]byte, 32),
-			Enabled:   true,
-			ClientID:  5,
+			X25519PublicKey: make([]byte, 32),
+			Enabled:         true,
+			ClientID:        5,
 		},
 		{
-			PublicKey: func() []byte {
+			X25519PublicKey: func() []byte {
 				k := make([]byte, 32)
 				k[0] = 1
 				return k
@@ -354,21 +355,52 @@ func TestValidateAllowedPeers_ValidConfig(t *testing.T) {
 	}
 }
 
-func TestValidateAllowedPeers_InvalidKeyLength(t *testing.T) {
-	cfg := mkValid()
-	cfg.AllowedPeers = []AllowedPeer{
-		{
-			PublicKey: make([]byte, 16), // Invalid: should be 32
-			Enabled:   true,
-			ClientID:  5,
-		},
+func TestValidateAllowedPeers_InvalidKeyKind(t *testing.T) {
+	x25519 := make([]byte, protocol.X25519PublicKeyLength)
+	mlkem := make([]byte, protocol.MLKEM1024PublicKeyLength)
+	psk := make([]byte, protocol.PresharedKeyLength)
+	for _, tc := range []struct {
+		name string
+		peer AllowedPeer
+	}{
+		{"short X25519 key", AllowedPeer{X25519PublicKey: make([]byte, 16)}},
+		{"no key", AllowedPeer{}},
+		{"PSK only", AllowedPeer{PresharedKey: psk}},
+		{"X25519 key with PSK", AllowedPeer{X25519PublicKey: x25519, PresharedKey: psk}},
+		{"ML-KEM key without PSK", AllowedPeer{MLKEMPublicKey: mlkem}},
+		{"ML-KEM key with short PSK", AllowedPeer{MLKEMPublicKey: mlkem, PresharedKey: make([]byte, 16)}},
+		{"short ML-KEM key", AllowedPeer{MLKEMPublicKey: make([]byte, 32), PresharedKey: psk}},
+		{"both keys", AllowedPeer{X25519PublicKey: x25519, MLKEMPublicKey: mlkem, PresharedKey: psk}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.peer.Enabled = true
+			tc.peer.ClientID = 5
+			err := validateAllowedPeers([]AllowedPeer{tc.peer})
+			if err == nil || !strings.Contains(err.Error(), "expected X25519 PublicKey") {
+				t.Fatalf("expected key kind error, got %v", err)
+			}
+		})
 	}
-	err := validateAllowedPeers(cfg.AllowedPeers)
-	if err == nil {
-		t.Fatal("expected error for invalid key length")
+}
+
+func TestValidateAllowedPeers_MLKEMPeer(t *testing.T) {
+	mlkem := make([]byte, protocol.MLKEM1024PublicKeyLength)
+	peers := []AllowedPeer{
+		{X25519PublicKey: make([]byte, protocol.X25519PublicKeyLength), Enabled: true, ClientID: 1},
+		{MLKEMPublicKey: mlkem, PresharedKey: make([]byte, protocol.PresharedKeyLength), Enabled: true, ClientID: 2},
 	}
-	if !strings.Contains(err.Error(), "invalid public key length") {
-		t.Fatalf("unexpected error: %v", err)
+	if err := validateAllowedPeers(peers); err != nil {
+		t.Fatalf("IK and ML-KEM peers side by side must be valid, got %v", err)
+	}
+
+	duplicate := append(peers, AllowedPeer{
+		MLKEMPublicKey: mlkem,
+		PresharedKey:   make([]byte, protocol.PresharedKeyLength),
+		Enabled:        true,
+		ClientID:       3,
+	})
+	if err := validateAllowedPeers(duplicate); err == nil || !strings.Contains(err.Error(), "duplicate public key") {
+		t.Fatalf("expected duplicate ML-KEM key error, got %v", err)
 	}
 }
 
@@ -376,9 +408,9 @@ func TestValidateAllowedPeers_InvalidClientID(t *testing.T) {
 	cfg := mkValid()
 	cfg.AllowedPeers = []AllowedPeer{
 		{
-			PublicKey: make([]byte, 32),
-			Enabled:   true,
-			ClientID:  0, // invalid: must be > 0
+			X25519PublicKey: make([]byte, 32),
+			Enabled:         true,
+			ClientID:        0, // invalid: must be > 0
 		},
 	}
 	err := validateAllowedPeers(cfg.AllowedPeers)
@@ -394,8 +426,8 @@ func TestValidateAllowedPeers_MissingClientID(t *testing.T) {
 	cfg := mkValid()
 	cfg.AllowedPeers = []AllowedPeer{
 		{
-			PublicKey: make([]byte, 32),
-			Enabled:   true,
+			X25519PublicKey: make([]byte, 32),
+			Enabled:         true,
 			// ClientID defaults to 0 (zero value)
 		},
 	}
@@ -414,14 +446,14 @@ func TestValidateAllowedPeers_DuplicatePublicKey(t *testing.T) {
 	pubKey[0] = 42
 	cfg.AllowedPeers = []AllowedPeer{
 		{
-			PublicKey: pubKey,
-			Enabled:   true,
-			ClientID:  5,
+			X25519PublicKey: pubKey,
+			Enabled:         true,
+			ClientID:        5,
 		},
 		{
-			PublicKey: pubKey, // Duplicate
-			Enabled:   true,
-			ClientID:  6,
+			X25519PublicKey: pubKey, // Duplicate
+			Enabled:         true,
+			ClientID:        6,
 		},
 	}
 	err := validateAllowedPeers(cfg.AllowedPeers)
@@ -437,12 +469,12 @@ func TestValidateAllowedPeers_ClientIDConflict(t *testing.T) {
 	cfg := mkValid()
 	cfg.AllowedPeers = []AllowedPeer{
 		{
-			PublicKey: make([]byte, 32),
-			Enabled:   true,
-			ClientID:  5,
+			X25519PublicKey: make([]byte, 32),
+			Enabled:         true,
+			ClientID:        5,
 		},
 		{
-			PublicKey: func() []byte {
+			X25519PublicKey: func() []byte {
 				k := make([]byte, 32)
 				k[0] = 1
 				return k
@@ -464,9 +496,9 @@ func TestValidate_PropagatesValidateAllowedPeersError(t *testing.T) {
 	cfg := mkValid()
 	cfg.AllowedPeers = []AllowedPeer{
 		{
-			PublicKey: make([]byte, 31), // invalid
-			Enabled:   true,
-			ClientID:  5,
+			X25519PublicKey: make([]byte, 31), // invalid
+			Enabled:         true,
+			ClientID:        5,
 		},
 	}
 	if err := validate(*cfg); err == nil {

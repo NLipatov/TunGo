@@ -338,10 +338,10 @@
     "message": "Low RAM usage"
   },
   "feature.secure.title": {
-    "message": "Modern cryptography"
+    "message": "Post-quantum cryptography"
   },
   "feature.secure.description": {
-    "message": "Noise IK, X25519 and ChaCha20-Poly1305."
+    "message": "ML-KEM-1024, a preshared key per client and ChaCha20-Poly1305."
   },
   "feature.multiTransport.title": {
     "message": "Three connection options"
