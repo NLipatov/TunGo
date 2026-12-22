@@ -11,6 +11,8 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -511,6 +513,101 @@ func TestServer_HandleFrameRefreshesActivity(t *testing.T) {
 
 		if replayed.IsPromoted() || active.IsClosed() {
 			t.Fatal("a session that just received a frame must not be replaced at registration")
+		}
+	})
+}
+
+var errTooManyOpenFiles = errors.New("accept tcp [::]:8080: accept: too many open files")
+
+// failingListener fails every Accept, as a listener does once the process
+// runs out of file descriptors. A loop that spins on it would keep the
+// synctest clock from moving, so past spinLimit calls Accept blocks until
+// Close and the test fails on the call count instead of hanging.
+type failingListener struct {
+	accepts   atomic.Int32
+	closeOnce sync.Once
+	closed    chan struct{}
+}
+
+const spinLimit = 100
+
+func newFailingListener() *failingListener {
+	return &failingListener{closed: make(chan struct{})}
+}
+
+func (l *failingListener) Accept() (net.Conn, error) {
+	if l.accepts.Add(1) > spinLimit {
+		<-l.closed
+		return nil, net.ErrClosed
+	}
+	return nil, errTooManyOpenFiles
+}
+
+func (l *failingListener) Close() error {
+	l.closeOnce.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (*failingListener) Addr() net.Addr { return &net.TCPAddr{} }
+
+// A failing Accept is retried after a pause that starts at 5 ms and doubles up
+// to 1 s, so the loop does not spin while file descriptors are out.
+func TestRunTransport_BacksOffFailingAccept(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		listener := newFailingListener()
+		server := &Server{ctx: ctx, listener: listener}
+		started := time.Now()
+		done := make(chan error, 1)
+		go func() { done <- server.runTransport() }()
+
+		// Retries at 0, 5, 15, 35, 75, 155, 315, 635 and 1275 ms, then every
+		// second: 2275, 3275, ..., 9275 ms.
+		for _, tt := range []struct {
+			at    time.Duration
+			calls int32
+		}{
+			{100 * time.Millisecond, 5},
+			{time.Second, 8},
+			{10 * time.Second, 17},
+		} {
+			time.Sleep(time.Until(started.Add(tt.at)))
+			synctest.Wait()
+			if got := listener.accepts.Load(); got != tt.calls {
+				t.Fatalf("Accept calls by %v = %d, want %d", tt.at, got, tt.calls)
+			}
+		}
+
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("runTransport() = %v, want nil on shutdown", err)
+			}
+		default:
+			t.Fatal("runTransport did not return on shutdown")
+		}
+	})
+}
+
+// Stopping the server ends a pause at once instead of waiting it out.
+func TestRunTransport_ShutdownEndsAcceptPause(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		server := &Server{ctx: ctx, listener: newFailingListener()}
+		done := make(chan error, 1)
+		go func() { done <- server.runTransport() }()
+
+		time.Sleep(10 * time.Second) // the pause has grown to 1 s
+		synctest.Wait()
+		stoppedAt := time.Now()
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatalf("runTransport() = %v, want nil on shutdown", err)
+		}
+		if waited := time.Since(stoppedAt); waited != 0 {
+			t.Fatalf("shutdown waited %v for the pause to end, want 0", waited)
 		}
 	})
 }

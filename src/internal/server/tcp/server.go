@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"time"
 
 	"tungo/internal/protocol/chacha20"
 	tcpcrypto "tungo/internal/protocol/chacha20/tcp"
@@ -77,16 +78,32 @@ func (s *Server) runTransport() error {
 	context.AfterFunc(s.ctx, func() {
 		_ = s.listener.Close()
 	})
-
+	// retryDelay backs off a failing Accept, such as when file descriptors run
+	// out, instead of spinning: 5 ms at first, doubling up to 1 s, as net/http does.
+	var retryDelay time.Duration
 	for {
 		conn, err := s.listener.Accept()
 		if s.ctx.Err() != nil {
 			return nil
 		}
 		if err != nil {
-			slog.Warn("failed to accept connection", "err", err)
+			retryDelay = min(
+				max(2*retryDelay, 5*time.Millisecond),
+				time.Second,
+			)
+			slog.Warn(
+				"failed to accept connection", "err", err,
+				"retry_in", retryDelay,
+			)
+			afterDelay := time.After(retryDelay)
+			select {
+			case <-s.ctx.Done():
+				return nil
+			case <-afterDelay:
+			}
 			continue
 		}
+		retryDelay = 0
 		go s.serveClient(conn)
 	}
 }
