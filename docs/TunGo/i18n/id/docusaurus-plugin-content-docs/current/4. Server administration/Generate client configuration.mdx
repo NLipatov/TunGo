@@ -1,0 +1,21 @@
+---
+id: GenerateClientConfiguration
+slug: /GenerateClientConfiguration
+sidebar_label: "Membuat konfigurasi klien"
+---
+
+# Membuat konfigurasi klien
+
+**CLI:** `sudo tungo s gen`
+
+**TUI:** `sudo tungo` → `server` → `add client`
+
+## Efek samping {#side-effects}
+
+- Klien ditambahkan sebagai peer ke `AllowedPeers` di `/etc/tungo/server_configuration.json`.
+- Salinan konfigurasi, termasuk kunci privat klien, disimpan di `/etc/tungo/client_configuration.json.<ClientID>`.
+
+Untuk menonaktifkan peer, gunakan salah satu cara berikut:
+
+- **TUI:** buka `server` → `manage clients`, pilih peer, lalu tekan `Enter`.
+- **File konfigurasi:** di `/etc/tungo/server_configuration.json`, atur `"Enabled"` peer menjadi `false`.

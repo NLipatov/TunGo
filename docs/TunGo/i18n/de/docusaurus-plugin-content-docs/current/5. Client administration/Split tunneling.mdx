@@ -1,0 +1,32 @@
+---
+id: SplitTunneling
+slug: /SplitTunneling
+sidebar_label: "Split-Tunneling"
+---
+
+# Split-Tunneling
+
+Standardmäßig läuft der gesamte Datenverkehr über das VPN. Um nur bestimmte Ziele darüber zu leiten, tragen Sie deren Subnetze in der [Client-Konfiguration](../3.%20Configuration/Client.mdx#example) ein: IPv4 in `TunnelRoutesV4`, IPv6 in `TunnelRoutesV6`.
+
+Nur ein Subnetz über das VPN:
+
+```json
+"TunnelRoutesV4": ["10.0.0.0/8"],
+"TunnelRoutesV6": ["fd12:3456:789a::/48"]
+```
+
+Nur eine IP-Adresse über das VPN:
+
+```json
+"TunnelRoutesV4": ["203.0.113.10/32"],
+"TunnelRoutesV6": ["2001:db8::10/128"]
+```
+
+- Fehlt das Feld, läuft der gesamte Datenverkehr dieser Adressfamilie über das VPN. Um die Adressfamilie vom VPN auszunehmen, setzen Sie das Feld auf `[]`: Dann läuft nur DNS über das VPN.
+- Ein Subnetz `/0` bedeutet den gesamten Datenverkehr.
+- Eine einzelne Adresse wird als `/32` für IPv4 und `/128` für IPv6 angegeben.
+
+Wo bearbeiten:
+
+- **TUI:** die gespeicherte Konfiguration `client_configuration.json.<name>`, danach erneut auswählen. Die Auswahl überschreibt `client_configuration.json`, daher gehen Änderungen, die nur dort gemacht wurden, verloren.
+- **CLI:** `client_configuration.json`, danach den Client neu starten.

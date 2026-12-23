@@ -1,0 +1,21 @@
+---
+id: GenerateClientConfiguration
+slug: /GenerateClientConfiguration
+sidebar_label: "Generate client configuration"
+---
+
+# Generate client configuration
+
+**CLI:** `sudo tungo s gen`
+
+**TUI:** `sudo tungo` → `server` → `add client`
+
+## Side effects {#side-effects}
+
+- The client is added as a peer to `AllowedPeers` in `/etc/tungo/server_configuration.json`.
+- A copy of the configuration, including the client's private key, is saved to `/etc/tungo/client_configuration.json.<ClientID>`.
+
+To disable a peer, use either option:
+
+- **TUI:** open `server` → `manage clients`, select the peer and press `Enter`.
+- **Configuration file:** in `/etc/tungo/server_configuration.json`, set its `"Enabled"` to `false`.

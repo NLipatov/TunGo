@@ -1,0 +1,19 @@
+---
+id: MultipleConfigurations
+slug: /MultipleConfigurations
+sidebar_label: "Multiple configurations"
+---
+
+# Multiple configurations
+
+The client can keep several configurations, for example for different servers, and switch between them.
+
+- `client` → `add configuration`: enter a name and paste the configuration.
+- `client`: select a configuration to connect with it.
+- `client` → `remove configuration`.
+
+Saved configurations are stored as `client_configuration.json.<name>` next to the [client configuration file](../3.%20Configuration/Client.mdx).
+
+## Failover {#failover}
+
+With two or more saved configurations, the client switches to the next one when a server is unavailable, until a configuration connects. An unavailable server does not leave you offline.

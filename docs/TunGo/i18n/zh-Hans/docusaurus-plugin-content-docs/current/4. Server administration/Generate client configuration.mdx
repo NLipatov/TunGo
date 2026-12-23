@@ -1,0 +1,21 @@
+---
+id: GenerateClientConfiguration
+slug: /GenerateClientConfiguration
+sidebar_label: "生成客户端配置"
+---
+
+# 生成客户端配置
+
+**CLI:** `sudo tungo s gen`
+
+**TUI:** `sudo tungo` → `server` → `add client`
+
+## 副作用 {#side-effects}
+
+- 客户端会作为对等方添加到 `/etc/tungo/server_configuration.json` 的 `AllowedPeers` 中。
+- 配置副本（包括客户端私钥）会保存到 `/etc/tungo/client_configuration.json.<ClientID>`。
+
+要禁用对等方，可使用以下任一方式：
+
+- **TUI:** 打开 `server` → `manage clients`，选择该对等方并按 `Enter`。
+- **配置文件:** 在 `/etc/tungo/server_configuration.json` 中，将其 `"Enabled"` 设为 `false`。

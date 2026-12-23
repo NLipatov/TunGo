@@ -2,5 +2,17 @@
   "sidebar.tutorialSidebar.category.Configuration": {
     "message": "Configuração",
     "description": "The label for category 'Configuration' in sidebar 'tutorialSidebar'"
+  },
+  "sidebar.tutorialSidebar.category.Server administration": {
+    "message": "Administração do servidor",
+    "description": "The label for category 'Server administration' in sidebar 'tutorialSidebar'"
+  },
+  "sidebar.tutorialSidebar.category.DPI masking": {
+    "message": "Mascaramento de DPI",
+    "description": "The label for category 'DPI masking' in sidebar 'tutorialSidebar'"
+  },
+  "sidebar.tutorialSidebar.category.Client administration": {
+    "message": "Administração do cliente",
+    "description": "The label for category 'Client administration' in sidebar 'tutorialSidebar'"
   }
 }

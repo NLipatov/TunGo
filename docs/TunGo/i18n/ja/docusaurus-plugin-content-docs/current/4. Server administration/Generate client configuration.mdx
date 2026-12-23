@@ -1,0 +1,21 @@
+---
+id: GenerateClientConfiguration
+slug: /GenerateClientConfiguration
+sidebar_label: "クライアント設定の生成"
+---
+
+# クライアント設定の生成
+
+**CLI:** `sudo tungo s gen`
+
+**TUI:** `sudo tungo` → `server` → `add client`
+
+## 副作用 {#side-effects}
+
+- クライアントはピアとして `/etc/tungo/server_configuration.json` の `AllowedPeers` に追加されます。
+- クライアントの秘密鍵を含む設定のコピーが `/etc/tungo/client_configuration.json.<ClientID>` に保存されます。
+
+ピアを無効にするには、次のいずれかの方法を使います。
+
+- **TUI:** `server` → `manage clients` を開き、ピアを選択して `Enter` を押します。
+- **設定ファイル:** `/etc/tungo/server_configuration.json` で、そのピアの `"Enabled"` を `false` にします。

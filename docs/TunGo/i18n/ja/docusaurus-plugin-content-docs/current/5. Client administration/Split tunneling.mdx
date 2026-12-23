@@ -1,0 +1,32 @@
+---
+id: SplitTunneling
+slug: /SplitTunneling
+sidebar_label: "スプリットトンネリング"
+---
+
+# スプリットトンネリング
+
+デフォルトでは、すべての通信が VPN を通ります。一部の宛先だけを VPN に通すには、[クライアント設定](../3.%20Configuration/Client.mdx#example)にそのサブネットを指定します。IPv4 は `TunnelRoutesV4`、IPv6 は `TunnelRoutesV6` に指定します。
+
+1 つのサブネットだけを VPN に通す場合:
+
+```json
+"TunnelRoutesV4": ["10.0.0.0/8"],
+"TunnelRoutesV6": ["fd12:3456:789a::/48"]
+```
+
+1 つの IP アドレスだけを VPN に通す場合:
+
+```json
+"TunnelRoutesV4": ["203.0.113.10/32"],
+"TunnelRoutesV6": ["2001:db8::10/128"]
+```
+
+- フィールドがない場合、そのアドレスファミリーのすべての通信が VPN を通ります。そのファミリーを VPN から外すには、フィールドを `[]` にします。その場合、VPN を通るのは DNS だけです。
+- `/0` のサブネットはすべての通信を意味します。
+- 単一のアドレスは IPv4 では `/32`、IPv6 では `/128` で指定します。
+
+編集する場所:
+
+- **TUI:** 保存済みの設定 `client_configuration.json.<name>` を編集し、もう一度選択します。設定を選択すると `client_configuration.json` が上書きされるため、そこだけで行った変更は失われます。
+- **CLI:** `client_configuration.json` を編集し、クライアントを再起動します。

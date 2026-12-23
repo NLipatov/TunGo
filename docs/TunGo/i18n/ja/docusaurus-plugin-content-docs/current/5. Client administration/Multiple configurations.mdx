@@ -1,0 +1,19 @@
+---
+id: MultipleConfigurations
+slug: /MultipleConfigurations
+sidebar_label: "複数の設定"
+---
+
+# 複数の設定
+
+クライアントは、たとえば別々のサーバー用に複数の設定を保存し、切り替えられます。
+
+- `client` → `add configuration`: 名前を入力し、設定を貼り付けます。
+- `client`: 設定を選択すると、その設定で接続します。
+- `client` → `remove configuration`.
+
+保存済みの設定は、[クライアント設定ファイル](../3.%20Configuration/Client.mdx)と同じ場所に `client_configuration.json.<name>` として保存されます。
+
+## フェイルオーバー {#failover}
+
+保存済みの設定が 2 つ以上あれば、サーバーに接続できないときにクライアントは接続できる設定が見つかるまで次の設定に切り替えます。サーバーに到達できなくても接続は失われません。

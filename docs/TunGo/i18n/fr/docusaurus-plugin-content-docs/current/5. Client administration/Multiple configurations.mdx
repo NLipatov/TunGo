@@ -1,0 +1,19 @@
+---
+id: MultipleConfigurations
+slug: /MultipleConfigurations
+sidebar_label: "Plusieurs configurations"
+---
+
+# Plusieurs configurations
+
+Le client peut conserver plusieurs configurations, par exemple pour différents serveurs, et passer de l'une à l'autre.
+
+- `client` → `add configuration`: saisissez un nom et collez la configuration.
+- `client`: sélectionnez une configuration pour vous connecter avec elle.
+- `client` → `remove configuration`.
+
+Les configurations enregistrées sont stockées sous la forme `client_configuration.json.<name>` à côté du [fichier de configuration du client](../3.%20Configuration/Client.mdx).
+
+## Basculement {#failover}
+
+Avec au moins deux configurations enregistrées, le client passe à la suivante lorsqu'un serveur est indisponible, jusqu'à ce qu'une configuration se connecte. Un serveur indisponible ne vous laisse pas hors ligne.

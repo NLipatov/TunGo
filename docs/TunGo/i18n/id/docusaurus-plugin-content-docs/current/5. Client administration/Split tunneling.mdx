@@ -1,0 +1,32 @@
+---
+id: SplitTunneling
+slug: /SplitTunneling
+sidebar_label: "Split tunneling"
+---
+
+# Split tunneling
+
+Secara default, semua lalu lintas melewati VPN. Untuk hanya mengirim sebagian tujuan melaluinya, cantumkan subnetnya di [konfigurasi klien](../3.%20Configuration/Client.mdx#example): IPv4 di `TunnelRoutesV4`, IPv6 di `TunnelRoutesV6`.
+
+Hanya satu subnet melalui VPN:
+
+```json
+"TunnelRoutesV4": ["10.0.0.0/8"],
+"TunnelRoutesV6": ["fd12:3456:789a::/48"]
+```
+
+Hanya satu alamat IP melalui VPN:
+
+```json
+"TunnelRoutesV4": ["203.0.113.10/32"],
+"TunnelRoutesV6": ["2001:db8::10/128"]
+```
+
+- Jika field tidak ada, semua lalu lintas keluarga alamat tersebut melewati VPN. Untuk mengecualikan keluarga alamat itu dari VPN, isi field dengan `[]`: maka hanya DNS yang melewati VPN.
+- Subnet `/0` berarti semua lalu lintas.
+- Satu alamat ditulis sebagai `/32` untuk IPv4 dan `/128` untuk IPv6.
+
+Tempat mengedit:
+
+- **TUI:** konfigurasi tersimpan `client_configuration.json.<name>`, lalu pilih lagi. Memilih konfigurasi menimpa `client_configuration.json`, jadi perubahan yang hanya dibuat di sana akan hilang.
+- **CLI:** `client_configuration.json`, lalu restart klien.

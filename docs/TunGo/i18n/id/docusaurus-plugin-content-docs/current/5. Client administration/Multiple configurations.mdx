@@ -1,0 +1,19 @@
+---
+id: MultipleConfigurations
+slug: /MultipleConfigurations
+sidebar_label: "Beberapa konfigurasi"
+---
+
+# Beberapa konfigurasi
+
+Klien dapat menyimpan beberapa konfigurasi, misalnya untuk server yang berbeda, dan beralih di antaranya.
+
+- `client` → `add configuration`: masukkan nama lalu tempel konfigurasi.
+- `client`: pilih konfigurasi untuk terhubung dengannya.
+- `client` → `remove configuration`.
+
+Konfigurasi tersimpan disimpan sebagai `client_configuration.json.<name>` di samping [file konfigurasi klien](../3.%20Configuration/Client.mdx).
+
+## Failover {#failover}
+
+Dengan dua konfigurasi tersimpan atau lebih, klien beralih ke konfigurasi berikutnya saat server tidak tersedia, hingga ada konfigurasi yang terhubung. Server yang tidak tersedia tidak membuat Anda terputus.

@@ -2,5 +2,17 @@
   "sidebar.tutorialSidebar.category.Configuration": {
     "message": "設定",
     "description": "The label for category 'Configuration' in sidebar 'tutorialSidebar'"
+  },
+  "sidebar.tutorialSidebar.category.Server administration": {
+    "message": "サーバー管理",
+    "description": "The label for category 'Server administration' in sidebar 'tutorialSidebar'"
+  },
+  "sidebar.tutorialSidebar.category.DPI masking": {
+    "message": "DPI 対策の偽装",
+    "description": "The label for category 'DPI masking' in sidebar 'tutorialSidebar'"
+  },
+  "sidebar.tutorialSidebar.category.Client administration": {
+    "message": "クライアント管理",
+    "description": "The label for category 'Client administration' in sidebar 'tutorialSidebar'"
   }
 }

@@ -1,0 +1,32 @@
+---
+id: SplitTunneling
+slug: /SplitTunneling
+sidebar_label: "分流隧道"
+---
+
+# 分流隧道
+
+默认情况下，所有流量都经过 VPN。若只让部分目标经过 VPN，请在[客户端配置](../3.%20Configuration/Client.mdx#example)中列出它们的子网：IPv4 写在 `TunnelRoutesV4` 中，IPv6 写在 `TunnelRoutesV6` 中。
+
+只让一个子网经过 VPN：
+
+```json
+"TunnelRoutesV4": ["10.0.0.0/8"],
+"TunnelRoutesV6": ["fd12:3456:789a::/48"]
+```
+
+只让一个 IP 地址经过 VPN：
+
+```json
+"TunnelRoutesV4": ["203.0.113.10/32"],
+"TunnelRoutesV6": ["2001:db8::10/128"]
+```
+
+- 字段缺失时，该地址族的所有流量都经过 VPN。若要让该地址族不经过 VPN，请将字段设为 `[]`：此时只有 DNS 经过 VPN。
+- `/0` 子网表示所有流量。
+- 单个地址在 IPv4 中写作 `/32`，在 IPv6 中写作 `/128`。
+
+在哪里修改：
+
+- **TUI:** 修改已保存的配置 `client_configuration.json.<name>`，然后重新选择它。选择配置会覆盖 `client_configuration.json`，因此只在该文件中做的修改会丢失。
+- **CLI:** 修改 `client_configuration.json`，然后重启客户端。

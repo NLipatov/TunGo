@@ -1,0 +1,32 @@
+---
+id: SplitTunneling
+slug: /SplitTunneling
+sidebar_label: "Split tunneling"
+---
+
+# Split tunneling
+
+By default, all traffic goes through the VPN. To send only some destinations through it, list their subnets in the [client configuration](../3.%20Configuration/Client.mdx#example): IPv4 in `TunnelRoutesV4`, IPv6 in `TunnelRoutesV6`.
+
+Only one subnet through the VPN:
+
+```json
+"TunnelRoutesV4": ["10.0.0.0/8"],
+"TunnelRoutesV6": ["fd12:3456:789a::/48"]
+```
+
+Only one IP address through the VPN:
+
+```json
+"TunnelRoutesV4": ["203.0.113.10/32"],
+"TunnelRoutesV6": ["2001:db8::10/128"]
+```
+
+- A missing field sends all traffic of that address family through the VPN. To keep the family out of the VPN, set the field to `[]`: only DNS then goes through the VPN.
+- A `/0` subnet means all traffic.
+- A single address is written as `/32` for IPv4 and `/128` for IPv6.
+
+Where to edit:
+
+- **TUI:** the saved configuration `client_configuration.json.<name>`, then select it again. Selecting a configuration overwrites `client_configuration.json`, so changes made only there are lost.
+- **CLI:** `client_configuration.json`, then restart the client.

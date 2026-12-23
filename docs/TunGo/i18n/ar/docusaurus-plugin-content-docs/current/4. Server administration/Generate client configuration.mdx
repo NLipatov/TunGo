@@ -1,0 +1,21 @@
+---
+id: GenerateClientConfiguration
+slug: /GenerateClientConfiguration
+sidebar_label: "إنشاء إعدادات العميل"
+---
+
+# إنشاء إعدادات العميل
+
+**CLI:** `sudo tungo s gen`
+
+**TUI:** `sudo tungo` → `server` → `add client`
+
+## الآثار الجانبية {#side-effects}
+
+- يُضاف العميل بوصفه نظيرًا إلى `AllowedPeers` في `/etc/tungo/server_configuration.json`.
+- تُحفظ نسخة من الإعدادات، بما فيها المفتاح الخاص للعميل، في `/etc/tungo/client_configuration.json.<ClientID>`.
+
+لتعطيل نظير، استخدم أيًّا من الطريقتين:
+
+- **TUI:** افتح `server` → `manage clients`، واختر النظير واضغط `Enter`.
+- **ملف الإعدادات:** في `/etc/tungo/server_configuration.json`، اضبط `"Enabled"` الخاص به على `false`.
