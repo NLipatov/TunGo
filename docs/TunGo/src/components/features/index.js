@@ -7,9 +7,9 @@ function Feature({Svg, title, description, to, external = false}) {
     const card = (
         <article className={Styles.featureCard}>
             <div className={Styles.featureVisual}>
-                <Svg className={Styles.featureSvg} role="img" />
+                <Svg className={Styles.featureSvg} aria-hidden="true" />
             </div>
-            <div className={Styles.featureBody}>
+            <div>
                 <Heading as="h3" className={Styles.featureTitle}>
                     {title}
                 </Heading>
@@ -33,7 +33,7 @@ function Feature({Svg, title, description, to, external = false}) {
 
 export default function Features() {
     return (
-        <section className={Styles.features}>
+        <section>
             <div className="container">
                 <div className={Styles.featureList}>
                     <Feature

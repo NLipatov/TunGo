@@ -70,6 +70,7 @@ const config = {
           editUrl:
             'https://github.com/NLipatov/TunGo/tree/main/docs/TunGo',
         },
+        blog: false,
         theme: {
           customCss: './src/css/custom.css',
         },
