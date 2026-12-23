@@ -1,0 +1,32 @@
+---
+id: SplitTunneling
+slug: /SplitTunneling
+sidebar_label: "Túnel dividido"
+---
+
+# Túnel dividido
+
+De forma predeterminada, todo el tráfico pasa por la VPN. Para enviar por ella solo algunos destinos, indica sus subredes en la [configuración del cliente](../3.%20Configuration/Client.mdx#example): IPv4 en `TunnelRoutesV4` e IPv6 en `TunnelRoutesV6`.
+
+Solo una subred por la VPN:
+
+```json
+"TunnelRoutesV4": ["10.0.0.0/8"],
+"TunnelRoutesV6": ["fd12:3456:789a::/48"]
+```
+
+Solo una dirección IP por la VPN:
+
+```json
+"TunnelRoutesV4": ["203.0.113.10/32"],
+"TunnelRoutesV6": ["2001:db8::10/128"]
+```
+
+- Si el campo falta, todo el tráfico de esa familia de direcciones pasa por la VPN. Para dejar la familia fuera de la VPN, establece el campo en `[]`: entonces solo el DNS pasa por la VPN.
+- Una subred `/0` significa todo el tráfico.
+- Una sola dirección se escribe como `/32` en IPv4 y `/128` en IPv6.
+
+Dónde editar:
+
+- **TUI:** la configuración guardada `client_configuration.json.<name>` y luego vuelve a seleccionarla. Seleccionar una configuración sobrescribe `client_configuration.json`, así que los cambios hechos solo ahí se pierden.
+- **CLI:** `client_configuration.json` y luego reinicia el cliente.

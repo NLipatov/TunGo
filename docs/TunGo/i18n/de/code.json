@@ -8,11 +8,11 @@
   "homepage.description": {
     "message": "TunGo ist ein quelloffenes VPN, entwickelt in Go mit moderner Kryptografie. Der Server unterstützt Linux, die Clients unterstützen Linux, macOS und Windows."
   },
-  "feature.cpuFast.title": {
-    "message": "Geringe CPU-Last"
+  "feature.efficient.title": {
+    "message": "Effizient"
   },
-  "feature.ramEfficient.title": {
-    "message": "Geringer RAM-Verbrauch"
+  "feature.efficient.description": {
+    "message": "Geringe CPU-Last und geringer RAM-Verbrauch."
   },
   "feature.secure.title": {
     "message": "Post-Quanten-Kryptografie"

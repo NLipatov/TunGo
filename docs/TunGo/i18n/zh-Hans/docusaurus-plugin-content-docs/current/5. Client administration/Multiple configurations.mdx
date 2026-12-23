@@ -1,0 +1,19 @@
+---
+id: MultipleConfigurations
+slug: /MultipleConfigurations
+sidebar_label: "多个配置"
+---
+
+# 多个配置
+
+客户端可以保存多个配置（例如用于不同的服务器），并在它们之间切换。
+
+- `client` → `add configuration`: 输入名称并粘贴配置。
+- `client`: 选择一个配置，即可用它连接。
+- `client` → `remove configuration`.
+
+已保存的配置以 `client_configuration.json.<name>` 的形式存放在[客户端配置文件](../3.%20Configuration/Client.mdx)旁边。
+
+## 故障切换 {#failover}
+
+保存了两个或更多配置时，如果服务器不可用，客户端会切换到下一个配置，直到有配置能够连接。服务器不可用不会让你断开连接。

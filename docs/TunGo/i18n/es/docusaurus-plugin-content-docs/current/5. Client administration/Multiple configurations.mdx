@@ -1,0 +1,19 @@
+---
+id: MultipleConfigurations
+slug: /MultipleConfigurations
+sidebar_label: "Varias configuraciones"
+---
+
+# Varias configuraciones
+
+El cliente puede guardar varias configuraciones, por ejemplo para distintos servidores, y cambiar entre ellas.
+
+- `client` → `add configuration`: introduce un nombre y pega la configuración.
+- `client`: selecciona una configuración para conectarte con ella.
+- `client` → `remove configuration`.
+
+Las configuraciones guardadas se almacenan como `client_configuration.json.<name>` junto al [archivo de configuración del cliente](../3.%20Configuration/Client.mdx).
+
+## Conmutación por error {#failover}
+
+Con dos o más configuraciones guardadas, si un servidor no está disponible, el cliente cambia a la siguiente hasta que una se conecte. Un servidor no disponible no te deja sin conexión.

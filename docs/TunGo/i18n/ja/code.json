@@ -8,11 +8,11 @@
   "homepage.description": {
     "message": "TunGo は Go で開発されたオープンソースの VPN です。サーバーは Linux、クライアントは Linux・macOS・Windows に対応し、通信は暗号化されます。"
   },
-  "feature.cpuFast.title": {
-    "message": "低い CPU 負荷"
+  "feature.efficient.title": {
+    "message": "軽量"
   },
-  "feature.ramEfficient.title": {
-    "message": "少ないメモリで動作"
+  "feature.efficient.description": {
+    "message": "CPU 負荷が低く、少ないメモリで動作します。"
   },
   "feature.secure.title": {
     "message": "耐量子暗号"

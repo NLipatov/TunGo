@@ -1,0 +1,21 @@
+---
+id: GenerateClientConfiguration
+slug: /GenerateClientConfiguration
+sidebar_label: "Generar la configuración del cliente"
+---
+
+# Generar la configuración del cliente
+
+**CLI:** `sudo tungo s gen`
+
+**TUI:** `sudo tungo` → `server` → `add client`
+
+## Efectos secundarios {#side-effects}
+
+- El cliente se añade como peer a `AllowedPeers` en `/etc/tungo/server_configuration.json`.
+- Se guarda una copia de la configuración, incluida la clave privada del cliente, en `/etc/tungo/client_configuration.json.<ClientID>`.
+
+Para desactivar un peer, use cualquiera de estas opciones:
+
+- **TUI:** abra `server` → `manage clients`, seleccione el peer y pulse `Enter`.
+- **Archivo de configuración:** en `/etc/tungo/server_configuration.json`, establezca su `"Enabled"` en `false`.

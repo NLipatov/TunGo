@@ -1,0 +1,19 @@
+---
+id: MultipleConfigurations
+slug: /MultipleConfigurations
+sidebar_label: "Mehrere Konfigurationen"
+---
+
+# Mehrere Konfigurationen
+
+Der Client kann mehrere Konfigurationen speichern, zum Beispiel für verschiedene Server, und zwischen ihnen wechseln.
+
+- `client` → `add configuration`: einen Namen eingeben und die Konfiguration einfügen.
+- `client`: eine Konfiguration auswählen, um sich damit zu verbinden.
+- `client` → `remove configuration`.
+
+Gespeicherte Konfigurationen liegen als `client_configuration.json.<name>` neben der [Client-Konfigurationsdatei](../3.%20Configuration/Client.mdx).
+
+## Failover {#failover}
+
+Mit zwei oder mehr gespeicherten Konfigurationen wechselt der Client bei einem nicht erreichbaren Server zur nächsten, bis eine Konfiguration eine Verbindung herstellt. Ein nicht erreichbarer Server lässt Sie also nicht offline.

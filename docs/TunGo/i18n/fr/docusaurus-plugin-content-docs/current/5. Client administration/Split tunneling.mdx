@@ -1,0 +1,32 @@
+---
+id: SplitTunneling
+slug: /SplitTunneling
+sidebar_label: "Tunnel partagé"
+---
+
+# Tunnel partagé
+
+Par défaut, tout le trafic passe par le VPN. Pour n'y faire passer que certaines destinations, indiquez leurs sous-réseaux dans la [configuration du client](../3.%20Configuration/Client.mdx#example) : IPv4 dans `TunnelRoutesV4`, IPv6 dans `TunnelRoutesV6`.
+
+Un seul sous-réseau via le VPN :
+
+```json
+"TunnelRoutesV4": ["10.0.0.0/8"],
+"TunnelRoutesV6": ["fd12:3456:789a::/48"]
+```
+
+Une seule adresse IP via le VPN :
+
+```json
+"TunnelRoutesV4": ["203.0.113.10/32"],
+"TunnelRoutesV6": ["2001:db8::10/128"]
+```
+
+- Si le champ est absent, tout le trafic de cette famille d'adresses passe par le VPN. Pour exclure la famille du VPN, définissez le champ sur `[]` : seul le DNS passe alors par le VPN.
+- Un sous-réseau `/0` signifie tout le trafic.
+- Une adresse unique s'écrit `/32` en IPv4 et `/128` en IPv6.
+
+Où modifier :
+
+- **TUI:** la configuration enregistrée `client_configuration.json.<name>`, puis sélectionnez-la à nouveau. La sélection d'une configuration écrase `client_configuration.json` : les modifications faites uniquement dans ce fichier sont perdues.
+- **CLI:** `client_configuration.json`, puis redémarrez le client.

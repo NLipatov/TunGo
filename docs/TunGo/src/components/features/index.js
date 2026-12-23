@@ -7,9 +7,9 @@ function Feature({Svg, title, description, to, external = false}) {
     const card = (
         <article className={Styles.featureCard}>
             <div className={Styles.featureVisual}>
-                <Svg className={Styles.featureSvg} role="img" />
+                <Svg className={Styles.featureSvg} aria-hidden="true" />
             </div>
-            <div className={Styles.featureBody}>
+            <div>
                 <Heading as="h3" className={Styles.featureTitle}>
                     {title}
                 </Heading>
@@ -33,11 +33,14 @@ function Feature({Svg, title, description, to, external = false}) {
 
 export default function Features() {
     return (
-        <section className={Styles.features}>
+        <section>
             <div className="container">
                 <div className={Styles.featureList}>
-                    <Feature Svg={require('@site/static/svg/racing-car.svg').default} title={<Translate id="feature.cpuFast.title">Low CPU usage</Translate>} />
-                    <Feature Svg={require('@site/static/svg/raspberry-pi.svg').default} title={<Translate id="feature.ramEfficient.title">Low RAM usage</Translate>} />
+                    <Feature
+                        Svg={require('@site/static/svg/raspberry-pi.svg').default}
+                        title={<Translate id="feature.efficient.title">Efficient</Translate>}
+                        description={<Translate id="feature.efficient.description">Low CPU and RAM usage.</Translate>}
+                    />
                     <Feature
                         Svg={require('@site/static/svg/key.svg').default}
                         title={<Translate id="feature.secure.title">Post-quantum cryptography</Translate>}

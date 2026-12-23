@@ -331,11 +331,11 @@
     "message": "Tags",
     "description": "The title of the tag list page"
   },
-  "feature.cpuFast.title": {
-    "message": "Low CPU usage"
+  "feature.efficient.title": {
+    "message": "Efficient"
   },
-  "feature.ramEfficient.title": {
-    "message": "Low RAM usage"
+  "feature.efficient.description": {
+    "message": "Low CPU and RAM usage."
   },
   "feature.secure.title": {
     "message": "Post-quantum cryptography"

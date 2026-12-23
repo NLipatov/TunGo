@@ -1,0 +1,21 @@
+---
+id: GenerateClientConfiguration
+slug: /GenerateClientConfiguration
+sidebar_label: "Générer la configuration du client"
+---
+
+# Générer la configuration du client
+
+**CLI:** `sudo tungo s gen`
+
+**TUI:** `sudo tungo` → `server` → `add client`
+
+## Effets de bord {#side-effects}
+
+- Le client est ajouté comme pair dans `AllowedPeers` de `/etc/tungo/server_configuration.json`.
+- Une copie de la configuration, y compris la clé privée du client, est enregistrée dans `/etc/tungo/client_configuration.json.<ClientID>`.
+
+Pour désactiver un pair, utilisez l'une des options suivantes :
+
+- **TUI:** ouvrez `server` → `manage clients`, sélectionnez le pair et appuyez sur `Enter`.
+- **Fichier de configuration:** dans `/etc/tungo/server_configuration.json`, définissez son `"Enabled"` sur `false`.

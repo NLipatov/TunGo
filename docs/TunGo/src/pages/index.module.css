@@ -3,29 +3,14 @@
  * and scoped locally.
  */
 
-.homeShell {
-  background: var(--ifm-background-color);
-  min-height: calc(100vh - var(--ifm-navbar-height));
+/* --home-gap spaces the hero and the feature cards, and the cards themselves. */
+.homeMain {
+  --home-gap: 1rem;
+  flex: 1 0 auto;
   display: flex;
   flex-direction: column;
-}
-
-.homeMain {
-  display: grid;
-  gap: 1.2rem;
-  flex: 1 0 auto;
-  padding-bottom: 2.5rem;
-}
-
-.heroBanner {
-  color: var(--ifm-font-color-base);
-  padding: 2.8rem 0 0.65rem;
-  position: relative;
-  overflow: hidden;
-}
-
-.heroGrid {
-  display: block;
+  gap: var(--home-gap);
+  padding: 2.8rem 0 4.3rem;
 }
 
 .heroCopy {
@@ -40,25 +25,19 @@
   margin: 0 0 1rem;
 }
 
-.buttons {
-  display: flex;
+:global(.button).cta {
+  display: inline-flex;
   align-items: center;
-  justify-content: flex-start;
-  gap: 0.65rem;
-  flex-wrap: wrap;
-}
-
-.buttons :global(.button) {
-  min-width: 0;
-  padding-inline: 1.2rem;
-  min-height: 2.85rem;
-  font-size: 0.98rem;
   justify-content: center;
+  min-height: 2.85rem;
+  padding-inline: 1.2rem;
+  font-size: 0.98rem;
 }
 
 @media screen and (max-width: 996px) {
-  .heroBanner {
-    padding: 1.55rem 0 0.1rem;
+  .homeMain {
+    --home-gap: 0.75rem;
+    padding: 1.55rem 0 4.05rem;
   }
 
   .heroTitle {
@@ -68,11 +47,7 @@
     margin-bottom: 0.8rem;
   }
 
-  .buttons {
-    gap: 0.55rem;
-  }
-
-  .buttons :global(.button) {
+  :global(.button).cta {
     width: 100%;
     min-height: 2.7rem;
     font-size: 0.95rem;

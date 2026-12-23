@@ -8,11 +8,11 @@
   "homepage.description": {
     "message": "TunGo — VPN с открытым исходным кодом, написанный на Go и использующий современную криптографию. Сервер поддерживает Linux, клиенты — Linux, macOS и Windows."
   },
-  "feature.cpuFast.title": {
-    "message": "Низкая нагрузка на процессор"
+  "feature.efficient.title": {
+    "message": "Экономичный"
   },
-  "feature.ramEfficient.title": {
-    "message": "Небольшой расход памяти"
+  "feature.efficient.description": {
+    "message": "Низкая нагрузка на процессор и небольшой расход памяти."
   },
   "feature.secure.title": {
     "message": "Постквантовая криптография"

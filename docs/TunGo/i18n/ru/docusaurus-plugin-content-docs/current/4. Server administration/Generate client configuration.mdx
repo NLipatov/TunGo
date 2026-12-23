@@ -1,0 +1,21 @@
+---
+id: GenerateClientConfiguration
+slug: /GenerateClientConfiguration
+sidebar_label: "Генерация конфигурации клиента"
+---
+
+# Генерация конфигурации клиента
+
+**CLI:** `sudo tungo s gen`
+
+**TUI:** `sudo tungo` → `server` → `add client`
+
+## Побочные эффекты {#side-effects}
+
+- Клиент добавляется как пир в `AllowedPeers` в `/etc/tungo/server_configuration.json`.
+- Копия конфигурации, включая закрытый ключ клиента, сохраняется в `/etc/tungo/client_configuration.json.<ClientID>`.
+
+Чтобы отключить пир, используйте любой из способов:
+
+- **TUI:** откройте `server` → `manage clients`, выберите пир и нажмите `Enter`.
+- **Файл конфигурации:** в `/etc/tungo/server_configuration.json` установите его `"Enabled"` в `false`.
