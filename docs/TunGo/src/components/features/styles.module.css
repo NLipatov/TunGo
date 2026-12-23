@@ -12,7 +12,7 @@
 }
 
 .featureColumn {
-  flex: 0 0 calc((100% - 4rem) / 3);
+  flex: 0 0 calc((100% - 2 * var(--feature-gap)) / 3);
   min-width: 0;
 }
 
@@ -37,7 +37,8 @@
   flex-wrap: wrap;
   justify-content: center;
   align-items: stretch;
-  gap: 0.55rem 2rem;
+  --feature-gap: 1rem;
+  gap: var(--feature-gap);
 }
 
 .featureCard {
@@ -121,11 +122,11 @@
   }
 
   .featureList {
-    gap: 0.42rem 1rem;
+    --feature-gap: 0.75rem;
   }
 
   .featureColumn {
-    flex-basis: calc((100% - 1rem) / 2);
+    flex-basis: calc((100% - var(--feature-gap)) / 2);
   }
 
   .featureCard {

@@ -8,11 +8,11 @@
   "homepage.description": {
     "message": "TunGo شبكة VPN مفتوحة المصدر، طُوّرت بلغة Go وتستخدم تقنيات تشفير حديثة. يدعم الخادم Linux، ويدعم العميل Linux وmacOS وWindows."
   },
-  "feature.cpuFast.title": {
-    "message": "حمل منخفض على المعالج"
+  "feature.efficient.title": {
+    "message": "موفّر للموارد"
   },
-  "feature.ramEfficient.title": {
-    "message": "استهلاك منخفض للذاكرة"
+  "feature.efficient.description": {
+    "message": "حمل منخفض على المعالج واستهلاك منخفض للذاكرة."
   },
   "feature.secure.title": {
     "message": "تشفير مقاوم للحوسبة الكمومية"

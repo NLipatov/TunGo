@@ -8,11 +8,11 @@
   "homepage.description": {
     "message": "TunGo adalah VPN sumber terbuka yang ditulis dalam Go dan menggunakan kriptografi modern. Server mendukung Linux, sedangkan klien mendukung Linux, macOS, dan Windows."
   },
-  "feature.cpuFast.title": {
-    "message": "Beban CPU rendah"
+  "feature.efficient.title": {
+    "message": "Efisien"
   },
-  "feature.ramEfficient.title": {
-    "message": "Penggunaan RAM rendah"
+  "feature.efficient.description": {
+    "message": "Beban CPU dan penggunaan RAM rendah."
   },
   "feature.secure.title": {
     "message": "Kriptografi pasca-kuantum"

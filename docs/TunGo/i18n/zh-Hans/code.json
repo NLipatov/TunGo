@@ -8,11 +8,11 @@
   "homepage.description": {
     "message": "TunGo 是使用 Go 开发的开源 VPN，采用现代加密技术。服务端支持 Linux，客户端支持 Linux、macOS 和 Windows。"
   },
-  "feature.cpuFast.title": {
-    "message": "CPU 占用低"
+  "feature.efficient.title": {
+    "message": "高效"
   },
-  "feature.ramEfficient.title": {
-    "message": "内存占用低"
+  "feature.efficient.description": {
+    "message": "CPU 和内存占用低。"
   },
   "feature.secure.title": {
     "message": "后量子密码"

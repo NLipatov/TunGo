@@ -8,11 +8,11 @@
   "homepage.description": {
     "message": "TunGo é uma VPN de código aberto, desenvolvida em Go com criptografia moderna. O servidor é compatível com Linux e os clientes com Linux, macOS e Windows."
   },
-  "feature.cpuFast.title": {
-    "message": "Baixo uso de CPU"
+  "feature.efficient.title": {
+    "message": "Eficiente"
   },
-  "feature.ramEfficient.title": {
-    "message": "Baixo consumo de RAM"
+  "feature.efficient.description": {
+    "message": "Baixo uso de CPU e RAM."
   },
   "feature.secure.title": {
     "message": "Criptografia pós-quântica"

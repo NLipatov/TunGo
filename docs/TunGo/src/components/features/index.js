@@ -36,8 +36,11 @@ export default function Features() {
         <section className={Styles.features}>
             <div className="container">
                 <div className={Styles.featureList}>
-                    <Feature Svg={require('@site/static/svg/racing-car.svg').default} title={<Translate id="feature.cpuFast.title">Low CPU usage</Translate>} />
-                    <Feature Svg={require('@site/static/svg/raspberry-pi.svg').default} title={<Translate id="feature.ramEfficient.title">Low RAM usage</Translate>} />
+                    <Feature
+                        Svg={require('@site/static/svg/raspberry-pi.svg').default}
+                        title={<Translate id="feature.efficient.title">Efficient</Translate>}
+                        description={<Translate id="feature.efficient.description">Low CPU and RAM usage.</Translate>}
+                    />
                     <Feature
                         Svg={require('@site/static/svg/key.svg').default}
                         title={<Translate id="feature.secure.title">Post-quantum cryptography</Translate>}
