@@ -23,7 +23,7 @@ func TestWebSocketFailuresIdentifyTheirStage(t *testing.T) {
 		_ = listener.Close()
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
-		_, err = dialWS(ctx, t.Context(), "ws", endpoint, "")
+		_, err = dialWS(ctx, t.Context(), "ws", endpoint, "", settings.DefaultEthernetMTU)
 		assertConnectionStage(t, err, StageDial)
 	})
 
@@ -52,7 +52,7 @@ func TestWebSocketFailuresIdentifyTheirStage(t *testing.T) {
 		})
 		ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 		defer cancel()
-		_, err = dialWS(ctx, t.Context(), "wss", listener.Addr().String(), "")
+		_, err = dialWS(ctx, t.Context(), "wss", listener.Addr().String(), "", settings.DefaultEthernetMTU)
 		assertConnectionStage(t, err, StageTLS)
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("TLS timeout lost its cause: %v", err)
@@ -66,7 +66,7 @@ func TestWebSocketFailuresIdentifyTheirStage(t *testing.T) {
 		defer server.Close()
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
-		_, err := dialWS(ctx, t.Context(), "ws", server.Listener.Addr().String(), "")
+		_, err := dialWS(ctx, t.Context(), "ws", server.Listener.Addr().String(), "", settings.DefaultEthernetMTU)
 		assertConnectionStage(t, err, StageWebSocket)
 	})
 
@@ -77,7 +77,7 @@ func TestWebSocketFailuresIdentifyTheirStage(t *testing.T) {
 		defer server.Close()
 		ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 		defer cancel()
-		_, err := dialWS(ctx, t.Context(), "ws", server.Listener.Addr().String(), "")
+		_, err := dialWS(ctx, t.Context(), "ws", server.Listener.Addr().String(), "", settings.DefaultEthernetMTU)
 		assertConnectionStage(t, err, StageWebSocket)
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("WebSocket upgrade timeout lost its cause: %v", err)
