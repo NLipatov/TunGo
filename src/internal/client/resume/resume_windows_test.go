@@ -36,7 +36,7 @@ func TestWatchCancellationDoesNotSignalResume(t *testing.T) {
 	})
 }
 
-func assertNoResume(t *testing.T, resumed <-chan struct{}) {
+func assertNoResume(t *testing.T, resumed <-chan Measurement) {
 	t.Helper()
 	select {
 	case <-resumed:

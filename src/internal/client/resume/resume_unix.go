@@ -7,8 +7,10 @@ import (
 	"time"
 )
 
-func Watch(ctx context.Context) <-chan struct{} {
-	out := make(chan struct{})
+const maxGap = 10 * time.Second
+
+func Watch(ctx context.Context) <-chan Measurement {
+	out := make(chan Measurement, 1)
 	ticker := time.NewTicker(time.Second)
 	prev := time.Now()
 	go func() {
@@ -26,8 +28,12 @@ func Watch(ctx context.Context) <-chan struct{} {
 					cur.UnixNano() - prev.UnixNano(),
 				)
 				sleepGap := wallElapsed - monotonicElapsed
-				if sleepGap > time.Second {
-					close(out)
+				if sleepGap > maxGap {
+					out <- Measurement{
+						WallElapsed:      wallElapsed,
+						MonotonicElapsed: monotonicElapsed,
+						Gap:              sleepGap,
+					}
 					return
 				}
 				prev = cur
