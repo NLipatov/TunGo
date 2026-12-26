@@ -90,7 +90,25 @@ func newTestTransportHandlerWith(
 	rekey rekeySession,
 	mtu int,
 ) *transportHandler {
-	return newTransportHandler(ctx, reader, writer, crypto, egress, rekey, control.NewHandler(&fragment.Assembler{}, rekey), mtu)
+	return newTransportHandler(ctx, reader, writer, crypto, egress, rekey, control.NewHandler(&fragment.Assembler{}, rekey), mtu, &activityCounter{})
+}
+
+// activityCounter counts packets the transport reports as peer activity.
+type activityCounter struct {
+	mu    sync.Mutex
+	marks int
+}
+
+func (a *activityCounter) MarkActive() {
+	a.mu.Lock()
+	a.marks++
+	a.mu.Unlock()
+}
+
+func (a *activityCounter) count() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.marks
 }
 
 func (r testTransportRekey) HandleRekeyAck(epoch uint16, packet []byte) (bool, error) {
@@ -423,64 +441,64 @@ func TestTransportHandler_HandleRekeyAck_EpochExhausted(t *testing.T) {
 	}
 }
 
-type TransportHandlerMockEgress struct {
-	mu    sync.Mutex
-	pings [][]byte
-	err   error
+func newActivityTestTransportHandler(reader io.Reader, crypto chacha20.Crypto, activity activityTracker) *transportHandler {
+	rekey := testTransportRekey{}
+	return newTransportHandler(
+		context.Background(), reader, io.Discard, crypto, discardEgress{}, rekey,
+		control.NewHandler(&fragment.Assembler{}, rekey), settings.DefaultEthernetMTU, activity,
+	)
 }
 
-func (e *TransportHandlerMockEgress) Send(p []byte) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.pings = append(e.pings, append([]byte(nil), p...))
-	return e.err
-}
-func (e *TransportHandlerMockEgress) Close() error { return nil }
+// Keepalive relies on activity meaning "the peer sent an authenticated
+// frame": a frame the transport drops must not keep a dead session alive.
+func TestTransportHandler_MarksActivityOnlyForAuthenticatedFrames(t *testing.T) {
+	valid := make([]byte, chacha20.TCPOverhead+1)
+	truncated := make([]byte, chacha20.TCPOverhead-1)
+	activity := &activityCounter{}
+	h := newActivityTestTransportHandler(
+		rdr(
+			struct {
+				data []byte
+				err  error
+			}{valid, nil},
+			struct {
+				data []byte
+				err  error
+			}{truncated, nil},
+			struct {
+				data []byte
+				err  error
+			}{nil, io.EOF},
+		),
+		&TransportHandlerMockCrypto{decOut: []byte{0x45}},
+		activity,
+	)
 
-func (e *TransportHandlerMockEgress) pingCount() int {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return len(e.pings)
-}
-
-func TestTransportHandler_SendPing_Success(t *testing.T) {
-	egress := &TransportHandlerMockEgress{}
-	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
-
-	h := newTestTransportHandler(context.Background(),
-		rdr(), io.Discard,
-		&TransportHandlerMockCrypto{}, ctrl, nil,
-
-		egress)
-
-	impl := h
-	impl.sendPing()
-
-	if egress.pingCount() != 1 {
-		t.Fatalf("expected 1 ping sent, got %d", egress.pingCount())
+	if err := h.HandleTransport(); err != io.EOF {
+		t.Fatalf("HandleTransport() error = %v, want io.EOF", err)
+	}
+	if got := activity.count(); got != 1 {
+		t.Fatalf("marked activity %d times, want once for the single authenticated frame", got)
 	}
 }
 
-func TestTransportHandler_SendPing_EgressError(t *testing.T) {
-	egress := &TransportHandlerMockEgress{err: errors.New("send fail")}
-	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
+func TestTransportHandler_DecryptErrorDoesNotMarkActivity(t *testing.T) {
+	decryptErr := errors.New("authentication failed")
+	activity := &activityCounter{}
+	h := newActivityTestTransportHandler(
+		rdr(struct {
+			data []byte
+			err  error
+		}{make([]byte, chacha20.TCPOverhead+1), nil}),
+		&TransportHandlerMockCrypto{decErr: decryptErr},
+		activity,
+	)
 
-	h := newTestTransportHandler(context.Background(),
-		rdr(), io.Discard,
-		&TransportHandlerMockCrypto{}, ctrl, nil,
-
-		egress)
-
-	impl := h
-	// Should not panic
-	impl.sendPing()
-}
-
-func TestTransportHandler_NewTransportHandler_InitializesRecvTime(t *testing.T) {
-	h := newTestTransportHandler(context.Background(), rdr(), io.Discard, &TransportHandlerMockCrypto{}, nil, nil, nil)
-	impl := h
-	if got := impl.lastRecvNano.Load(); got == 0 {
-		t.Fatal("expected initial receive timestamp to be set")
+	if err := h.HandleTransport(); !errors.Is(err, decryptErr) {
+		t.Fatalf("HandleTransport() error = %v, want the decrypt error", err)
+	}
+	if got := activity.count(); got != 0 {
+		t.Fatalf("marked activity %d times for an unauthenticated frame, want none", got)
 	}
 }
 
@@ -519,36 +537,6 @@ func TestTransportHandler_FailedRekeyFinishEndsSession(t *testing.T) {
 	}
 	if tun.writes != 0 {
 		t.Fatalf("failed ack must not reach TUN, got %d writes", tun.writes)
-	}
-}
-
-func TestTransportHandler_KeepaliveLoop_CancelStops(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-
-	egress := &TransportHandlerMockEgress{}
-	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
-
-	h := newTestTransportHandler(ctx,
-		rdr(), io.Discard,
-		&TransportHandlerMockCrypto{}, ctrl, nil,
-
-		egress)
-
-	impl := h
-
-	done := make(chan struct{})
-	go func() {
-		impl.keepaliveLoop()
-		close(done)
-	}()
-
-	time.Sleep(20 * time.Millisecond)
-	cancel()
-
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("keepaliveLoop did not stop after cancel")
 	}
 }
 

@@ -14,7 +14,7 @@ const (
 )
 
 func Watch(ctx context.Context) <-chan struct{} {
-	out := make(chan struct{})
+	out := make(chan struct{}, 1)
 	ticker := time.NewTicker(interval)
 	sw := stopwatch.New()
 	go func() {
@@ -26,8 +26,10 @@ func Watch(ctx context.Context) <-chan struct{} {
 			case <-ticker.C:
 				gap := sw.Elapsed() - interval
 				if gap > maxGap {
-					close(out)
-					return
+					select {
+					case out <- struct{}{}:
+					default:
+					}
 				}
 				sw.Reset()
 			}
