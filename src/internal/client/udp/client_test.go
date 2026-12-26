@@ -11,9 +11,11 @@ import (
 	"testing/synctest"
 	"time"
 
+	"tungo/internal/client/keepalive"
 	"tungo/internal/config/settings"
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/chacha20/rekey"
+	"tungo/internal/protocol/servicepacket"
 )
 
 func TestNew_SendsTunPacketsOverUDPConn(t *testing.T) {
@@ -56,6 +58,7 @@ func TestNew_SendsTunPacketsOverUDPConn(t *testing.T) {
 		newTestRekeyCoordinator(ctrl),
 		map[netip.Addr]struct{}{vpnAddr: {}},
 		settings.DefaultMTU,
+		nil,
 	)
 
 	done := make(chan error, 1)
@@ -96,7 +99,14 @@ func newBlockingTestClient() (*Client, context.CancelFunc) {
 		nil,
 		settings.DefaultMTU,
 	)
-	transport := newTestTransportHandlerWith(
+	ka := keepalive.New(
+		ctx,
+		discardEgress{},
+		make([]byte, chacha20.UDPPayloadOffset+servicepacket.HeaderLen),
+		chacha20.UDPPayloadOffset,
+		nil,
+	)
+	transport := newActivityTestTransportHandler(
 		ctx,
 		&fakeReader{readFunc: blockedRead},
 		&fakeWriter{},
@@ -104,9 +114,13 @@ func newBlockingTestClient() (*Client, context.CancelFunc) {
 		discardEgress{},
 		testTransportRekey{},
 		settings.DefaultMTU,
+		ka,
 	)
-	return &Client{ctx: ctx, tun: tun, transport: transport}, cancel
+	return &Client{ctx: ctx, tun: tun, transport: transport, keepalive: ka}, cancel
 }
+
+// livenessTick is how often keepalive checks the session.
+const livenessTick = time.Second
 
 func TestClientRun_ChecksLivenessWhileReadsAreBlocked(t *testing.T) {
 	t.Parallel()
@@ -122,7 +136,7 @@ func TestClientRun_ChecksLivenessWhileReadsAreBlocked(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "server unreachable") {
 				t.Fatalf("Run() error = %v, want server unreachable", err)
 			}
-		case <-time.After(settings.PingRestartTimeout + 2*livenessCheckInterval):
+		case <-time.After(settings.PingRestartTimeout + 2*livenessTick):
 			t.Fatal("Run did not check liveness while reads were blocked")
 		}
 	})
@@ -135,7 +149,7 @@ func TestClientRun_ContinuesAfterHealthyLivenessTick(t *testing.T) {
 		done := make(chan error, 1)
 		go func() { done <- client.Run() }()
 
-		time.Sleep(livenessCheckInterval + 100*time.Millisecond)
+		time.Sleep(livenessTick + 100*time.Millisecond)
 		select {
 		case err := <-done:
 			cancel()
@@ -151,4 +165,74 @@ func TestClientRun_ContinuesAfterHealthyLivenessTick(t *testing.T) {
 			t.Fatal("Run did not stop after context cancellation")
 		}
 	})
+}
+
+// New must wire the resume probes into keepalive: an unanswered probe ends
+// the session within the probe window instead of after PingRestartTimeout.
+func TestNew_UnansweredProbeEndsSession(t *testing.T) {
+	server, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("ListenUDP() error = %v", err)
+	}
+	defer func() { _ = server.Close() }()
+	conn, err := net.DialUDP("udp", nil, server.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatalf("DialUDP() error = %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	blockedRead := func([]byte) (int, error) {
+		<-ctx.Done()
+		return 0, ctx.Err()
+	}
+	tun := struct {
+		*fakeReader
+		*fakeWriter
+	}{&fakeReader{readFunc: blockedRead}, &fakeWriter{}}
+	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
+	probes := make(chan struct{}, 1)
+	client := New(
+		ctx,
+		conn,
+		tun,
+		&tunhandlerTestRakeCrypto{prefix: []byte("e:")},
+		newTestRekeyCoordinator(ctrl),
+		nil,
+		settings.DefaultMTU,
+		probes,
+	)
+	done := make(chan error, 1)
+	go func() { done <- client.Run() }()
+	// The resume happens some time after the session started: a probe in the
+	// same millisecond as the session start would count the start as activity.
+	time.Sleep(100 * time.Millisecond)
+
+	probes <- struct{}{}
+	select {
+	case err := <-done:
+		if !errors.Is(err, keepalive.ErrProbeTimeout) {
+			t.Fatalf("Run() error = %v, want keepalive.ErrProbeTimeout", err)
+		}
+	case <-time.After(settings.PingRestartTimeout):
+		t.Fatal("unanswered probe did not end the session before PingRestartTimeout")
+	}
+}
+
+// Run may return on cancellation before any worker reports; every worker
+// must still be able to report and exit.
+func TestClientRun_CancellationLeavesNoBlockedWorkers(t *testing.T) {
+	for range 50 {
+		synctest.Test(t, func(t *testing.T) {
+			client, cancel := newBlockingTestClient()
+			done := make(chan error, 1)
+			go func() { done <- client.Run() }()
+			synctest.Wait()
+
+			cancel()
+			<-done //nolint:errcheck
+			// synctest.Test fails if a worker stays blocked on reporting.
+		})
+	}
 }

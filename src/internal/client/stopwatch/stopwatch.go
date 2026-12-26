@@ -21,6 +21,7 @@ func (s *Stopwatch) Reset() {
 	s.lastResetElapsedMs.Store(time.Since(s.startedAt).Milliseconds())
 }
 
+// Elapsed returns time.Duration since creation or the last Reset
 func (s *Stopwatch) Elapsed() time.Duration {
 	lastReset := s.lastResetElapsedMs.Load()
 	now := time.Since(s.startedAt).Milliseconds()

@@ -22,7 +22,6 @@ import (
 )
 
 var (
-	ErrResumeDetected       = errors.New("resume detected")
 	ErrInvalidConfiguration = errors.New("invalid configuration")
 )
 
@@ -95,9 +94,6 @@ func (c *Client) attemptFailover(err error) {
 	if !c.sessionReadyAt.IsZero() && time.Since(c.sessionReadyAt) >= 5*time.Minute {
 		c.failover.Reset()
 	}
-	if errors.Is(err, ErrResumeDetected) {
-		return
-	}
 	if rotated, name, err := c.failover.OnFail(); err != nil {
 		slog.Warn("failover failed", "configuration", name, "err", err)
 	} else if rotated {
@@ -116,10 +112,6 @@ func (c *Client) runSession(parentCtx context.Context) error {
 		cancel()
 		<-done //nolint:errcheck
 		return ctx.Err()
-	case <-resume.Watch(ctx):
-		cancel()
-		<-done //nolint:errcheck
-		return ErrResumeDetected
 	case err := <-done:
 		cancel()
 		return err
@@ -171,19 +163,29 @@ func (c *Client) runTunnel(
 	tun = trafficstats.WrapTun(tun)
 	allowed := allowedSources(activeSettings)
 	defer c.ready.Store(false)
+	probes := resume.Watch(ctx)
 	switch activeSettings.Protocol {
 	case settings.UDP:
 		udpConn, ok := conn.(*net.UDPConn)
 		if !ok {
 			return fmt.Errorf("udp transport must be *net.UDPConn, got %T", conn)
 		}
-		tunnel := udp.New(ctx, udpConn, tun, crypto, rekey, allowed, activeSettings.MTU)
+		tunnel := udp.New(
+			ctx,
+			udpConn,
+			tun,
+			crypto,
+			rekey,
+			allowed,
+			activeSettings.MTU,
+			probes,
+		)
 		c.ready.Store(true)
 		c.sessionReadyAt = time.Now()
 		slog.Info("tunneling traffic via TUN device")
 		return tunnel.Run()
 	case settings.TCP, settings.WS, settings.WSS:
-		tunnel := tcp.New(ctx, conn, tun, crypto, rekey, allowed, activeSettings.MTU)
+		tunnel := tcp.New(ctx, conn, tun, crypto, rekey, allowed, activeSettings.MTU, probes)
 		c.ready.Store(true)
 		c.sessionReadyAt = time.Now()
 		slog.Info("tunneling traffic via TUN device")

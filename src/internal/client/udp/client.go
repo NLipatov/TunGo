@@ -8,10 +8,14 @@ import (
 	"time"
 
 	"tungo/internal/client/control"
+	"tungo/internal/client/keepalive"
 	"tungo/internal/client/packetsender"
 	"tungo/internal/protocol/chacha20"
+	"tungo/internal/protocol/servicepacket"
 	"tungo/internal/transport/fragment"
 	udptransport "tungo/internal/transport/udp"
+
+	"golang.org/x/crypto/chacha20poly1305"
 )
 
 type sender interface {
@@ -30,11 +34,11 @@ type Client struct {
 	ctx       context.Context
 	tun       *tunHandler
 	transport *transportHandler
+	keepalive *keepalive.Keepalive
 }
 
 const (
-	livenessCheckInterval = time.Second
-	writeDeadline         = time.Second
+	writeDeadline = time.Second
 )
 
 // New builds the complete client UDP packet loop.
@@ -46,40 +50,40 @@ func New(
 	rekey rekeySession,
 	allowedSources map[netip.Addr]struct{},
 	mtu int,
+	probes <-chan struct{},
 ) *Client {
 	udpTransport := udptransport.NewClientConn(conn, writeDeadline, mtu)
 	outbound := packetsender.New(udpTransport, crypto)
+	ka := keepalive.New(
+		ctx,
+		outbound,
+		make([]byte, chacha20.UDPPayloadOffset+servicepacket.HeaderLen, chacha20.UDPPayloadOffset+servicepacket.HeaderLen+chacha20poly1305.Overhead),
+		chacha20.UDPPayloadOffset,
+		probes,
+	)
 	tunHandler := newTunHandler(ctx, tun, outbound, rekey, allowedSources, mtu)
 	serviceHandler := control.NewHandler(&fragment.Assembler{}, rekey)
-	transportHandler := newTransportHandler(ctx, udpTransport, tun, crypto, outbound, rekey, serviceHandler, mtu)
-
+	transportHandler := newTransportHandler(ctx, udpTransport, tun, crypto, outbound, rekey, serviceHandler, mtu, ka)
 	return &Client{
 		ctx:       ctx,
 		tun:       tunHandler,
 		transport: transportHandler,
+		keepalive: ka,
 	}
 }
 
 // Run moves packets in both directions until the context is cancelled or one
 // direction fails.
 func (c *Client) Run() error {
-	errCh := make(chan error, 2)
+	errCh := make(chan error, 3)
 	go func() { errCh <- c.tun.HandleTun() }()
 	go func() { errCh <- c.transport.HandleTransport() }()
+	go func() { errCh <- c.keepalive.Watch() }()
 
-	t := time.NewTicker(livenessCheckInterval)
-	defer t.Stop()
-
-	for {
-		select {
-		case <-c.ctx.Done():
-			return c.ctx.Err()
-		case err := <-errCh:
-			return err
-		case <-t.C:
-			if err := c.transport.checkLiveness(); err != nil {
-				return err
-			}
-		}
+	select {
+	case <-c.ctx.Done():
+		return c.ctx.Err()
+	case err := <-errCh:
+		return err
 	}
 }

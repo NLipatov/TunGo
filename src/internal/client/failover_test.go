@@ -3,7 +3,6 @@ package client
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -26,9 +25,6 @@ func TestAttemptFailoverHandlesSessionOutcome(t *testing.T) {
 		{name: "short session", readyFor: time.Minute, sessionErr: sessionErr, previousFailures: 2},
 		{name: "stable session", readyFor: 6 * time.Minute, sessionErr: sessionErr, previousFailures: 2, remainingFailures: 2},
 		{name: "five minute session", readyFor: 5 * time.Minute, sessionErr: sessionErr, previousFailures: 2, remainingFailures: 2},
-		{name: "resume", readyFor: time.Minute, sessionErr: ErrResumeDetected, previousFailures: 2, remainingFailures: 1},
-		{name: "wrapped resume", sessionErr: fmt.Errorf("session: %w", ErrResumeDetected), previousFailures: 2, remainingFailures: 1},
-		{name: "resume after stable session", readyFor: 6 * time.Minute, sessionErr: ErrResumeDetected, previousFailures: 2, remainingFailures: 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client := newTestClient(t)
