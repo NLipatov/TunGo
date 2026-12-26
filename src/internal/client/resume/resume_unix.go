@@ -8,7 +8,7 @@ import (
 )
 
 func Watch(ctx context.Context) <-chan struct{} {
-	out := make(chan struct{})
+	out := make(chan struct{}, 1)
 	ticker := time.NewTicker(time.Second)
 	prev := time.Now()
 	go func() {
@@ -27,8 +27,10 @@ func Watch(ctx context.Context) <-chan struct{} {
 				)
 				sleepGap := wallElapsed - monotonicElapsed
 				if sleepGap > time.Second {
-					close(out)
-					return
+					select {
+					case out <- struct{}{}:
+					default:
+					}
 				}
 				prev = cur
 			}

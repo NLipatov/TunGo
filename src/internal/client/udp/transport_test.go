@@ -10,7 +10,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"testing/synctest"
 	"time"
 	"tungo/internal/client/control"
 	"tungo/internal/transport/fragment"
@@ -76,7 +75,38 @@ func newTestTransportHandlerWith(
 	rekey rekeySession,
 	mtu int,
 ) *transportHandler {
-	return newTransportHandler(ctx, reader, writer, crypto, egress, rekey, control.NewHandler(&fragment.Assembler{}, rekey), mtu)
+	return newActivityTestTransportHandler(ctx, reader, writer, crypto, egress, rekey, mtu, &activityCounter{})
+}
+
+func newActivityTestTransportHandler(
+	ctx context.Context,
+	reader io.Reader,
+	writer io.Writer,
+	crypto chacha20.Crypto,
+	egress sender,
+	rekey rekeySession,
+	mtu int,
+	activity activityTracker,
+) *transportHandler {
+	return newTransportHandler(ctx, reader, writer, crypto, egress, rekey, control.NewHandler(&fragment.Assembler{}, rekey), mtu, activity)
+}
+
+// activityCounter counts packets the transport reports as peer activity.
+type activityCounter struct {
+	mu    sync.Mutex
+	marks int
+}
+
+func (a *activityCounter) MarkActive() {
+	a.mu.Lock()
+	a.marks++
+	a.mu.Unlock()
+}
+
+func (a *activityCounter) count() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.marks
 }
 
 func (r testTransportRekey) HandleRekeyAck(epoch uint16, packet []byte) (bool, error) {
@@ -450,128 +480,37 @@ func TestHandleDatagram_RejectsStaleRekeyAckAcrossTransactions(t *testing.T) {
 	}
 }
 
-// capturingEgress records Send calls for test assertions.
-type capturingEgress struct {
-	mu      sync.Mutex
-	packets [][]byte
-	sendErr error
-}
+func TestHandleDatagram_AuthenticatedPacketMarksActivity(t *testing.T) {
+	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
+	activity := &activityCounter{}
+	h := newActivityTestTransportHandler(
+		context.Background(), &thTestReader{}, &thTestWriter{}, &thTestCrypto{output: []byte{100}},
+		discardEgress{}, testTransportRekey{epoch: ctrl}, settings.DefaultMTU, activity,
+	)
 
-func (e *capturingEgress) Send(plaintext []byte) error {
-	return e.send(plaintext)
-}
-
-func (e *capturingEgress) send(plaintext []byte) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.sendErr != nil {
-		return e.sendErr
+	if _, err := h.handleDatagram([]byte{0, 42}); err != nil {
+		t.Fatalf("handleDatagram() error = %v", err)
 	}
-	buf := make([]byte, len(plaintext))
-	copy(buf, plaintext)
-	e.packets = append(e.packets, buf)
-	return nil
-}
-
-func (e *capturingEgress) Close() error { return nil }
-
-func (e *capturingEgress) Packets() [][]byte {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	out := make([][]byte, len(e.packets))
-	copy(out, e.packets)
-	return out
-}
-
-func TestCheckLiveness_PingRestartTimeout(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
-		eg := &capturingEgress{}
-		h := newTestTransportHandler(context.Background(), &thTestReader{}, &thTestWriter{}, &thTestCrypto{}, ctrl, nil, eg)
-		time.Sleep(settings.PingRestartTimeout + time.Second)
-
-		err := h.checkLiveness()
-		if err == nil {
-			t.Fatal("expected error for unreachable server, got nil")
-		}
-		if !bytes.Contains([]byte(err.Error()), []byte("server unreachable")) {
-			t.Fatalf("expected 'server unreachable' error, got: %v", err)
-		}
-	})
-}
-
-func TestCheckLiveness_PingSentOnIdle(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
-		eg := &capturingEgress{}
-		h := newTestTransportHandler(context.Background(), &thTestReader{}, &thTestWriter{}, &thTestCrypto{}, ctrl, nil, eg)
-		time.Sleep(settings.PingInterval + time.Second)
-		if err := h.checkLiveness(); err != nil {
-			t.Fatalf("checkLiveness() error = %v", err)
-		}
-
-		pkts := eg.Packets()
-		if len(pkts) == 0 {
-			t.Fatal("expected at least one Ping sent via egress")
-		}
-		// Verify the captured packet contains a valid Ping V1 header.
-		pkt := pkts[0]
-		payload := pkt[chacha20.UDPPayloadOffset:]
-		if len(payload) < 3 {
-			t.Fatalf("ping packet payload too short: %d", len(payload))
-		}
-		if payload[0] != servicepacket.Prefix || payload[1] != servicepacket.VersionV1 || payload[2] != byte(servicepacket.Ping) {
-			t.Fatalf("unexpected ping payload: %v", payload[:3])
-		}
-	})
-}
-
-func TestCheckLiveness_DoesNotPingWhileActive(t *testing.T) {
-	eg := &capturingEgress{}
-	h := newTestTransportHandler(context.Background(), nil, nil, nil, nil, nil, eg)
-	h.lastPingSentAt = time.Now().Add(-settings.PingInterval - time.Second)
-	h.readActivity.Reset()
-
-	if err := h.checkLiveness(); err != nil {
-		t.Fatalf("checkLiveness() error = %v", err)
-	}
-	if packets := eg.Packets(); len(packets) != 0 {
-		t.Fatalf("sent %d Ping packets while connection was active, want none", len(packets))
+	if got := activity.count(); got != 1 {
+		t.Fatalf("marked activity %d times for an authenticated packet, want once", got)
 	}
 }
 
-func TestHandleDatagram_AuthenticatedPacketResetsLiveness(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		encrypted := []byte{0, 42}
-		decrypted := []byte{100}
-		w := &thTestWriter{}
-		crypto := &thTestCrypto{output: decrypted}
-		ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
-		h := newTestTransportHandler(context.Background(), &thTestReader{}, w, crypto, ctrl, nil, nil)
-		time.Sleep(settings.PingRestartTimeout + time.Second)
+// Undecryptable datagrams are dropped without ending the session, so they
+// must not count as activity either: garbage must not keep a dead session alive.
+func TestHandleDatagram_DecryptErrorDoesNotMarkActivity(t *testing.T) {
+	activity := &activityCounter{}
+	h := newActivityTestTransportHandler(
+		context.Background(), nil, nil, &thTestCrypto{err: errors.New("decrypt failed")},
+		discardEgress{}, testTransportRekey{}, settings.DefaultMTU, activity,
+	)
 
-		if _, err := h.handleDatagram(encrypted); err != nil {
-			t.Fatalf("handleDatagram() error = %v", err)
-		}
-		if err := h.checkLiveness(); err != nil {
-			t.Fatalf("authenticated packet did not reset liveness: %v", err)
-		}
-	})
-}
-
-func TestHandleDatagram_DecryptErrorDoesNotResetLiveness(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		crypto := &thTestCrypto{err: errors.New("decrypt failed")}
-		h := newTestTransportHandler(context.Background(), nil, nil, crypto, nil, nil, nil)
-		time.Sleep(settings.PingRestartTimeout + time.Second)
-
-		if _, err := h.handleDatagram([]byte{0, 42}); err != nil {
-			t.Fatalf("handleDatagram() error = %v", err)
-		}
-		if err := h.checkLiveness(); err == nil {
-			t.Fatal("decrypt error reset liveness, want server unreachable error")
-		}
-	})
+	if _, err := h.handleDatagram([]byte{0, 42}); err != nil {
+		t.Fatalf("handleDatagram() error = %v", err)
+	}
+	if got := activity.count(); got != 0 {
+		t.Fatalf("marked activity %d times for an undecryptable packet, want none", got)
+	}
 }
 
 func TestHandleTransport_ShortPacket_SkippedAfterServiceCheck(t *testing.T) {
@@ -626,20 +565,6 @@ func TestHandleTransport_EpochExhausted_ReturnsError(t *testing.T) {
 	}
 }
 
-func TestCheckLiveness_NilEgress_NoIdlePing(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		// With nil egress, idle should not attempt to send Ping.
-		ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
-		h := newTestTransportHandler(context.Background(), &thTestReader{}, &thTestWriter{}, &thTestCrypto{}, ctrl, nil, nil)
-		time.Sleep(settings.PingInterval + time.Second)
-
-		if err := h.checkLiveness(); err != nil {
-			t.Fatalf("checkLiveness() error = %v", err)
-		}
-		// No panic = success (nil egress handled gracefully).
-	})
-}
-
 func TestHandleTransport_DecryptErrorAfterCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -692,20 +617,6 @@ func TestHandleTransport_ShortRekeyAck_IgnoredAndContinues(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected nil after malformed ack, got %v", err)
 	}
-}
-
-func TestCheckLiveness_PingSendError_Swallowed(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		// When egress.Send returns an error during Ping, sendPing returns early without panic.
-		ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
-		eg := &capturingEgress{sendErr: errors.New("send failed")}
-		h := newTestTransportHandler(context.Background(), &thTestReader{}, &thTestWriter{}, &thTestCrypto{}, ctrl, nil, eg)
-		time.Sleep(settings.PingInterval + time.Second)
-
-		if err := h.checkLiveness(); err != nil {
-			t.Fatalf("checkLiveness() error = %v", err)
-		}
-	})
 }
 
 func TestHandleDatagram_TooShortPacket_Ignored(t *testing.T) {
