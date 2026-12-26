@@ -17,7 +17,9 @@ var (
 
 const (
 	livenessCheckInterval = time.Second
-	probeTimeout          = 2 * time.Second
+	// probeTimeout bounds the wait for any server packet after a resume ping:
+	// radio wake-up takes up to ~1.9s on 5G NSA, leaving ~600ms for the response.
+	probeTimeout = 2500 * time.Millisecond
 )
 
 type sender interface {
