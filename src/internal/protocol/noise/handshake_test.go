@@ -1301,7 +1301,7 @@ func TestHandshake_CookieBoundToTransportAddress(t *testing.T) {
 		t.Run(endpoint, func(t *testing.T) {
 			peer := netip.MustParseAddrPort(endpoint)
 			raw := &cookieCaptureConn{peer: net.TCPAddrFromAddrPort(peer)}
-			framed, err := tcptransport.NewFramedConn(tcptransport.WithReadDeadline(raw, time.Second), testFrameCap)
+			framed, err := tcptransport.NewFramedConn(raw, testFrameCap)
 			if err != nil {
 				t.Fatal(err)
 			}

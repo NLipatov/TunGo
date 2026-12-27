@@ -216,7 +216,7 @@ func TestRepository_RevocationAndIdleReaping(t *testing.T) {
 	activate(t, repo, active)
 	activate(t, repo, idle)
 
-	if count := repo.ReapIdle(time.Minute); count != 1 || !idle.IsClosed() {
+	if count := repo.reapIdle(time.Minute); count != 1 || !idle.IsClosed() {
 		t.Fatalf("reaped=%d idleClosed=%v", count, idle.IsClosed())
 	}
 	if count := repo.TerminateByPubKey(pubKey); count != 1 || !active.IsClosed() {
@@ -344,7 +344,7 @@ func TestRepository_PromoteReplacesPreviousOwner(t *testing.T) {
 func TestRepository_RemovingStagedPeerKeepsActiveRoute(t *testing.T) {
 	for name, remove := range map[string]func(*Repository, *Peer){
 		"delete":    func(repo *Repository, peer *Peer) { repo.Delete(peer) },
-		"idle reap": func(repo *Repository, _ *Peer) { repo.ReapIdle(time.Minute) },
+		"idle reap": func(repo *Repository, _ *Peer) { repo.reapIdle(time.Minute) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			repo := NewRepository()

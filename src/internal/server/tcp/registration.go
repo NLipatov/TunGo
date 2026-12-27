@@ -88,8 +88,7 @@ func (r *registrar) registerClient(ctx context.Context, conn net.Conn) (*session
 		_ = tcp.SetKeepAlive(true)
 		_ = tcp.SetKeepAlivePeriod(settings.ServerIdleTimeout)
 	}
-	deadlineConn := transport.WithReadDeadline(conn, settings.ServerIdleTimeout)
-	framedConn, err := transport.NewFramedConn(deadlineConn, transport.FrameBudget(r.mtu))
+	framedConn, err := transport.NewFramedConn(conn, transport.FrameBudget(r.mtu))
 	if err != nil {
 		_ = conn.Close() // Prevent socket leak on framing adapter failure
 		return nil, nil, nil, err
@@ -138,7 +137,7 @@ func (r *registrar) registerClient(ctx context.Context, conn net.Conn) (*session
 		}
 	}
 
-	sender := newPeerSender(deadlineConn, cryptoSession, r.mtu)
+	sender := newPeerSender(conn, cryptoSession, r.mtu)
 	go sender.processSendQueue()
 	peer := session.NewPeerWithAuth(
 		cryptoSession, rekeyCoordinator, internalIP, tcpAddr.AddrPort(), clientPubKey, allowedIPs, sender,

@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -89,33 +92,28 @@ func (r *AdapterMockReader) Read(p []byte) (int, error) {
 
 // ---------- Helpers ----------
 
-func newTestConn(
-	ctx context.Context,
-	conn socket,
-	reader io.Reader,
-	lAddr, rAddr net.Addr,
-	readDeadline, writeDeadline time.Time,
-) *Conn {
+func newTestConn(ctx context.Context, conn socket, reader io.Reader, lAddr, rAddr net.Addr) *Conn {
 	c := newMockConn(ctx, conn, lAddr, rAddr)
 	c.reader = reader
-	c.readDeadline = readDeadline
-	c.writeDeadline = writeDeadline
 	return c
 }
 
+// newMockConn wraps a scripted socket. It has no context hook, so Close always
+// reaches the socket.
 func newMockConn(ctx context.Context, conn socket, lAddr, rAddr net.Addr) *Conn {
-	return &Conn{ctx: ctx, conn: conn, lAddr: lAddr, rAddr: rAddr, mtu: settings.DefaultEthernetMTU}
+	return &Conn{
+		ctx:   ctx,
+		conn:  conn,
+		lAddr: lAddr,
+		rAddr: rAddr,
+		mtu:   settings.DefaultEthernetMTU,
+		stop:  func() bool { return true },
+	}
 }
 
 // maxMessagePayload is the largest WebSocket message newMockConn writes.
 var maxMessagePayload = tcp.FrameBudget(settings.DefaultEthernetMTU)
 
-func mustDeadlineSet(t *testing.T, ctx context.Context) {
-	t.Helper()
-	if d, ok := ctx.Deadline(); !ok || d.IsZero() {
-		t.Fatalf("expected context with deadline, got none")
-	}
-}
 func mustNoDeadline(t *testing.T, ctx context.Context) {
 	t.Helper()
 	if _, ok := ctx.Deadline(); ok {
@@ -181,28 +179,6 @@ func TestConn_Write_PartialThenError(t *testing.T) {
 	}
 }
 
-func TestConn_Write_RespectsWriteDeadline(t *testing.T) {
-	captured := make(chan context.Context, 1)
-	conn := &AdapterMockConn{
-		writeFunc: func(ctx context.Context, mt websocket.MessageType, data []byte) error {
-			captured <- ctx
-			return nil
-		},
-	}
-	a := newMockConn(context.Background(), conn, nil, nil)
-	_ = a.SetWriteDeadline(time.Now().Add(5 * time.Second))
-
-	if _, err := a.Write([]byte("x")); err != nil {
-		t.Fatalf("unexpected write error: %v", err)
-	}
-	select {
-	case ctx := <-captured:
-		mustDeadlineSet(t, ctx)
-	default:
-		t.Fatalf("writeFunc wasn't invoked")
-	}
-}
-
 func TestConn_Write_MapWriteErr_CloseErrorToNetErrClosed(t *testing.T) {
 	closeErr := fmt.Errorf("failed to write: %w", websocket.CloseError{Code: websocket.StatusNormalClosure})
 	conn := &AdapterMockConn{
@@ -230,7 +206,7 @@ func TestConn_Read_ZeroLen(t *testing.T) {
 
 func TestConn_Read_FromExistingReader_Success(t *testing.T) {
 	r := &AdapterMockReader{chunks: [][]byte{[]byte("abc")}}
-	a := newTestConn(context.Background(), &AdapterMockConn{}, r, nil, nil, time.Time{}, time.Time{})
+	a := newTestConn(context.Background(), &AdapterMockConn{}, r, nil, nil)
 	buf := make([]byte, 8)
 	n, err := a.Read(buf)
 	if err != nil || string(buf[:n]) != "abc" {
@@ -240,7 +216,7 @@ func TestConn_Read_FromExistingReader_Success(t *testing.T) {
 
 func TestConn_Read_FromExistingReader_ZeroNil_NoProgress(t *testing.T) {
 	r := &AdapterMockReader{chunks: [][]byte{nil}}
-	a := newTestConn(context.Background(), &AdapterMockConn{}, r, nil, nil, time.Time{}, time.Time{})
+	a := newTestConn(context.Background(), &AdapterMockConn{}, r, nil, nil)
 	_, err := a.Read(make([]byte, 8))
 	if !errors.Is(err, io.ErrNoProgress) {
 		t.Fatalf("expected io.ErrNoProgress, got %v", err)
@@ -250,7 +226,7 @@ func TestConn_Read_FromExistingReader_ZeroNil_NoProgress(t *testing.T) {
 func TestConn_Read_FromExistingReader_SomeThenEOF_SuppressesEOF(t *testing.T) {
 	// Use bytes.Reader behavior: read returns (n>0, io.EOF) at the end.
 	br := bytes.NewReader([]byte("hi"))
-	a := newTestConn(context.Background(), &AdapterMockConn{}, br, nil, nil, time.Time{}, time.Time{})
+	a := newTestConn(context.Background(), &AdapterMockConn{}, br, nil, nil)
 	buf := make([]byte, 8)
 	n, err := a.Read(buf)
 	if err != nil || string(buf[:n]) != "hi" {
@@ -260,7 +236,7 @@ func TestConn_Read_FromExistingReader_SomeThenEOF_SuppressesEOF(t *testing.T) {
 
 func TestConn_Read_FromExistingReader_ErrorMapped(t *testing.T) {
 	r := &AdapterMockReader{chunks: [][]byte{[]byte("a")}, errAtEnd: context.DeadlineExceeded}
-	a := newTestConn(context.Background(), &AdapterMockConn{}, r, nil, nil, time.Time{}, time.Time{})
+	a := newTestConn(context.Background(), &AdapterMockConn{}, r, nil, nil)
 	buf := make([]byte, 8)
 	n, err := a.Read(buf)
 	if n != 1 || err != nil {
@@ -345,54 +321,6 @@ func TestConn_Read_NonBinaryFramesAreDrained_ThenBinaryRead(t *testing.T) {
 	}
 }
 
-func TestConn_Read_RespectsReadDeadlineOnFrameCtx(t *testing.T) {
-	captured := make(chan context.Context, 1)
-	conn := &AdapterMockConn{
-		readerFactory: func(ctx context.Context) (websocket.MessageType, io.Reader, error) {
-			captured <- ctx
-			// return an error so adapter returns quickly
-			return 0, nil, context.DeadlineExceeded
-		},
-	}
-	a := newMockConn(context.Background(), conn, nil, nil)
-	_ = a.SetReadDeadline(time.Now().Add(2 * time.Second))
-	_, _ = a.Read(make([]byte, 1))
-	select {
-	case ctx := <-captured:
-		mustDeadlineSet(t, ctx)
-	default:
-		t.Fatalf("readerFactory wasn't invoked")
-	}
-}
-
-// ---------- Tests: cancelOnEOF ----------
-
-func TestConn_cancelOnEOF_CallsCancelExactlyOnce(t *testing.T) {
-	var calls int
-	c := &cancelOnEOF{
-		r: io.MultiReader(bytes.NewReader([]byte("x")), bytes.NewReader(nil)), // will hit EOF after read
-		cancel: func() {
-			calls++
-		},
-	}
-	buf := make([]byte, 8)
-	// first read: returns "x", nil
-	n, err := c.Read(buf)
-	if err != nil || n != 1 {
-		t.Fatalf("expected (1,nil), got (%d,%v)", n, err)
-	}
-	// second read: returns 0, EOF -> triggers cancel
-	n, err = c.Read(buf)
-	if n != 0 || !errors.Is(err, io.EOF) {
-		t.Fatalf("expected (0,EOF), got (%d,%v)", n, err)
-	}
-	// third read: ensure cancel not called again even if EOF repeats
-	_, _ = c.Read(buf)
-	if calls != 1 {
-		t.Fatalf("expected cancel() to be called once, got %d", calls)
-	}
-}
-
 // ---------- Tests: Close & addresses ----------
 
 func TestConn_Close_NormalClosure(t *testing.T) {
@@ -427,36 +355,6 @@ func TestConn_RemoteAddr_DefaultAndCustom(t *testing.T) {
 	a.rAddr = custom
 	if a.RemoteAddr() != custom {
 		t.Fatalf("expected custom remote addr")
-	}
-}
-
-// ---------- Tests: Deadlines setters ----------
-
-func TestConn_SetDeadlines(t *testing.T) {
-	a := newMockConn(context.Background(), &AdapterMockConn{}, nil, nil)
-
-	d := time.Now().Add(10 * time.Second)
-	if err := a.SetDeadline(d); err != nil {
-		t.Fatalf("SetDeadline: %v", err)
-	}
-	if a.readDeadline != d || a.writeDeadline != d {
-		t.Fatalf("deadline not set correctly")
-	}
-
-	r := time.Now().Add(3 * time.Second)
-	if err := a.SetReadDeadline(r); err != nil {
-		t.Fatalf("SetReadDeadline: %v", err)
-	}
-	if a.readDeadline != r {
-		t.Fatalf("read deadline not set")
-	}
-
-	w := time.Now().Add(4 * time.Second)
-	if err := a.SetWriteDeadline(w); err != nil {
-		t.Fatalf("SetWriteDeadline: %v", err)
-	}
-	if a.writeDeadline != w {
-		t.Fatalf("write deadline not set")
 	}
 }
 
@@ -520,7 +418,6 @@ func TestConn_Write_Timeout(t *testing.T) {
 		},
 	}
 	a := newMockConn(context.Background(), conn, nil, nil)
-	_ = a.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
 
 	n, err := a.Write([]byte("x"))
 	if n != 0 {
@@ -573,7 +470,7 @@ func TestConn_Read_ExistingReader_EOFZero_ThenNextBinaryFrame(t *testing.T) {
 		},
 	}
 	// Start with a reader that immediately returns EOF with n==0.
-	a := newTestConn(context.Background(), conn, bytes.NewReader(nil), nil, nil, time.Time{}, time.Time{})
+	a := newTestConn(context.Background(), conn, bytes.NewReader(nil), nil, nil)
 	buf := make([]byte, 4)
 	n, err := a.Read(buf)
 	if err != nil || string(buf[:n]) != "ok" {
@@ -600,5 +497,157 @@ func TestConn_mapReadErr_OtherCloseCode_BubblesAsIs(t *testing.T) {
 	// Must return the same error instance (not wrapped/mapped).
 	if !errors.Is(got, orig) {
 		t.Fatalf("expected same error, got %T", got)
+	}
+}
+
+// ---------- Tests: NewConn over a real WebSocket ----------
+
+// wsPair returns both ends of a real WebSocket connection.
+func wsPair(t *testing.T) (server, client *websocket.Conn) {
+	t.Helper()
+	accepted := make(chan *websocket.Conn, 1)
+	done := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			t.Errorf("accept: %v", err)
+			return
+		}
+		accepted <- conn
+		<-done
+	}))
+	t.Cleanup(func() {
+		close(done)
+		srv.Close()
+	})
+	client, _, err := websocket.Dial(t.Context(), "ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.CloseNow() })
+	server = <-accepted
+	t.Cleanup(func() { _ = server.CloseNow() })
+	return server, client
+}
+
+// readServerClose reads on the server end until the client's close frame arrives.
+func readServerClose(t *testing.T, server *websocket.Conn) <-chan error {
+	t.Helper()
+	result := make(chan error, 1)
+	go func() {
+		_, _, err := server.Read(t.Context())
+		result <- err
+	}()
+	return result
+}
+
+func waitErr(t *testing.T, result <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-result:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out")
+		return nil
+	}
+}
+
+func TestNewConn_ReadKeepsMessageStateAcrossReads(t *testing.T) {
+	server, client := wsPair(t)
+	c := NewConn(context.Background(), client, nil, nil, settings.DefaultEthernetMTU)
+	first := bytes.Repeat([]byte{'a'}, 3000)
+	second := []byte("second")
+	for _, msg := range [][]byte{first, second} {
+		if err := server.Write(t.Context(), websocket.MessageBinary, msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	want := append(bytes.Clone(first), second...)
+	got := make([]byte, 0, len(want))
+	buf := make([]byte, 1000) // smaller than the first message
+	for len(got) < len(want) {
+		n, err := c.Read(buf)
+		if err != nil {
+			t.Fatalf("Read after %d bytes: %v", len(got), err)
+		}
+		got = append(got, buf[:n]...)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("stream mismatch: got %d bytes", len(got))
+	}
+}
+
+func TestNewConn_ContextCancellationClosesConnection(t *testing.T) {
+	server, client := wsPair(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	c := NewConn(ctx, client, nil, nil, settings.DefaultEthernetMTU)
+	serverClosed := readServerClose(t, server)
+	readErr := make(chan error, 1)
+	go func() {
+		_, err := c.Read(make([]byte, 16))
+		readErr <- err
+	}()
+
+	cancel()
+
+	if err := waitErr(t, serverClosed); websocket.CloseStatus(err) != websocket.StatusGoingAway {
+		t.Fatalf("server Read error = %v, want close status %d", err, websocket.StatusGoingAway)
+	}
+	if err := waitErr(t, readErr); err == nil {
+		t.Fatal("blocked Read returned nil error after cancellation")
+	}
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close after cancellation = %v, want nil", err)
+	}
+}
+
+func TestNewConn_CloseIsIdempotentAndDetachesContext(t *testing.T) {
+	server, client := wsPair(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := NewConn(ctx, client, nil, nil, settings.DefaultEthernetMTU)
+	serverClosed := readServerClose(t, server)
+
+	if err := c.Close(); err != nil {
+		t.Fatalf("first Close = %v", err)
+	}
+	if err := waitErr(t, serverClosed); websocket.CloseStatus(err) != websocket.StatusNormalClosure {
+		t.Fatalf("server Read error = %v, want close status %d", err, websocket.StatusNormalClosure)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatalf("second Close = %v, want nil", err)
+	}
+	if c.stop() {
+		t.Fatal("context hook is still registered after Close")
+	}
+}
+
+func TestNewConn_DeadlinesDoNotInterruptIO(t *testing.T) {
+	server, client := wsPair(t)
+	c := NewConn(context.Background(), client, nil, nil, settings.DefaultEthernetMTU)
+	past := time.Now().Add(-time.Second)
+	for name, set := range map[string]func(time.Time) error{
+		"SetDeadline":      c.SetDeadline,
+		"SetReadDeadline":  c.SetReadDeadline,
+		"SetWriteDeadline": c.SetWriteDeadline,
+	} {
+		if err := set(past); err != nil {
+			t.Fatalf("%s = %v", name, err)
+		}
+	}
+
+	if err := server.Write(t.Context(), websocket.MessageBinary, []byte("in")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 8)
+	if n, err := c.Read(buf); err != nil || string(buf[:n]) != "in" {
+		t.Fatalf("Read = (%q, %v), want (\"in\", nil)", buf[:n], err)
+	}
+	if _, err := c.Write([]byte("out")); err != nil {
+		t.Fatalf("Write = %v", err)
+	}
+	if _, data, err := server.Read(t.Context()); err != nil || string(data) != "out" {
+		t.Fatalf("server Read = (%q, %v), want (\"out\", nil)", data, err)
 	}
 }

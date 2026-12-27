@@ -22,13 +22,13 @@ var _ net.Conn = (*Conn)(nil)
 
 // Conn adapts a WebSocket connection to net.Conn.
 type Conn struct {
-	conn                        socket
-	ctx                         context.Context
-	reader                      io.Reader
-	lAddr                       net.Addr
-	rAddr                       net.Addr
-	readDeadline, writeDeadline time.Time
-	mtu                         int
+	conn   socket
+	ctx    context.Context
+	reader io.Reader
+	lAddr  net.Addr
+	rAddr  net.Addr
+	mtu    int
+	stop   func() bool
 }
 
 func NewConn(
@@ -37,28 +37,23 @@ func NewConn(
 	lAddr, rAddr net.Addr,
 	mtu int,
 ) *Conn {
-	return &Conn{
-		ctx:   ctx,
+	c := Conn{
+		ctx:   context.WithoutCancel(ctx),
 		conn:  conn,
 		lAddr: lAddr,
 		rAddr: rAddr,
 		mtu:   mtu,
 	}
+	c.stop = context.AfterFunc(ctx, func() {
+		_ = conn.Close(websocket.StatusGoingAway, "")
+	})
+	return &c
 }
 
 func (a *Conn) Write(data []byte) (int, error) {
 	if len(data) == 0 {
 		return 0, nil
 	}
-
-	var ctx context.Context
-	var cancel context.CancelFunc
-	if !a.writeDeadline.IsZero() {
-		ctx, cancel = context.WithDeadline(a.ctx, a.writeDeadline)
-	} else {
-		ctx, cancel = a.ctx, func() {}
-	}
-	defer cancel()
 
 	// Balance oversized writes across messages instead of emitting a tiny tail
 	// when the framing prefix takes a full-size payload over the old peer limit.
@@ -67,7 +62,7 @@ func (a *Conn) Write(data []byte) (int, error) {
 	written := 0
 	for written < len(data) {
 		end := min(written+messageSize, len(data))
-		if err := a.conn.Write(ctx, websocket.MessageBinary, data[written:end]); err != nil {
+		if err := a.conn.Write(a.ctx, websocket.MessageBinary, data[written:end]); err != nil {
 			return written, a.mapWriteErr(err)
 		}
 		written = end
@@ -104,51 +99,25 @@ func (a *Conn) Read(buf []byte) (int, error) {
 			}
 		}
 
-		// per-frame context; DO NOT defer cancel here
-		var ctx context.Context
-		var cancel context.CancelFunc
-		if !a.readDeadline.IsZero() {
-			ctx, cancel = context.WithDeadline(a.ctx, a.readDeadline)
-		} else {
-			ctx, cancel = a.ctx, func() {}
-		}
-
-		mt, r, err := a.conn.Reader(ctx)
+		mt, r, err := a.conn.Reader(a.ctx)
 		if err != nil {
-			cancel()
 			return 0, a.mapReadErr(err)
 		}
 
 		if mt != websocket.MessageBinary {
 			// drain non-binary under the same ctx
 			_, _ = io.Copy(io.Discard, r)
-			cancel()
 			continue
 		}
 
-		// keep cancel with the reader; it will be called exactly once on EOF/error
-		a.reader = &cancelOnEOF{r: r, cancel: cancel}
+		a.reader = r
 	}
-}
-
-// cancelOnEOF wraps a frame reader and calls cancel() once when any non-nil error
-// (including io.EOF) is returned. This ties the frameCtx lifetime to the frame itself.
-type cancelOnEOF struct {
-	r      io.Reader
-	cancel context.CancelFunc
-	done   bool
-}
-
-func (c *cancelOnEOF) Read(p []byte) (int, error) {
-	n, err := c.r.Read(p)
-	if err != nil && !c.done {
-		c.cancel()
-		c.done = true
-	}
-	return n, err
 }
 
 func (a *Conn) Close() error {
+	if !a.stop() {
+		return nil
+	}
 	return a.conn.Close(websocket.StatusNormalClosure, "")
 }
 
@@ -166,19 +135,19 @@ func (a *Conn) RemoteAddr() net.Addr {
 	return &net.TCPAddr{}
 }
 
+// SetDeadline is a no-op.
+// Idle connections are closed by the client keepalive or the server idle reaper.
 func (a *Conn) SetDeadline(deadline time.Time) error {
-	a.readDeadline = deadline
-	a.writeDeadline = deadline
 	return nil
 }
 
+// SetReadDeadline is a no-op; see SetDeadline.
 func (a *Conn) SetReadDeadline(deadline time.Time) error {
-	a.readDeadline = deadline
 	return nil
 }
 
+// SetWriteDeadline is a no-op; see SetDeadline.
 func (a *Conn) SetWriteDeadline(deadline time.Time) error {
-	a.writeDeadline = deadline
 	return nil
 }
 

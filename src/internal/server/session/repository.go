@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"log/slog"
 	"net/netip"
 	"sync"
@@ -39,72 +40,72 @@ func NewRepository() *Repository {
 // LIFECYCLE INVARIANT: mark closed, close egress (stopping sender encryption),
 // remove routes, then wait for in-flight Peer.Send/Decrypt calls before zeroing
 // key material.
-func (s *Repository) Delete(peer *Peer) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.deleteLocked(peer)
+func (r *Repository) Delete(peer *Peer) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.deleteLocked(peer)
 }
 
-func (s *Repository) Stage(peer *Peer) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (r *Repository) Stage(peer *Peer) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	routeID, ok := peerRouteID(peer)
 	if ok {
-		s.routeIDToPeer[routeID] = peer
+		r.routeIDToPeer[routeID] = peer
 	}
 	// Track by public key for revocation support
 	if len(peer.clientPubKey) > 0 {
 		key := string(peer.clientPubKey)
-		s.pubKeyToPeers[key] = append(s.pubKeyToPeers[key], peer)
+		r.pubKeyToPeers[key] = append(r.pubKeyToPeers[key], peer)
 	}
-	old, ok := s.ip2Peer[peer.internalIP.Unmap()]
+	old, ok := r.ip2Peer[peer.internalIP.Unmap()]
 	// if old peer found and its session is active
 	if ok && time.Since(old.LastActivity()) < settings.StaleSessionAge {
 		return
 	}
-	s.promoteLocked(peer)
+	r.promoteLocked(peer)
 }
 
-func (s *Repository) Promote(peer *Peer) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.promoteLocked(peer)
+func (r *Repository) Promote(peer *Peer) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.promoteLocked(peer)
 }
 
-func (s *Repository) promoteLocked(peer *Peer) {
+func (r *Repository) promoteLocked(peer *Peer) {
 	if peer.IsClosed() || peer.IsPromoted() {
 		return
 	}
 	// Index internal address for O(1) peer lookup (e.g. primary IPv4 address)
-	if old, ok := s.ip2Peer[peer.internalIP.Unmap()]; ok && old != peer {
+	if old, ok := r.ip2Peer[peer.internalIP.Unmap()]; ok && old != peer {
 		slog.Info("replacing existing session", "internal_ip", old.internalIP.Unmap())
-		s.deleteLocked(old)
+		r.deleteLocked(old)
 	}
 	// Index allowed addresses for O(1) peer lookup (e.g. secondary IPv6 address)
 	for addr := range peer.allowedAddrs {
-		s.ip2Peer[addr] = peer
+		r.ip2Peer[addr] = peer
 	}
-	s.ip2Peer[peer.InternalAddr().Unmap()] = peer
+	r.ip2Peer[peer.InternalAddr().Unmap()] = peer
 	if routeID, ok := peerRouteID(peer); ok {
-		s.routeIDToPeer[routeID] = peer
+		r.routeIDToPeer[routeID] = peer
 	}
 	peer.isPromoted.Store(true)
 }
 
-func (s *Repository) GetByRouteID(routeID uint64) (*Peer, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (r *Repository) GetByRouteID(routeID uint64) (*Peer, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 
-	value, found := s.routeIDToPeer[routeID]
+	value, found := r.routeIDToPeer[routeID]
 	if !found {
 		return nil, false
 	}
 	return value, true
 }
 
-func (s *Repository) UpdateExternalAddr(peer *Peer, newAddr netip.AddrPort) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (r *Repository) UpdateExternalAddr(peer *Peer, newAddr netip.AddrPort) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 
 	// Guard against re-inserting a peer that was concurrently deleted.
 	if peer.IsClosed() {
@@ -118,11 +119,11 @@ func (s *Repository) UpdateExternalAddr(peer *Peer, newAddr netip.AddrPort) {
 // FindByDestinationIP finds the peer that should receive packets destined for addr.
 // Fast path: O(1) lookup by internal IP, then O(1) by AllowedIPs host-routes.
 // Slow path: O(n) scan through all peers checking non-host AllowedIPs prefixes.
-func (s *Repository) FindByDestinationIP(addr netip.Addr) (*Peer, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (r *Repository) FindByDestinationIP(addr netip.Addr) (*Peer, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	normalized := addr.Unmap()
-	if peer, found := s.ip2Peer[normalized]; found {
+	if peer, found := r.ip2Peer[normalized]; found {
 		return peer, nil
 	}
 	return nil, ErrNotFound
@@ -136,15 +137,15 @@ func (s *Repository) FindByDestinationIP(addr netip.Addr) (*Peer, error) {
 //
 // LIFECYCLE: First closes all egress paths (signals workers to exit),
 // then removes from maps, then zeroes keys. This ordering prevents use-after-free.
-func (s *Repository) TerminateByPubKey(pubKey []byte) int {
+func (r *Repository) TerminateByPubKey(pubKey []byte) int {
 	if len(pubKey) == 0 {
 		return 0
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	r.mu.Lock()
+	defer r.mu.Unlock()
 
-	peers := s.pubKeyToPeers[string(pubKey)]
+	peers := r.pubKeyToPeers[string(pubKey)]
 	if len(peers) == 0 {
 		return 0
 	}
@@ -154,7 +155,7 @@ func (s *Repository) TerminateByPubKey(pubKey []byte) int {
 	copy(toDelete, peers)
 
 	for _, peer := range toDelete {
-		s.deleteLocked(peer)
+		r.deleteLocked(peer)
 	}
 	return len(toDelete)
 }
@@ -167,7 +168,7 @@ func (s *Repository) TerminateByPubKey(pubKey []byte) int {
 // 2. Close egress (returns only after the sender stops encrypting)
 // 3. Remove from maps (no new lookups can find this peer)
 // 4. Zero key material (safe - no active users possible)
-func (s *Repository) deleteLocked(peer *Peer) {
+func (r *Repository) deleteLocked(peer *Peer) {
 	if peer.IsClosed() {
 		return
 	}
@@ -182,35 +183,35 @@ func (s *Repository) deleteLocked(peer *Peer) {
 
 	// Step 3: Remove from all maps
 	ip := peer.InternalAddr().Unmap()
-	if indexed, ok := s.ip2Peer[ip]; ok && indexed == peer {
-		delete(s.ip2Peer, ip)
+	if indexed, ok := r.ip2Peer[ip]; ok && indexed == peer {
+		delete(r.ip2Peer, ip)
 	}
 	if routeID, ok := peerRouteID(peer); ok {
-		if indexed := s.routeIDToPeer[routeID]; indexed == peer {
-			delete(s.routeIDToPeer, routeID)
+		if indexed := r.routeIDToPeer[routeID]; indexed == peer {
+			delete(r.routeIDToPeer, routeID)
 		}
 	}
 
 	// Remove allowed address entries from index
 	for addr := range peer.allowedAddrs {
-		if s.ip2Peer[addr] == peer {
-			delete(s.ip2Peer, addr)
+		if r.ip2Peer[addr] == peer {
+			delete(r.ip2Peer, addr)
 		}
 	}
 
 	// Remove from pubkey index
 	if len(peer.clientPubKey) > 0 {
 		key := string(peer.clientPubKey)
-		peers := s.pubKeyToPeers[key]
+		peers := r.pubKeyToPeers[key]
 		for i, p := range peers {
 			if p == peer {
 				peers[i] = peers[len(peers)-1]
-				s.pubKeyToPeers[key] = peers[:len(peers)-1]
+				r.pubKeyToPeers[key] = peers[:len(peers)-1]
 				break
 			}
 		}
-		if len(s.pubKeyToPeers[key]) == 0 {
-			delete(s.pubKeyToPeers, key)
+		if len(r.pubKeyToPeers[key]) == 0 {
+			delete(r.pubKeyToPeers, key)
 		}
 	}
 
@@ -241,18 +242,34 @@ func peerRouteID(peer *Peer) (uint64, bool) {
 	return provider.RouteID(), true
 }
 
-// ReapIdle deletes all sessions whose last activity is older than timeout.
+// ReapIdlePeersLoop closes and deletes peers that sent nothing for settings.ServerIdleTimeout,
+// checking every settings.IdleReaperInterval, until ctx is done.
+func (r *Repository) ReapIdlePeersLoop(ctx context.Context) {
+	ticker := time.NewTicker(settings.IdleReaperInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if count := r.reapIdle(settings.ServerIdleTimeout); count > 0 {
+				slog.Info("reaped idle sessions", "count", count)
+			}
+		}
+	}
+}
+
+// reapIdle deletes all sessions whose last activity is older than timeout.
 // Safe to call concurrently; acquires write lock internally.
 // Deleting from a map during range iteration is safe in Go.
-func (s *Repository) ReapIdle(timeout time.Duration) int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
+func (r *Repository) reapIdle(timeout time.Duration) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	cutoff := time.Now().Add(-timeout)
 	var count int
-	for _, peer := range s.routeIDToPeer {
+	for _, peer := range r.routeIDToPeer {
 		if peer.LastActivity().Before(cutoff) && !peer.IsClosed() {
-			s.deleteLocked(peer)
+			r.deleteLocked(peer)
 			count++
 		}
 	}

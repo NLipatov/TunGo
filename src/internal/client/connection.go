@@ -281,7 +281,6 @@ func dialTCP(
 		_ = tcp.SetKeepAlivePeriod(30 * time.Second)
 	}
 
-	conn = tcptransport.WithReadDeadline(conn, settings.PingRestartTimeout)
 	return tcptransport.NewFramedConn(
 		conn,
 		tcptransport.FrameBudget(mtu),
@@ -437,7 +436,7 @@ func dialWS(
 	}
 
 	wrapped, wrapErr := tcptransport.NewFramedConn(
-		tcptransport.WithReadDeadline(wstransport.NewConn(connCtx, conn, nil, remoteAddr, mtu), settings.PingRestartTimeout),
+		wstransport.NewConn(connCtx, conn, nil, remoteAddr, mtu),
 		tcptransport.FrameBudget(mtu),
 	)
 	if wrapErr != nil {
