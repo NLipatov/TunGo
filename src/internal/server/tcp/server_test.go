@@ -3,9 +3,9 @@ package tcp
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
-	"golang.org/x/crypto/chacha20poly1305"
 	"io"
 	"log/slog"
 	"net"
@@ -19,6 +19,8 @@ import (
 	"tungo/internal/transport/fragment"
 	tcptransport "tungo/internal/transport/tcp"
 
+	"golang.org/x/crypto/chacha20poly1305"
+
 	"tungo/internal/config/settings"
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/chacha20/rekey"
@@ -30,6 +32,90 @@ import (
 )
 
 const testRekeyPacketLen = 3 + 32
+
+const testWaitTimeout = time.Second
+
+type plaintextCrypto struct {
+	plaintext []byte
+}
+
+func (c *plaintextCrypto) Encrypt(data []byte) ([]byte, error)    { return data, nil }
+func (c *plaintextCrypto) Decrypt([]byte) ([]byte, uint16, error) { return c.plaintext, 0, nil }
+
+// recordingWriteCloser splits every Write into its length-prefixed frames and
+// hands each frame payload to packets.
+type recordingWriteCloser struct {
+	packets   chan []byte
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func newRecordingWriteCloser() *recordingWriteCloser {
+	return &recordingWriteCloser{packets: make(chan []byte, 1024), closed: make(chan struct{})}
+}
+
+func (w *recordingWriteCloser) Write(data []byte) (int, error) {
+	for rest := data; len(rest) > 0; {
+		end := tcptransport.LengthPrefix + int(binary.BigEndian.Uint16(rest))
+		w.packets <- append([]byte(nil), rest[tcptransport.LengthPrefix:end]...)
+		rest = rest[end:]
+	}
+	return len(data), nil
+}
+
+func (w *recordingWriteCloser) Close() error {
+	w.closeOnce.Do(func() { close(w.closed) })
+	return nil
+}
+
+// failingWriteCloser fails every Write.
+type failingWriteCloser struct{}
+
+func (failingWriteCloser) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+func (failingWriteCloser) Close() error              { return nil }
+
+type failingEncryptCrypto struct{}
+
+func (failingEncryptCrypto) Encrypt([]byte) ([]byte, error) {
+	return nil, errors.New("nonce exhausted")
+}
+
+// startSender runs a sender until the test ends.
+func startSender(t *testing.T, writer io.WriteCloser, crypto interface {
+	Encrypt([]byte) ([]byte, error)
+}, mtu int) *tcptransport.Sender {
+	t.Helper()
+	sender := tcptransport.NewSender(writer, crypto, mtu)
+	go func() { _ = sender.Run() }()
+	t.Cleanup(func() { _ = sender.Close() })
+	return sender
+}
+
+// fillSendQueue fills an idle sender's data queue.
+func fillSendQueue(t *testing.T, sender *tcptransport.Sender) {
+	t.Helper()
+	for range 1 << 16 {
+		err := sender.Send([]byte("x"))
+		if errors.Is(err, tcptransport.ErrSendQueueFull) {
+			return
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Fatal("send queue never filled")
+}
+
+func waitPacket(t *testing.T, packets <-chan []byte) []byte {
+	t.Helper()
+	select {
+	case packet := <-packets:
+		return packet
+	case <-time.After(testWaitTimeout):
+		t.Fatal("timed out waiting for written packet")
+		return nil
+	}
+}
 
 func TestServer_ServeClientReadError(t *testing.T) {
 	for _, tt := range []struct {
@@ -81,13 +167,6 @@ func TestServer_ServeClientReadError(t *testing.T) {
 		})
 	}
 }
-
-type plaintextCrypto struct {
-	plaintext []byte
-}
-
-func (c *plaintextCrypto) Encrypt(data []byte) ([]byte, error)    { return data, nil }
-func (c *plaintextCrypto) Decrypt([]byte) ([]byte, uint16, error) { return c.plaintext, 0, nil }
 
 type epochManager struct {
 	epoch uint16
@@ -211,7 +290,7 @@ func TestServer_RunTunRoutesPacketDirectlyToPeer(t *testing.T) {
 	internal := netip.MustParseAddr("10.0.0.2")
 	tun := &onePacketTun{packet: ipv4Packet(netip.MustParseAddr("1.1.1.1"), internal)}
 	writer := newRecordingWriteCloser()
-	sender := startPeerSender(t, writer, &plaintextCrypto{})
+	sender := startSender(t, writer, &plaintextCrypto{}, settings.DefaultEthernetMTU)
 	peer := session.NewPeer(&plaintextCrypto{}, nil, internal, netip.MustParseAddrPort("192.0.2.1:1"), sender)
 	peers := session.NewRepository()
 	activatePeer(t, peers, peer)
@@ -235,12 +314,8 @@ func TestServer_RunTunRoutesPacketDirectlyToPeer(t *testing.T) {
 func TestServer_RunTunKeepsPeerWhenSendQueueIsFull(t *testing.T) {
 	internal := netip.MustParseAddr("10.0.0.2")
 	tun := &onePacketTun{packet: ipv4Packet(netip.MustParseAddr("1.1.1.1"), internal)}
-	sender := newPeerSender(newRecordingWriteCloser(), &plaintextCrypto{}, settings.DefaultEthernetMTU)
-	for range cap(sender.dataq) {
-		if err := sender.Send([]byte("x")); err != nil {
-			t.Fatal(err)
-		}
-	}
+	sender := tcptransport.NewSender(newRecordingWriteCloser(), &plaintextCrypto{}, settings.DefaultEthernetMTU)
+	fillSendQueue(t, sender)
 	peer := session.NewPeer(&plaintextCrypto{}, nil, internal, netip.MustParseAddrPort("192.0.2.1:1"), sender)
 	peers := session.NewRepository()
 	activatePeer(t, peers, peer)
@@ -254,9 +329,60 @@ func TestServer_RunTunKeepsPeerWhenSendQueueIsFull(t *testing.T) {
 	}
 }
 
+// A dead sender either belongs to a session that is already being torn
+// down or will be torn down by its own connection; only an unexpected
+// failure makes the TUN reader delete the peer.
+func TestServer_RunTunClassifiesSenderFailures(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		writer      io.WriteCloser
+		crypto      interface{ Encrypt([]byte) ([]byte, error) }
+		closeFirst  bool
+		wantDeleted bool
+	}{
+		{name: "closed sender", writer: newRecordingWriteCloser(), crypto: &plaintextCrypto{}, closeFirst: true},
+		{name: "write failure", writer: failingWriteCloser{}, crypto: &plaintextCrypto{}},
+		{name: "encryption failure", writer: newRecordingWriteCloser(), crypto: failingEncryptCrypto{}, wantDeleted: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			internal := netip.MustParseAddr("10.0.0.2")
+			sender := tcptransport.NewSender(tt.writer, tt.crypto, settings.DefaultEthernetMTU)
+			stopped := make(chan error, 1)
+			go func() { stopped <- sender.Run() }()
+			if tt.closeFirst {
+				if err := sender.Close(); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := sender.Send([]byte("x")); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-stopped:
+				if err == nil {
+					t.Fatal("stopped sender reported no cause")
+				}
+			case <-time.After(testWaitTimeout):
+				t.Fatal("sender did not stop")
+			}
+			peer := session.NewPeer(&plaintextCrypto{}, nil, internal, netip.MustParseAddrPort("192.0.2.1:1"), sender)
+			peers := session.NewRepository()
+			activatePeer(t, peers, peer)
+			tun := &onePacketTun{packet: ipv4Packet(netip.MustParseAddr("1.1.1.1"), internal)}
+			server := &Server{ctx: context.Background(), tun: tun, peers: peers, mtu: settings.DefaultEthernetMTU}
+
+			if err := server.runTun(); err != io.EOF {
+				t.Fatalf("runTun error = %v, want EOF", err)
+			}
+			if peer.IsClosed() != tt.wantDeleted {
+				t.Fatalf("peer deleted = %v, want %v", peer.IsClosed(), tt.wantDeleted)
+			}
+		})
+	}
+}
+
 func TestServer_PingDoesNotRequireRekey(t *testing.T) {
 	writer := newRecordingWriteCloser()
-	sender := startPeerSender(t, writer, &plaintextCrypto{})
+	sender := startSender(t, writer, &plaintextCrypto{}, settings.DefaultEthernetMTU)
 	peer := session.NewPeer(&plaintextCrypto{}, nil, netip.Addr{}, netip.AddrPort{}, sender)
 	server := &Server{}
 	ping := make([]byte, 3)
@@ -287,7 +413,7 @@ func TestServer_HandleFrameDecryptsAuthorizesAndWritesTun(t *testing.T) {
 	activatePeer(t, peers, session.NewPeer(&plaintextCrypto{}, nil, internal, netip.MustParseAddrPort("192.0.2.9:9"), nil))
 	peers.Stage(peer)
 	server := &Server{tun: tun, peers: peers}
-	sender := newPeerSender(newRecordingWriteCloser(), &plaintextCrypto{}, settings.DefaultEthernetMTU)
+	sender := tcptransport.NewSender(newRecordingWriteCloser(), &plaintextCrypto{}, settings.DefaultEthernetMTU)
 	frame := make([]byte, chacha20.TCPEpochPrefixSize+16)
 
 	if err := server.handleFrame(peer, sender, frame); err != nil {
@@ -323,7 +449,7 @@ func TestServer_RekeySendsAckAndActivatesTCP(t *testing.T) {
 	fsm := rekey.NewStateMachine(&epochManager{}, bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32))
 	coordinator := tunnelrekey.NewServerRekeyCoordinator(fsm, nil)
 	writer := newRecordingWriteCloser()
-	sender := startPeerSender(t, writer, &plaintextCrypto{})
+	sender := startSender(t, writer, &plaintextCrypto{}, settings.DefaultEthernetMTU)
 	peer := session.NewPeer(&plaintextCrypto{}, coordinator, netip.Addr{}, netip.AddrPort{}, sender)
 	server := &Server{}
 
@@ -363,7 +489,7 @@ func TestServer_NoiseRekeySendsAckAndActivatesTCP(t *testing.T) {
 			fsm := rekey.NewStateMachine(&epochManager{}, bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32))
 			coordinator := tunnelrekey.NewServerRekeyCoordinator(fsm, rekeyResponder{pattern: &pattern})
 			writer := newRecordingWriteCloser()
-			sender := startPeerSender(t, writer, &plaintextCrypto{})
+			sender := startSender(t, writer, &plaintextCrypto{}, settings.DefaultEthernetMTU)
 			peer := session.NewPeer(&plaintextCrypto{}, coordinator, netip.Addr{}, netip.AddrPort{}, sender)
 			server := &Server{mtu: settings.DefaultEthernetMTU}
 
@@ -412,9 +538,7 @@ func TestServer_RekeyAckV3FragmentsFitFrameAndKeepOldEpoch(t *testing.T) {
 			coordinator := tunnelrekey.NewServerRekeyCoordinator(fsm, rekeyResponder{pattern: &pattern, msg2: msg2})
 			writer := newRecordingWriteCloser()
 			crypto := &sendEpochRecorder{fsm: fsm}
-			sender := newPeerSender(writer, crypto, mtu)
-			go sender.processSendQueue()
-			t.Cleanup(func() { _ = sender.Close() })
+			sender := startSender(t, writer, crypto, mtu)
 			peer := session.NewPeer(&plaintextCrypto{}, coordinator, netip.Addr{}, netip.AddrPort{}, sender)
 			server := &Server{mtu: mtu}
 
@@ -461,7 +585,7 @@ func TestServer_AssemblesFragmentedRekeyInit(t *testing.T) {
 	var msg1s [][]byte
 	fsm := rekey.NewStateMachine(&epochManager{}, bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32))
 	coordinator := tunnelrekey.NewServerRekeyCoordinator(fsm, rekeyResponder{pattern: &pattern, msg1s: &msg1s})
-	sender := startPeerSender(t, newRecordingWriteCloser(), &plaintextCrypto{})
+	sender := startSender(t, newRecordingWriteCloser(), &plaintextCrypto{}, settings.DefaultEthernetMTU)
 	peer := session.NewPeer(&plaintextCrypto{}, coordinator, netip.Addr{}, netip.AddrPort{}, sender)
 	server := &Server{mtu: settings.DefaultMTU}
 
@@ -502,7 +626,7 @@ func TestServer_HandleFrameRefreshesActivity(t *testing.T) {
 		peers := session.NewRepository()
 		activatePeer(t, peers, active)
 		server := &Server{tun: &onePacketTun{}, peers: peers}
-		sender := newPeerSender(newRecordingWriteCloser(), &plaintextCrypto{}, settings.DefaultEthernetMTU)
+		sender := tcptransport.NewSender(newRecordingWriteCloser(), &plaintextCrypto{}, settings.DefaultEthernetMTU)
 
 		time.Sleep(settings.StaleSessionAge + 2*time.Second)
 		if err := server.handleFrame(active, sender, make([]byte, chacha20.TCPEpochPrefixSize+16)); err != nil {

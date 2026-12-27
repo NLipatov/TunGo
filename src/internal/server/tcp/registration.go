@@ -16,7 +16,7 @@ import (
 	"tungo/internal/protocol/rekey"
 	"tungo/internal/server/session"
 	"tungo/internal/transport/fragment"
-	transport "tungo/internal/transport/tcp"
+	tcptransport "tungo/internal/transport/tcp"
 )
 
 type responder interface {
@@ -71,7 +71,7 @@ func newRegistrar(
 // creates a Peer, adds it to the repository, and returns it alongside
 // the framing transport. The caller is responsible for driving the
 // packet loop using the returned peer and transport.
-func (r *registrar) registerClient(ctx context.Context, conn net.Conn) (*session.Peer, *peerSender, io.ReadCloser, error) {
+func (r *registrar) registerClient(ctx context.Context, conn net.Conn) (*session.Peer, *tcptransport.Sender, io.ReadCloser, error) {
 	slog.Info("TCP client connected", "remote_addr", conn.RemoteAddr())
 
 	// Extract remote address early — needed for cookie IP binding during
@@ -88,7 +88,7 @@ func (r *registrar) registerClient(ctx context.Context, conn net.Conn) (*session
 		_ = tcp.SetKeepAlive(true)
 		_ = tcp.SetKeepAlivePeriod(settings.ServerIdleTimeout)
 	}
-	framedConn, err := transport.NewFramedConn(conn, transport.FrameBudget(r.mtu))
+	framedConn, err := tcptransport.NewFramedConn(conn, tcptransport.FrameBudget(r.mtu))
 	if err != nil {
 		_ = conn.Close() // Prevent socket leak on framing adapter failure
 		return nil, nil, nil, err
@@ -137,8 +137,8 @@ func (r *registrar) registerClient(ctx context.Context, conn net.Conn) (*session
 		}
 	}
 
-	sender := newPeerSender(conn, cryptoSession, r.mtu)
-	go sender.processSendQueue()
+	sender := tcptransport.NewSender(conn, cryptoSession, r.mtu)
+	go sender.Run()
 	peer := session.NewPeerWithAuth(
 		cryptoSession, rekeyCoordinator, internalIP, tcpAddr.AddrPort(), clientPubKey, allowedIPs, sender,
 	)

@@ -11,9 +11,14 @@ import (
 	"tungo/internal/config/settings"
 
 	"tungo/internal/protocol/chacha20"
-	"tungo/internal/server/session"
-	transport "tungo/internal/transport/tcp"
 )
+
+type plaintextCrypto struct {
+	plaintext []byte
+}
+
+func (c *plaintextCrypto) Encrypt(data []byte) ([]byte, error)    { return data, nil }
+func (c *plaintextCrypto) Decrypt([]byte) ([]byte, uint16, error) { return c.plaintext, 0, nil }
 
 const testWaitTimeout = time.Second
 
@@ -44,8 +49,8 @@ func newRecordingWriteCloser() *recordingWriteCloser {
 func (w *recordingWriteCloser) Write(data []byte) (int, error) {
 	frames := 0
 	for rest := data; len(rest) > 0; frames++ {
-		end := transport.LengthPrefix + int(binary.BigEndian.Uint16(rest))
-		w.packets <- append([]byte(nil), rest[transport.LengthPrefix:end]...)
+		end := LengthPrefix + int(binary.BigEndian.Uint16(rest))
+		w.packets <- append([]byte(nil), rest[LengthPrefix:end]...)
 		rest = rest[end:]
 	}
 	w.writes <- recordingWrite{size: len(data), frames: frames}
@@ -97,14 +102,32 @@ func (failingEncryptCrypto) Encrypt([]byte) ([]byte, error) {
 	return nil, errors.New("nonce exhausted")
 }
 
-func startPeerSender(t *testing.T, writer io.WriteCloser, crypto interface {
+func startSender(t *testing.T, writer io.WriteCloser, crypto interface {
 	Encrypt([]byte) ([]byte, error)
-}) *peerSender {
+}) *Sender {
 	t.Helper()
-	sender := newPeerSender(writer, crypto, settings.DefaultEthernetMTU)
-	go sender.processSendQueue()
+	sender := NewSender(writer, crypto, settings.DefaultEthernetMTU)
+	go func() { _ = sender.Run() }()
 	t.Cleanup(func() { _ = sender.Close() })
 	return sender
+}
+
+// runSender runs sender in the background and delivers what Run returns.
+func runSender(sender *Sender) <-chan error {
+	result := make(chan error, 1)
+	go func() { result <- sender.Run() }()
+	return result
+}
+
+func waitRunResult(t *testing.T, result <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-result:
+		return err
+	case <-time.After(testWaitTimeout):
+		t.Fatal("timed out waiting for Run to return")
+		return nil
+	}
 }
 
 func waitPacket(t *testing.T, packets <-chan []byte) []byte {
@@ -127,9 +150,9 @@ func waitClosed(t *testing.T, done <-chan struct{}, what string) {
 	}
 }
 
-func TestPeerSender_SendReservesEpochPrefixAndKeepsOrder(t *testing.T) {
+func TestSender_SendReservesEpochPrefixAndKeepsOrder(t *testing.T) {
 	writer := newRecordingWriteCloser()
-	sender := startPeerSender(t, writer, &plaintextCrypto{})
+	sender := startSender(t, writer, &plaintextCrypto{})
 	payloads := [][]byte{[]byte("first"), []byte("second"), []byte("third")}
 
 	for _, payload := range payloads {
@@ -148,16 +171,16 @@ func TestPeerSender_SendReservesEpochPrefixAndKeepsOrder(t *testing.T) {
 	}
 }
 
-func TestPeerSender_SendCopiesPayload(t *testing.T) {
+func TestSender_SendCopiesPayload(t *testing.T) {
 	writer := newRecordingWriteCloser()
-	sender := newPeerSender(writer, &plaintextCrypto{}, settings.DefaultEthernetMTU)
+	sender := NewSender(writer, &plaintextCrypto{}, settings.DefaultEthernetMTU)
 	payload := []byte("original")
 
 	if err := sender.Send(payload); err != nil {
 		t.Fatal(err)
 	}
 	copy(payload, "mutated!")
-	go sender.processSendQueue()
+	go func() { _ = sender.Run() }()
 	t.Cleanup(func() { _ = sender.Close() })
 
 	if got := waitPacket(t, writer.packets); string(got[chacha20.TCPEpochPrefixSize:]) != "original" {
@@ -165,16 +188,16 @@ func TestPeerSender_SendCopiesPayload(t *testing.T) {
 	}
 }
 
-func TestPeerSender_BatchesQueuedFramesIntoOneWrite(t *testing.T) {
+func TestSender_BatchesQueuedFramesIntoOneWrite(t *testing.T) {
 	writer := newRecordingWriteCloser()
-	sender := newPeerSender(writer, &plaintextCrypto{}, settings.DefaultEthernetMTU)
+	sender := NewSender(writer, &plaintextCrypto{}, settings.DefaultEthernetMTU)
 	payloads := [][]byte{[]byte("first"), []byte("second"), []byte("third")}
 	for _, payload := range payloads {
 		if err := sender.Send(payload); err != nil {
 			t.Fatal(err)
 		}
 	}
-	go sender.processSendQueue()
+	go func() { _ = sender.Run() }()
 	t.Cleanup(func() { _ = sender.Close() })
 
 	select {
@@ -192,9 +215,9 @@ func TestPeerSender_BatchesQueuedFramesIntoOneWrite(t *testing.T) {
 	}
 }
 
-func TestPeerSender_BatchStaysWithinCapacity(t *testing.T) {
+func TestSender_BatchStaysWithinCapacity(t *testing.T) {
 	writer := newRecordingWriteCloser()
-	sender := newPeerSender(writer, &plaintextCrypto{}, settings.DefaultEthernetMTU)
+	sender := NewSender(writer, &plaintextCrypto{}, settings.DefaultEthernetMTU)
 	payload := make([]byte, settings.DefaultEthernetMTU)
 	const queued = 64
 	for range queued {
@@ -202,7 +225,7 @@ func TestPeerSender_BatchStaysWithinCapacity(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	go sender.processSendQueue()
+	go func() { _ = sender.Run() }()
 	t.Cleanup(func() { _ = sender.Close() })
 
 	frames, writes := 0, 0
@@ -223,25 +246,25 @@ func TestPeerSender_BatchStaysWithinCapacity(t *testing.T) {
 	}
 }
 
-func TestPeerSender_SendDropsWithoutBlockingWhenQueueFull(t *testing.T) {
-	sender := newPeerSender(newRecordingWriteCloser(), &plaintextCrypto{}, settings.DefaultEthernetMTU)
+func TestSender_SendDropsWithoutBlockingWhenQueueFull(t *testing.T) {
+	sender := NewSender(newRecordingWriteCloser(), &plaintextCrypto{}, settings.DefaultEthernetMTU)
 
 	for range cap(sender.dataq) {
 		if err := sender.Send([]byte("x")); err != nil {
 			t.Fatalf("Send while queue has room: %v", err)
 		}
 	}
-	if err := sender.Send([]byte("x")); !errors.Is(err, errSendQueueFull) {
-		t.Fatalf("Send on full queue error = %v, want %v", err, errSendQueueFull)
+	if err := sender.Send([]byte("x")); !errors.Is(err, ErrSendQueueFull) {
+		t.Fatalf("Send on full queue error = %v, want %v", err, ErrSendQueueFull)
 	}
 }
 
 // The size limit follows the MTU given to the sender, not a fixed constant.
-func TestPeerSender_PayloadLimitFollowsMTU(t *testing.T) {
+func TestSender_PayloadLimitFollowsMTU(t *testing.T) {
 	const mtu = 9000
 	writer := newRecordingWriteCloser()
-	sender := newPeerSender(writer, &plaintextCrypto{}, mtu)
-	go sender.processSendQueue()
+	sender := NewSender(writer, &plaintextCrypto{}, mtu)
+	go func() { _ = sender.Run() }()
 	t.Cleanup(func() { _ = sender.Close() })
 
 	if err := sender.Send(make([]byte, mtu)); err != nil {
@@ -257,8 +280,8 @@ func TestPeerSender_PayloadLimitFollowsMTU(t *testing.T) {
 	}
 }
 
-func TestPeerSender_RejectsOversizedPayload(t *testing.T) {
-	sender := newPeerSender(newRecordingWriteCloser(), &plaintextCrypto{}, settings.DefaultEthernetMTU)
+func TestSender_RejectsOversizedPayload(t *testing.T) {
+	sender := NewSender(newRecordingWriteCloser(), &plaintextCrypto{}, settings.DefaultEthernetMTU)
 	oversized := make([]byte, settings.DefaultEthernetMTU+1)
 
 	if err := sender.Send(oversized); !errors.Is(err, io.ErrShortBuffer) {
@@ -269,10 +292,10 @@ func TestPeerSender_RejectsOversizedPayload(t *testing.T) {
 	}
 }
 
-func TestPeerSender_ControlAfterRunsBeforeNextEncryption(t *testing.T) {
+func TestSender_ControlAfterRunsBeforeNextEncryption(t *testing.T) {
 	writer := newRecordingWriteCloser()
 	crypto := &epochCrypto{}
-	sender := startPeerSender(t, writer, crypto)
+	sender := startSender(t, writer, crypto)
 
 	if err := sender.SendControl([]byte("ack"), func() { crypto.epoch = 1 }); err != nil {
 		t.Fatal(err)
@@ -291,10 +314,10 @@ func TestPeerSender_ControlAfterRunsBeforeNextEncryption(t *testing.T) {
 	}
 }
 
-func TestPeerSender_CloseUnblocksPendingWrite(t *testing.T) {
+func TestSender_CloseUnblocksPendingWrite(t *testing.T) {
 	writer := newBlockingWriteCloser()
-	sender := newPeerSender(writer, &plaintextCrypto{}, settings.DefaultEthernetMTU)
-	go sender.processSendQueue()
+	sender := NewSender(writer, &plaintextCrypto{}, settings.DefaultEthernetMTU)
+	go func() { _ = sender.Run() }()
 
 	if err := sender.Send([]byte("x")); err != nil {
 		t.Fatal(err)
@@ -309,48 +332,52 @@ func TestPeerSender_CloseUnblocksPendingWrite(t *testing.T) {
 	waitClosed(t, closed, "Close to return while write was blocked")
 }
 
-func TestPeerSender_CloseIsIdempotent(t *testing.T) {
-	sender := newPeerSender(newRecordingWriteCloser(), &plaintextCrypto{}, settings.DefaultEthernetMTU)
-	go sender.processSendQueue()
+func TestSender_CloseIsIdempotent(t *testing.T) {
+	sender := NewSender(newRecordingWriteCloser(), &plaintextCrypto{}, settings.DefaultEthernetMTU)
+	result := runSender(sender)
 
 	if err := sender.Close(); err != nil {
 		t.Fatal(err)
 	}
+	if err := waitRunResult(t, result); !errors.Is(err, ErrSenderClosed) {
+		t.Fatalf("Run after Close error = %v, want %v", err, ErrSenderClosed)
+	}
 	if err := sender.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := sender.Send([]byte("x")); !errors.Is(err, session.ErrPeerClosed) {
-		t.Fatalf("Send after Close error = %v, want %v", err, session.ErrPeerClosed)
+	if err := sender.Send([]byte("x")); !errors.Is(err, ErrSenderClosed) {
+		t.Fatalf("Send after Close error = %v, want %v", err, ErrSenderClosed)
 	}
-	if err := sender.SendControl([]byte("x"), nil); !errors.Is(err, session.ErrPeerClosed) {
-		t.Fatalf("SendControl after Close error = %v, want %v", err, session.ErrPeerClosed)
+	if err := sender.SendControl([]byte("x"), nil); !errors.Is(err, ErrSenderClosed) {
+		t.Fatalf("SendControl after Close error = %v, want %v", err, ErrSenderClosed)
 	}
 }
 
-func TestPeerSender_FailureClosesTransport(t *testing.T) {
+func TestSender_FailureClosesTransport(t *testing.T) {
 	for _, tt := range []struct {
 		name    string
 		crypto  interface{ Encrypt([]byte) ([]byte, error) }
 		err     error
 		wantErr error
 	}{
-		{name: "encryption", crypto: failingEncryptCrypto{}, wantErr: session.ErrEncryption},
-		{name: "transport write", crypto: &plaintextCrypto{}, err: io.ErrClosedPipe, wantErr: session.ErrTransportWrite},
+		{name: "encryption", crypto: failingEncryptCrypto{}, wantErr: ErrEncryptionFailed},
+		{name: "transport write", crypto: &plaintextCrypto{}, err: io.ErrClosedPipe, wantErr: ErrWriteFailed},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			writer := newRecordingWriteCloser()
 			writer.err = tt.err
-			sender := newPeerSender(writer, tt.crypto, settings.DefaultEthernetMTU)
-			go sender.processSendQueue()
+			sender := NewSender(writer, tt.crypto, settings.DefaultEthernetMTU)
+			result := runSender(sender)
 
 			if err := sender.Send([]byte("x")); err != nil {
 				t.Fatal(err)
 			}
 			waitClosed(t, writer.closed, "transport close")
-			waitClosed(t, sender.done, "writer exit")
 
-			if !errors.Is(sender.err, tt.wantErr) {
-				t.Fatalf("writer error = %v, want %v", sender.err, tt.wantErr)
+			// Run reports the failure itself, not a generic close.
+			runErr := waitRunResult(t, result)
+			if !errors.Is(runErr, tt.wantErr) || (tt.err != nil && !errors.Is(runErr, tt.err)) {
+				t.Fatalf("Run error = %v, want %v wrapping %v", runErr, tt.wantErr, tt.err)
 			}
 			if err := sender.Send([]byte("x")); !errors.Is(err, tt.wantErr) {
 				t.Fatalf("Send after failure error = %v, want %v", err, tt.wantErr)

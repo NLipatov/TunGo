@@ -272,7 +272,7 @@ func TestRegisterClient_KeepsExistingSessionUntilPromoted(t *testing.T) {
 	ip := netip.MustParseAddr("10.0.0.2")
 	oldWriter := &tcpRegWriter{}
 	existingPeer := session.NewPeer(
-		tcpRegCrypto{}, nil, ip, netip.MustParseAddrPort("192.168.1.100:9999"), startPeerSender(t, oldWriter, tcpRegCrypto{}),
+		tcpRegCrypto{}, nil, ip, netip.MustParseAddrPort("192.168.1.100:9999"), startSender(t, oldWriter, tcpRegCrypto{}, settings.DefaultEthernetMTU),
 	)
 	repo.Stage(existingPeer)
 	repo.Promote(existingPeer)
