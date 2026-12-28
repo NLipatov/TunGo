@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"golang.org/x/crypto/chacha20poly1305"
 	"io"
 	"net/netip"
 	"testing"
@@ -14,7 +13,8 @@ import (
 	"tungo/internal/transport/fragment"
 	transport "tungo/internal/transport/tcp"
 
-	"tungo/internal/client/packetsender"
+	"golang.org/x/crypto/chacha20poly1305"
+
 	"tungo/internal/config/settings"
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/chacha20/rekey"
@@ -116,8 +116,37 @@ func rdr(seq ...struct {
 	return &TunHandlerMockReader{seq: seq}
 }
 
-func mockEgress(w io.Writer, c chacha20.Crypto) sender {
-	return packetsender.New(w, c)
+// syncSender frames like the real sender, reserving the epoch prefix before
+// encryption, but writes synchronously so tests can inspect w right away.
+// It counts SendControl calls in controls.
+type syncSender struct {
+	w        io.Writer
+	crypto   chacha20.Crypto
+	controls int
+}
+
+func (s *syncSender) Send(plaintext []byte) error {
+	frame, err := s.crypto.Encrypt(append(make([]byte, chacha20.TCPEpochPrefixSize), plaintext...))
+	if err != nil {
+		return err
+	}
+	_, err = s.w.Write(frame)
+	return err
+}
+
+func (s *syncSender) SendControl(plaintext []byte, after func()) error {
+	s.controls++
+	if err := s.Send(plaintext); err != nil {
+		return err
+	}
+	if after != nil {
+		after()
+	}
+	return nil
+}
+
+func mockEgress(w io.Writer, c chacha20.Crypto) *syncSender {
+	return &syncSender{w: w, crypto: c}
 }
 
 // ---- Tests ----
@@ -304,28 +333,21 @@ func TestTunHandler_RekeyInitSendError_Continues(t *testing.T) {
 
 	th := h
 
-	// Replace egress with one that fails on the second Send (the control packet).
-	th.egress = &failingControlEgress{err: errors.New("send fail")}
+	// Replace the sender with one whose control sends fail.
+	th.sender = &failingControlEgress{err: errors.New("send fail")}
 
 	if err := th.HandleTun(); err != io.EOF {
 		t.Fatalf("want io.EOF, got %v", err)
 	}
 }
 
-// failingControlEgress succeeds for data and fails on the following control send.
+// failingControlEgress accepts data and fails every control send.
 type failingControlEgress struct {
-	calls int
-	err   error
+	err error
 }
 
-func (e *failingControlEgress) Send(_ []byte) error {
-	e.calls++
-	if e.calls > 1 {
-		return e.err
-	}
-	return nil
-}
-func (e *failingControlEgress) Close() error { return nil }
+func (e *failingControlEgress) Send([]byte) error                { return nil }
+func (e *failingControlEgress) SendControl([]byte, func()) error { return e.err }
 
 func TestTunHandler_RekeyInitPrepareError_Continues(t *testing.T) {
 	// When MaybeBuildRekeyInit returns an error, the handler should log and continue (not exit).
@@ -519,6 +541,7 @@ func TestTunHandler_SendsLargeRekeyInitAsFragments(t *testing.T) {
 				ctrl, time.Hour, time.Now().Add(-time.Hour-time.Second), &fakeRekeyInitiator{msg1Size: kemMsg1Size},
 			)
 			w := &frameCapture{}
+			egress := mockEgress(w, &TunHandlerMockCrypto{})
 			h := newTunHandler(context.Background(),
 				rdr(
 					struct {
@@ -530,13 +553,17 @@ func TestTunHandler_SendsLargeRekeyInitAsFragments(t *testing.T) {
 						err  error
 					}{nil, io.EOF},
 				),
-				mockEgress(w, &TunHandlerMockCrypto{}), coordinator, nil, mtu)
+				egress, coordinator, nil, mtu)
 
 			if err := h.HandleTun(); err != io.EOF {
 				t.Fatalf("want io.EOF, got %v", err)
 			}
-			// frames[0] is the data packet; the rest carry the rekey init.
+			// frames[0] is the data packet; the rest carry the rekey init,
+			// which must bypass the droppable data queue.
 			rekeyFrames := w.frames[1:]
+			if egress.controls != len(rekeyFrames) {
+				t.Fatalf("control sends = %d, want one per rekey frame (%d)", egress.controls, len(rekeyFrames))
+			}
 			var assembler fragment.Assembler
 			var assembled []byte
 			for i, frame := range rekeyFrames {
@@ -563,5 +590,82 @@ func TestTunHandler_SendsLargeRekeyInitAsFragments(t *testing.T) {
 				t.Fatalf("assembled msg1 is %d bytes, want %d", got, kemMsg1Size)
 			}
 		})
+	}
+}
+
+// recordingSender keeps a copy of every data packet handed to Send. The
+// first failFirst sends report a full queue.
+type recordingSender struct {
+	packets   [][]byte
+	failFirst int
+}
+
+func (s *recordingSender) Send(plaintext []byte) error {
+	if s.failFirst > 0 {
+		s.failFirst--
+		return transport.ErrSendQueueFull
+	}
+	s.packets = append(s.packets, bytes.Clone(plaintext))
+	return nil
+}
+
+func (s *recordingSender) SendControl([]byte, func()) error { return nil }
+
+// The sender reserves the epoch prefix itself: the TUN handler must hand it
+// the bare packet, or the server receives two prefixes.
+func TestTunHandler_SendsBarePacket(t *testing.T) {
+	packet := []byte{0x45, 0x01, 0x02, 0x03}
+	egress := &recordingSender{}
+	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
+	h := newTunHandler(context.Background(),
+		rdr(
+			struct {
+				data []byte
+				err  error
+			}{packet, nil},
+			struct {
+				data []byte
+				err  error
+			}{nil, io.EOF},
+		),
+		egress, newTestRekeyCoordinator(ctrl), nil, settings.DefaultEthernetMTU)
+
+	if err := h.HandleTun(); err != io.EOF {
+		t.Fatalf("want io.EOF, got %v", err)
+	}
+	if len(egress.packets) != 1 || !bytes.Equal(egress.packets[0], packet) {
+		t.Fatalf("sent %x, want exactly the TUN packet %x", egress.packets, packet)
+	}
+}
+
+// A full send queue is backpressure, not a dead connection: the packet is
+// dropped and the handler keeps reading.
+func TestTunHandler_FullSendQueueDropsPacket(t *testing.T) {
+	dropped := []byte{0x45, 0xAA}
+	next := []byte{0x45, 0xBB}
+	egress := &recordingSender{failFirst: 1}
+	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
+	h := newTunHandler(context.Background(),
+		rdr(
+			struct {
+				data []byte
+				err  error
+			}{dropped, nil},
+			struct {
+				data []byte
+				err  error
+			}{next, nil},
+			struct {
+				data []byte
+				err  error
+			}{nil, io.EOF},
+		),
+		egress, newTestRekeyCoordinator(ctrl), nil, settings.DefaultEthernetMTU)
+
+	if err := h.HandleTun(); err != io.EOF {
+		t.Fatalf("want io.EOF after a dropped packet, got %v", err)
+	}
+	if len(egress.packets) != 1 || !bytes.Equal(egress.packets[0], next) {
+		t.Fatalf("sent %x, want only the packet after the drop %x", egress.packets, next)
 	}
 }

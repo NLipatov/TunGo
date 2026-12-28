@@ -12,9 +12,10 @@ import (
 
 const LengthPrefix = 2
 
-// framedConn serializes calls to Write. Concurrent reads, or adapters that do
-// not support simultaneous Read and Write, still require external synchronization.
-type framedConn struct {
+// FramedConn reads and writes length-prefixed (LP) frames over a stream connection.
+// Writes are serialized; concurrent reads, or adapters that do not support
+// simultaneous Read and Write, still require external synchronization.
+type FramedConn struct {
 	net.Conn
 	maxFrameSize int
 
@@ -32,7 +33,7 @@ type framedConn struct {
 func NewFramedConn(
 	conn net.Conn,
 	maxFrameSize int,
-) (*framedConn, error) {
+) (*FramedConn, error) {
 	if conn == nil {
 		return nil, fmt.Errorf("adapter must not be nil")
 	}
@@ -42,7 +43,7 @@ func NewFramedConn(
 	if maxFrameSize > math.MaxUint16 {
 		return nil, fmt.Errorf("max frame size %d exceeds u16 transport cap %d", maxFrameSize, math.MaxUint16)
 	}
-	return &framedConn{
+	return &FramedConn{
 		Conn:         conn,
 		maxFrameSize: maxFrameSize,
 		writeBuffer:  make([]byte, LengthPrefix+maxFrameSize),
@@ -50,7 +51,7 @@ func NewFramedConn(
 	}, nil
 }
 
-func (f *framedConn) WriteFrames(frames [][]byte) error {
+func (f *FramedConn) WriteFrames(frames [][]byte) error {
 	f.writeMu.Lock()
 	defer f.writeMu.Unlock()
 	f.framesBuf = f.framesBuf[:0]
@@ -70,7 +71,7 @@ func (f *framedConn) WriteFrames(frames [][]byte) error {
 // Header and payload share one write so message transports do not send the
 // length prefix as a separate message. The frame buffer is reused under writeMu.
 // NOTE: On errors adapter DOES NOT drain; the caller MUST close the connection.
-func (f *framedConn) Write(data []byte) (int, error) {
+func (f *FramedConn) Write(data []byte) (int, error) {
 	if len(data) == 0 {
 		return 0, ErrZeroLengthFrame
 	}
@@ -87,7 +88,7 @@ func (f *framedConn) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
-func (f *framedConn) writeFull(w io.Writer, p []byte) error {
+func (f *FramedConn) writeFull(w io.Writer, p []byte) error {
 	for len(p) > 0 {
 		n, err := w.Write(p)
 		if n > 0 {
@@ -105,7 +106,7 @@ func (f *framedConn) writeFull(w io.Writer, p []byte) error {
 
 // Read reads exactly one u16-BE length-prefixed frame into buffer and returns payload size.
 // NOTE: On errors adapter DOES NOT drain; the caller MUST close the connection.
-func (f *framedConn) Read(buffer []byte) (int, error) {
+func (f *FramedConn) Read(buffer []byte) (int, error) {
 	if _, err := io.ReadFull(f.bufReader, f.readHeaderBuffer[:]); err != nil {
 		return 0, fmt.Errorf("%w: %w", ErrInvalidLengthPrefixHeader, err)
 	}
@@ -131,7 +132,7 @@ func (f *framedConn) Read(buffer []byte) (int, error) {
 //
 //	| 2B | LP Bytes |
 //	| LP | Payload  |
-func (f *framedConn) appendLPFrame(buf, payload []byte) []byte {
+func (f *FramedConn) appendLPFrame(buf, payload []byte) []byte {
 	buf = binary.BigEndian.AppendUint16(buf, uint16(len(payload)))
 	return append(buf, payload...)
 }

@@ -23,6 +23,7 @@ import (
 	"tungo/internal/protocol/chacha20/udp"
 	"tungo/internal/protocol/noise"
 	"tungo/internal/protocol/rekey"
+	"tungo/internal/transport"
 	"tungo/internal/transport/fragment"
 	tcptransport "tungo/internal/transport/tcp"
 	udptransport "tungo/internal/transport/udp"
@@ -44,33 +45,68 @@ type epochController interface {
 	CurrentKeys() (clientToServer, serverToClient []byte)
 }
 
+type connection struct {
+	udpConn *net.UDPConn
+	tcpConn *tcptransport.FramedConn
+	crypto  chacha20.Crypto
+	rekey   clientRekey
+}
+
+func (c *connection) RemoteAddr() (netip.Addr, error) {
+	if c.tcpConn != nil {
+		return transport.NetipAddrFrom(c.tcpConn.RemoteAddr())
+	}
+	if c.udpConn != nil {
+		return transport.NetipAddrFrom(c.udpConn.RemoteAddr())
+	}
+	return netip.Addr{}, fmt.Errorf("unsupported transport")
+}
+
+func (c *connection) Close() error {
+	if c.tcpConn != nil {
+		return c.tcpConn.Close()
+	}
+	if c.udpConn != nil {
+		return c.udpConn.Close()
+	}
+	return fmt.Errorf("unsupported transport")
+}
+
 func (c *Client) connect(
 	ctx context.Context,
-) (net.Conn, chacha20.Crypto, clientRekey, error) {
+) (connection, error) {
 	active, err := c.configurations.Active()
 	if err != nil {
-		return nil, nil, nil, err
+		return connection{}, err
 	}
 	var errs []error
 	switch active.Protocol {
 	case settings.TCP:
 		hosts, err := c.resolveServerAddresses(ctx, active.TCPSettings)
 		if err != nil {
-			return nil, nil, nil, err
+			return connection{}, err
 		}
 		for _, host := range hosts {
 			deadline := time.Now().Add(time.Duration(active.TCPSettings.DialTimeout))
 			connectCtx, cancel := context.WithDeadline(ctx, deadline)
 			defer cancel()
 			endpoint := net.JoinHostPort(host, strconv.Itoa(active.TCPSettings.Port))
-			conn, err := dialTCP(connectCtx, endpoint, active.TCPSettings.MTU)
+			conn, err := dialTCP(connectCtx, endpoint)
 			if err != nil {
 				errs = append(errs, fmt.Errorf("unable to establish a TCP connection: %w", err))
 				continue
 			}
-			rwc, crypto, rekey, err := c.handshake(
-				connectCtx,
+			framedConn, err := tcptransport.NewFramedConn(
 				conn,
+				tcptransport.FrameBudget(active.TCPSettings.MTU),
+			)
+			if err != nil {
+				_ = conn.Close() // Prevent socket leak on framing adapter failure
+				return connection{}, err
+			}
+			crypto, rekey, err := c.handshake(
+				connectCtx,
+				framedConn,
 				tcptransport.FrameBudget(active.TCPSettings.MTU),
 				active.Protocol,
 			)
@@ -78,36 +114,13 @@ func (c *Client) connect(
 				errs = append(errs, err)
 				continue
 			}
-			return rwc, crypto, rekey, nil
+			return connection{
+				tcpConn: framedConn,
+				crypto:  crypto,
+				rekey:   rekey,
+			}, nil
 		}
-		return nil, nil, nil, errors.Join(errs...)
-	case settings.UDP:
-		hosts, err := c.resolveServerAddresses(ctx, active.UDPSettings)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		for _, host := range hosts {
-			deadline := time.Now().Add(time.Duration(active.UDPSettings.DialTimeout))
-			connectCtx, cancel := context.WithDeadline(ctx, deadline)
-			defer cancel()
-			endpoint := net.JoinHostPort(host, strconv.Itoa(active.UDPSettings.Port))
-			conn, err := dialUDP(connectCtx, endpoint)
-			if err != nil {
-				errs = append(errs, err)
-				continue
-			}
-			_, crypto, rekey, err := c.handshake(
-				connectCtx,
-				conn,
-				udptransport.FragmentBudget(active.UDPSettings.MTU),
-				active.Protocol,
-			)
-			if err != nil {
-				errs = append(errs, err)
-				continue
-			}
-			return conn, crypto, rekey, nil
-		}
+		return connection{}, errors.Join(errs...)
 	case settings.WS, settings.WSS:
 		scheme := "ws"
 		if active.Protocol == settings.WSS {
@@ -140,9 +153,17 @@ func (c *Client) connect(
 				errs = append(errs, err)
 				continue
 			}
-			rwc, crypto, rekey, err := c.handshake(
-				connectCtx,
+			framedConn, err := tcptransport.NewFramedConn(
 				conn,
+				tcptransport.FrameBudget(active.WSSettings.MTU),
+			)
+			if err != nil {
+				_ = conn.Close()
+				return connection{}, err
+			}
+			crypto, rekey, err := c.handshake(
+				connectCtx,
+				framedConn,
 				tcptransport.FrameBudget(active.WSSettings.MTU),
 				active.Protocol,
 			)
@@ -150,13 +171,47 @@ func (c *Client) connect(
 				errs = append(errs, err)
 				continue
 			}
-			return rwc, crypto, rekey, nil
+			return connection{
+				tcpConn: framedConn,
+				crypto:  crypto,
+				rekey:   rekey,
+			}, nil
 		}
-
+	case settings.UDP:
+		hosts, err := c.resolveServerAddresses(ctx, active.UDPSettings)
+		if err != nil {
+			return connection{}, err
+		}
+		for _, host := range hosts {
+			deadline := time.Now().Add(time.Duration(active.UDPSettings.DialTimeout))
+			connectCtx, cancel := context.WithDeadline(ctx, deadline)
+			defer cancel()
+			endpoint := net.JoinHostPort(host, strconv.Itoa(active.UDPSettings.Port))
+			conn, err := dialUDP(connectCtx, endpoint)
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			crypto, rekey, err := c.handshake(
+				connectCtx,
+				conn,
+				udptransport.FragmentBudget(active.UDPSettings.MTU),
+				active.Protocol,
+			)
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			return connection{
+				udpConn: conn,
+				crypto:  crypto,
+				rekey:   rekey,
+			}, nil
+		}
 	default:
-		return nil, nil, nil, fmt.Errorf("unsupported protocol: %v", active.Protocol)
+		return connection{}, fmt.Errorf("unsupported protocol: %v", active.Protocol)
 	}
-	return nil, nil, nil, errors.Join(errs...)
+	return connection{}, errors.Join(errs...)
 }
 
 func (c *Client) resolveServerAddresses(ctx context.Context, s settings.Settings) ([]string, error) {
@@ -205,11 +260,11 @@ func (c *Client) handshake(
 	conn net.Conn,
 	budget int,
 	protocol settings.Protocol,
-) (net.Conn, chacha20.Crypto, clientRekey, error) {
+) (chacha20.Crypto, clientRekey, error) {
 	configuration, err := c.configurations.Active()
 	if err != nil {
 		_ = conn.Close()
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 	handshake := noise.NewHandshakeClient(
 		configuration.ClientMLKEMPublicKey,
@@ -229,9 +284,9 @@ func (c *Client) handshake(
 		cancelCloseOnContextDone()
 		closeAdapter()
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, nil, nil, ctxErr
+			return nil, nil, ctxErr
 		}
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 
 	var (
@@ -249,11 +304,11 @@ func (c *Client) handshake(
 	cancelCloseOnContextDone()
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		closeAdapter()
-		return nil, nil, nil, ctxErr
+		return nil, nil, ctxErr
 	}
 	if err != nil {
 		closeAdapter()
-		return nil, nil, nil, fmt.Errorf("failed to create client crypto: %w", err)
+		return nil, nil, fmt.Errorf("failed to create client crypto: %w", err)
 	}
 	coordinator := rekey.NewClientRekeyCoordinator(
 		epochController,
@@ -261,42 +316,31 @@ func (c *Client) handshake(
 		time.Now().UTC(),
 		handshake,
 	)
-	return conn, cr, coordinator, nil
+	return cr, coordinator, nil
 }
 
 func dialTCP(
 	ctx context.Context,
 	endpoint string,
-	mtu int,
 ) (net.Conn, error) {
 	dialer := &net.Dialer{}
-	conn, err := dialer.DialContext(ctx, "tcp", endpoint)
-	if err != nil {
-		return nil, err
-	}
-
-	if tcp, ok := conn.(*net.TCPConn); ok {
-		_ = tcp.SetNoDelay(true)
-		_ = tcp.SetKeepAlive(true)
-		_ = tcp.SetKeepAlivePeriod(30 * time.Second)
-	}
-
-	return tcptransport.NewFramedConn(
-		conn,
-		tcptransport.FrameBudget(mtu),
-	)
+	return dialer.DialContext(ctx, "tcp", endpoint)
 }
 
 func dialUDP(
 	ctx context.Context,
 	endpoint string,
-) (net.Conn, error) {
+) (*net.UDPConn, error) {
 	dialer := &net.Dialer{}
 	conn, err := dialer.DialContext(ctx, "udp", endpoint)
 	if err != nil {
 		return nil, err
 	}
-	return conn, nil
+	if udpConn, ok := conn.(*net.UDPConn); ok {
+		return udpConn, nil
+	}
+	_ = conn.Close()
+	return nil, fmt.Errorf("udp transport must be *net.UDPConn, got %T", conn)
 }
 
 func dialWS(
@@ -434,16 +478,7 @@ func dialWS(
 	if err != nil {
 		return nil, err
 	}
-
-	wrapped, wrapErr := tcptransport.NewFramedConn(
-		wstransport.NewConn(connCtx, conn, nil, remoteAddr, mtu),
-		tcptransport.FrameBudget(mtu),
-	)
-	if wrapErr != nil {
-		_ = conn.Close(websocket.StatusInternalError, "adapter wrap failed")
-		return nil, wrapErr
-	}
-	return wrapped, nil
+	return wstransport.NewConn(connCtx, conn, nil, remoteAddr, mtu), nil
 }
 
 func dialTLSForWebSocket(ctx context.Context, network, target string, proxyURL *url.URL, roots *x509.CertPool, serverName string) (net.Conn, error) {

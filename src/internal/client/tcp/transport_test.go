@@ -86,11 +86,10 @@ func newTestTransportHandlerWith(
 	reader io.Reader,
 	writer io.Writer,
 	crypto chacha20.Crypto,
-	egress sender,
 	rekey rekeySession,
 	mtu int,
 ) *transportHandler {
-	return newTransportHandler(ctx, reader, writer, crypto, egress, rekey, control.NewHandler(&fragment.Assembler{}, rekey), mtu, &activityCounter{})
+	return newTransportHandler(ctx, reader, writer, crypto, rekey, control.NewHandler(&fragment.Assembler{}, rekey), mtu, &activityCounter{})
 }
 
 // activityCounter counts packets the transport reports as peer activity.
@@ -125,19 +124,10 @@ func newTestTransportHandler(
 	crypto chacha20.Crypto,
 	epoch testEpochObserver,
 	ack testRekeyAckHandler,
-	egress sender,
 ) *transportHandler {
-	if egress == nil {
-		egress = discardEgress{}
-	}
 	// The rekey session is a required dependency; the fake ignores whatever a test leaves unset.
-	return newTestTransportHandlerWith(ctx, reader, writer, crypto, egress, testTransportRekey{epoch: epoch, ack: ack}, settings.DefaultEthernetMTU)
+	return newTestTransportHandlerWith(ctx, reader, writer, crypto, testTransportRekey{epoch: epoch, ack: ack}, settings.DefaultEthernetMTU)
 }
-
-// discardEgress is a sender for tests that do not inspect outgoing packets.
-type discardEgress struct{}
-
-func (discardEgress) Send([]byte) error { return nil }
 
 type dummyEpochManager struct {
 	epoch uint16
@@ -155,7 +145,7 @@ func TestTransportHandler_ContextDone(t *testing.T) {
 	cancel()
 
 	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
-	h := newTestTransportHandler(ctx, rdr(), io.Discard, &TransportHandlerMockCrypto{}, ctrl, nil, nil)
+	h := newTestTransportHandler(ctx, rdr(), io.Discard, &TransportHandlerMockCrypto{}, ctrl, nil)
 	if err := h.HandleTransport(); err != nil {
 		t.Fatalf("want nil, got %v", err)
 	}
@@ -170,7 +160,7 @@ func TestTransportHandler_ReadError(t *testing.T) {
 			err  error
 		}{nil, readErr}),
 		io.Discard,
-		&TransportHandlerMockCrypto{}, ctrl, nil, nil)
+		&TransportHandlerMockCrypto{}, ctrl, nil)
 
 	if err := h.HandleTransport(); !errors.Is(err, readErr) {
 		t.Fatalf("want read error, got %v", err)
@@ -187,7 +177,7 @@ func TestTransportHandler_ReadErrorAfterCancel_ReturnsNil(t *testing.T) {
 			err  error
 		}{nil, errors.New("any")}),
 		io.Discard,
-		&TransportHandlerMockCrypto{}, ctrl, nil, nil)
+		&TransportHandlerMockCrypto{}, ctrl, nil)
 
 	if err := h.HandleTransport(); err != nil {
 		t.Fatalf("want nil when ctx canceled, got %v", err)
@@ -209,7 +199,7 @@ func TestTransportHandler_InvalidTooShort_ThenEOF(t *testing.T) {
 			}{nil, io.EOF},
 		),
 		io.Discard,
-		&TransportHandlerMockCrypto{}, ctrl, nil, nil)
+		&TransportHandlerMockCrypto{}, ctrl, nil)
 
 	if err := h.HandleTransport(); err != io.EOF {
 		t.Fatalf("want io.EOF after invalid short frame, got %v", err)
@@ -226,7 +216,7 @@ func TestTransportHandler_DecryptError(t *testing.T) {
 			err  error
 		}{cipher, nil}),
 		io.Discard,
-		&TransportHandlerMockCrypto{decErr: decErr}, ctrl, nil, nil)
+		&TransportHandlerMockCrypto{decErr: decErr}, ctrl, nil)
 
 	if err := h.HandleTransport(); !errors.Is(err, decErr) {
 		t.Fatalf("want decrypt error, got %v", err)
@@ -246,7 +236,7 @@ func TestTransportHandler_WriteError(t *testing.T) {
 			err  error
 		}{cipher, nil}),
 		w,
-		&TransportHandlerMockCrypto{decOut: plain}, ctrl, nil, nil)
+		&TransportHandlerMockCrypto{decOut: plain}, ctrl, nil)
 
 	if err := h.HandleTransport(); !errors.Is(err, wErr) {
 		t.Fatalf("want write error, got %v", err)
@@ -274,7 +264,7 @@ func TestTransportHandler_Happy_ThenEOF(t *testing.T) {
 			}{nil, io.EOF},
 		),
 		w,
-		&TransportHandlerMockCrypto{decOut: plain}, ctrl, nil, nil)
+		&TransportHandlerMockCrypto{decOut: plain}, ctrl, nil)
 
 	if err := h.HandleTransport(); err != io.EOF {
 		t.Fatalf("want io.EOF, got %v", err)
@@ -326,7 +316,7 @@ func TestTransportHandler_ServiceFramesNeverReachTUN(t *testing.T) {
 					}{nil, io.EOF},
 				),
 				tun,
-				&TransportHandlerMockCrypto{decOut: tc.payload}, ctrl, rekeyAck, nil)
+				&TransportHandlerMockCrypto{decOut: tc.payload}, ctrl, rekeyAck)
 
 			if err := h.HandleTransport(); err != io.EOF {
 				t.Fatalf("want io.EOF, got %v", err)
@@ -359,9 +349,7 @@ func TestTransportHandler_RekeyAck_NilHandler(t *testing.T) {
 			}{nil, io.EOF},
 		),
 		io.Discard,
-		&TransportHandlerMockCrypto{decOut: ackPayload}, nil, nil,
-
-		nil)
+		&TransportHandlerMockCrypto{decOut: ackPayload}, nil, nil)
 
 	// With no ACK handler, the control packet is consumed and processing continues.
 	if err := h.HandleTransport(); err != io.EOF {
@@ -381,7 +369,7 @@ func TestTransportHandler_TCPDecryptErrorAfterCancel(t *testing.T) {
 			err  error
 		}{cipher, nil}),
 		io.Discard,
-		&TransportHandlerMockCrypto{decErr: decErr}, ctrl, nil, nil)
+		&TransportHandlerMockCrypto{decErr: decErr}, ctrl, nil)
 
 	// ctx already canceled -> decrypt error is suppressed, returns nil.
 	if err := h.HandleTransport(); err != nil {
@@ -402,7 +390,7 @@ func TestTransportHandler_EpochExhausted_ReturnsError(t *testing.T) {
 			err  error
 		}{cipher, nil}),
 		io.Discard,
-		&TransportHandlerMockCrypto{decOut: epochPayload}, ctrl, nil, nil)
+		&TransportHandlerMockCrypto{decOut: epochPayload}, ctrl, nil)
 
 	err := h.HandleTransport()
 	if !errors.Is(err, chacha20.ErrEpochExhausted) {
@@ -430,9 +418,7 @@ func TestTransportHandler_HandleRekeyAck_EpochExhausted(t *testing.T) {
 			err  error
 		}{cipher, nil}),
 		io.Discard,
-		&TransportHandlerMockCrypto{decOut: ackPayload}, ctrl, coordinator,
-
-		nil)
+		&TransportHandlerMockCrypto{decOut: ackPayload}, ctrl, coordinator)
 
 	// Applying the ack hits epoch exhaustion: the error ends the session as is.
 	err := h.HandleTransport()
@@ -444,7 +430,7 @@ func TestTransportHandler_HandleRekeyAck_EpochExhausted(t *testing.T) {
 func newActivityTestTransportHandler(reader io.Reader, crypto chacha20.Crypto, activity activityTracker) *transportHandler {
 	rekey := testTransportRekey{}
 	return newTransportHandler(
-		context.Background(), reader, io.Discard, crypto, discardEgress{}, rekey,
+		context.Background(), reader, io.Discard, crypto, rekey,
 		control.NewHandler(&fragment.Assembler{}, rekey), settings.DefaultEthernetMTU, activity,
 	)
 }
@@ -530,7 +516,7 @@ func TestTransportHandler_FailedRekeyFinishEndsSession(t *testing.T) {
 			}{cipher, nil},
 		),
 		tun,
-		&TransportHandlerMockCrypto{decOut: ack}, ctrl, coordinator, nil)
+		&TransportHandlerMockCrypto{decOut: ack}, ctrl, coordinator)
 
 	if err := h.HandleTransport(); !errors.Is(err, finishErr) {
 		t.Fatalf("want the failed finish to end the session, got %v", err)
@@ -555,7 +541,7 @@ func TestTransportHandler_InvalidTooLong_ThenEOF(t *testing.T) {
 			}{nil, io.EOF},
 		),
 		io.Discard,
-		&TransportHandlerMockCrypto{}, ctrl, nil, nil)
+		&TransportHandlerMockCrypto{}, ctrl, nil)
 
 	if err := h.HandleTransport(); err != io.EOF {
 		t.Fatalf("want io.EOF after invalid long frame, got %v", err)
@@ -580,7 +566,7 @@ func TestTransportHandler_ReadError_ContextCanceledDuringRead(t *testing.T) {
 	h := newTestTransportHandler(ctx,
 		&blockingReader{ctx: ctx},
 		io.Discard,
-		&TransportHandlerMockCrypto{}, ctrl, nil, nil)
+		&TransportHandlerMockCrypto{}, ctrl, nil)
 
 	done := make(chan error, 1)
 	go func() { done <- h.HandleTransport() }()
@@ -618,7 +604,7 @@ func TestTransportHandler_Pong_Consumed(t *testing.T) {
 			}{nil, io.EOF},
 		),
 		io.Discard,
-		&TransportHandlerMockCrypto{decOut: pongPayload}, ctrl, nil, nil)
+		&TransportHandlerMockCrypto{decOut: pongPayload}, ctrl, nil)
 
 	// Pong is consumed silently; handler continues to next read which is EOF.
 	if err := h.HandleTransport(); err != io.EOF {
@@ -654,7 +640,7 @@ func TestTransportHandler_FullSizeFrameFollowsMTU(t *testing.T) {
 				err  error
 			}{nil, io.EOF},
 		),
-		&TransportHandlerMockWriter{}, crypto, discardEgress{}, testTransportRekey{}, mtu)
+		&TransportHandlerMockWriter{}, crypto, testTransportRekey{}, mtu)
 
 	if err := h.HandleTransport(); err != io.EOF {
 		t.Fatalf("want io.EOF, got %v", err)

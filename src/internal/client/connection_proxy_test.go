@@ -570,7 +570,8 @@ func TestConnect_WSSFallbackPreservesDomainIdentity(t *testing.T) {
 					configuration.WSSettings.Server.IPv4 = ip
 				}
 				client := connectionTestClient(t, configuration)
-				conn, _, _, err := client.connect(ctx)
+				session, err := client.connect(ctx)
+				conn := sessionConn(session)
 				if len(queries()) == 0 {
 					t.Fatal("explicit IP was tried before resolving the domain")
 				}
@@ -671,7 +672,8 @@ func TestConnect_WebSocketIPFallbackThroughProxy(t *testing.T) {
 			queries := connectionTestDNS(t)
 			configuration.WSSettings.Server.IPv6 = "::1"
 			client := connectionTestClient(t, configuration)
-			conn, _, _, err := client.connect(ctx)
+			session, err := client.connect(ctx)
+			conn := sessionConn(session)
 			if err != nil {
 				t.Fatal(err)
 			}
