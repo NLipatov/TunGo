@@ -82,12 +82,6 @@ func (r *registrar) registerClient(ctx context.Context, conn net.Conn) (*session
 		_ = conn.Close()
 		return nil, nil, nil, fmt.Errorf("invalid remote address type: %T", addr)
 	}
-
-	// Enable OS-level TCP keepalive for dead connection detection.
-	if tcp, ok := conn.(*net.TCPConn); ok {
-		_ = tcp.SetKeepAlive(true)
-		_ = tcp.SetKeepAlivePeriod(settings.ServerIdleTimeout)
-	}
 	framedConn, err := tcptransport.NewFramedConn(conn, tcptransport.FrameBudget(r.mtu))
 	if err != nil {
 		_ = conn.Close() // Prevent socket leak on framing adapter failure
