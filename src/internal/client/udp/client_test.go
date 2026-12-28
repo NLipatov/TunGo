@@ -101,7 +101,7 @@ func newBlockingTestClient() (*Client, context.CancelFunc) {
 	)
 	ka := keepalive.New(
 		ctx,
-		discardEgress{},
+		discardPings{},
 		make([]byte, chacha20.UDPPayloadOffset+servicepacket.HeaderLen),
 		chacha20.UDPPayloadOffset,
 		nil,
@@ -111,7 +111,6 @@ func newBlockingTestClient() (*Client, context.CancelFunc) {
 		&fakeReader{readFunc: blockedRead},
 		&fakeWriter{},
 		&thTestCrypto{},
-		discardEgress{},
 		testTransportRekey{},
 		settings.DefaultMTU,
 		ka,
@@ -236,3 +235,8 @@ func TestClientRun_CancellationLeavesNoBlockedWorkers(t *testing.T) {
 		})
 	}
 }
+
+// discardPings stands in for the keepalive sender in tests that do not inspect pings.
+type discardPings struct{}
+
+func (discardPings) Send([]byte) error { return nil }

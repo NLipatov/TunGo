@@ -225,3 +225,38 @@ func TestProbePingSendErrorDefersToWindow(t *testing.T) {
 		assertRunning(t, done)
 	})
 }
+
+// A sender may drop a ping instead of waiting for the connection, so a failed
+// ping is retried on the next liveness tick, not a PingInterval later.
+func TestWatchRetriesDroppedPing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		sender := &recordingSender{err: errors.New("send queue full")}
+		done := startWatch(newTestKeepalive(ctx, sender, nil))
+
+		time.Sleep(settings.PingInterval + livenessCheckInterval)
+		synctest.Wait()
+		dropped := sender.count()
+		if dropped == 0 {
+			t.Fatal("no ping attempted after an idle PingInterval")
+		}
+		time.Sleep(livenessCheckInterval)
+		synctest.Wait()
+		if got := sender.count(); got != dropped+1 {
+			t.Fatalf("ping attempts after one more tick = %d, want %d: a dropped ping must be retried", got, dropped+1)
+		}
+
+		sender.mu.Lock()
+		sender.err = nil
+		sender.mu.Unlock()
+		time.Sleep(livenessCheckInterval)
+		synctest.Wait()
+		sent := sender.count()
+		time.Sleep(settings.PingInterval - livenessCheckInterval)
+		assertRunning(t, done)
+		if got := sender.count(); got != sent {
+			t.Fatalf("pings within PingInterval of a sent ping = %d, want none", got-sent)
+		}
+	})
+}

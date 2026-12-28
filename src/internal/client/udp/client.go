@@ -9,7 +9,6 @@ import (
 
 	"tungo/internal/client/control"
 	"tungo/internal/client/keepalive"
-	"tungo/internal/client/packetsender"
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/servicepacket"
 	"tungo/internal/transport/fragment"
@@ -17,10 +16,6 @@ import (
 
 	"golang.org/x/crypto/chacha20poly1305"
 )
-
-type sender interface {
-	Send([]byte) error
-}
 
 type rekeySession interface {
 	rekeyInitiator
@@ -53,17 +48,17 @@ func New(
 	probes <-chan struct{},
 ) *Client {
 	udpTransport := udptransport.NewClientConn(conn, writeDeadline, mtu)
-	outbound := packetsender.New(udpTransport, crypto)
+	sender := newSender(udpTransport, crypto)
 	ka := keepalive.New(
 		ctx,
-		outbound,
+		sender,
 		make([]byte, chacha20.UDPPayloadOffset+servicepacket.HeaderLen, chacha20.UDPPayloadOffset+servicepacket.HeaderLen+chacha20poly1305.Overhead),
 		chacha20.UDPPayloadOffset,
 		probes,
 	)
-	tunHandler := newTunHandler(ctx, tun, outbound, rekey, allowedSources, mtu)
+	tunHandler := newTunHandler(ctx, tun, sender, rekey, allowedSources, mtu)
 	serviceHandler := control.NewHandler(&fragment.Assembler{}, rekey)
-	transportHandler := newTransportHandler(ctx, udpTransport, tun, crypto, outbound, rekey, serviceHandler, mtu, ka)
+	transportHandler := newTransportHandler(ctx, udpTransport, tun, crypto, rekey, serviceHandler, mtu, ka)
 	return &Client{
 		ctx:       ctx,
 		tun:       tunHandler,

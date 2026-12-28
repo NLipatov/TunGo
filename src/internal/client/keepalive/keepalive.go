@@ -23,7 +23,7 @@ const (
 )
 
 type sender interface {
-	Send([]byte) error
+	Send(plaintext []byte) error
 }
 
 type Keepalive struct {
@@ -109,6 +109,8 @@ func (k *Keepalive) sendPing() error {
 	if err != nil {
 		return err
 	}
+	// Send never blocks: a full queue drops the ping, and the next liveness tick sends another.
+	// Waiting here would stop Watch from noticing a dead connection.
 	if err := k.sender.Send(k.pingBuf[:k.offset+n]); err != nil {
 		return err
 	}

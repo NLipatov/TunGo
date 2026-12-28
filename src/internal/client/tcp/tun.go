@@ -21,7 +21,7 @@ type rekeyInitiator interface {
 
 type tunHandler struct {
 	ctx            context.Context
-	tun            io.Reader // abstraction over TUN device
+	tun            io.Reader
 	sender         sender
 	rekeyInit      rekeyInitiator
 	allowedSources map[netip.Addr]struct{}

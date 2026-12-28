@@ -23,8 +23,8 @@ type rekeyInitiator interface {
 
 type tunHandler struct {
 	ctx            context.Context
-	reader         io.Reader // abstraction over TUN device
-	egress         sender
+	tun            io.Reader
+	sender         *sender
 	allowedSources map[netip.Addr]struct{}
 	rekeyBuffer    [fragment.MaxFragmentedMessageSize + chacha20.UDPOverhead +
 		servicepacket.HeaderLen + fragment.FragmentHeaderSize]byte
@@ -33,16 +33,16 @@ type tunHandler struct {
 }
 
 func newTunHandler(ctx context.Context,
-	reader io.Reader,
-	egress sender,
+	tun io.Reader,
+	sender *sender,
 	rekeyInit rekeyInitiator,
 	allowedSources map[netip.Addr]struct{},
 	mtu int,
 ) *tunHandler {
 	return &tunHandler{
 		ctx:            ctx,
-		reader:         reader,
-		egress:         egress,
+		tun:            tun,
+		sender:         sender,
 		rekeyInit:      rekeyInit,
 		allowedSources: allowedSources,
 		mtu:            mtu,
@@ -79,13 +79,13 @@ func (t *tunHandler) HandleTun() error {
 		case <-t.ctx.Done():
 			return nil
 		default:
-			n, err := t.reader.Read(buffer[chacha20.UDPPayloadOffset : chacha20.UDPPayloadOffset+t.mtu])
+			n, err := t.tun.Read(buffer[chacha20.UDPPayloadOffset : chacha20.UDPPayloadOffset+t.mtu])
 			if n > 0 && len(t.allowedSources) > 0 && !ip.IsAllowedSource(buffer[chacha20.UDPPayloadOffset:chacha20.UDPPayloadOffset+n], t.allowedSources) {
 				n = 0 // drop; fall through to error check
 			}
 			if n > 0 {
 				// Encrypt expects Route ID + nonce + payload (20+n).
-				if err := t.egress.Send(buffer[:chacha20.UDPPayloadOffset+n]); err != nil {
+				if err := t.sender.Send(buffer[:chacha20.UDPPayloadOffset+n]); err != nil {
 					if t.ctx.Err() != nil {
 						return nil
 					}
@@ -123,7 +123,7 @@ func (t *tunHandler) HandleTun() error {
 						slog.Warn("failed to encode rekey init fragment", "err", err)
 						break
 					}
-					if err := t.egress.Send(t.rekeyBuffer[:chacha20.UDPPayloadOffset+n]); err != nil {
+					if err := t.sender.Send(t.rekeyBuffer[:chacha20.UDPPayloadOffset+n]); err != nil {
 						slog.Warn("failed to send rekey init", "err", err)
 					}
 				}

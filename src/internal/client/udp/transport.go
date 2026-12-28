@@ -15,10 +15,9 @@ type serviceHandler interface {
 
 type transportHandler struct {
 	ctx             context.Context
-	reader          io.Reader
-	writer          io.Writer
+	conn            io.Reader
+	tun             io.Writer
 	crypto          chacha20.Crypto
-	egress          sender
 	rekey           rekeySession
 	serviceHandler  serviceHandler
 	mtu             int
@@ -31,10 +30,9 @@ type activityTracker interface {
 
 func newTransportHandler(
 	ctx context.Context,
-	reader io.Reader,
-	writer io.Writer,
+	conn io.Reader,
+	tun io.Writer,
 	crypto chacha20.Crypto,
-	egress sender,
 	rekey rekeySession,
 	serviceHandler serviceHandler,
 	mtu int,
@@ -42,10 +40,9 @@ func newTransportHandler(
 ) *transportHandler {
 	return &transportHandler{
 		ctx:             ctx,
-		reader:          reader,
-		writer:          writer,
+		conn:            conn,
+		tun:             tun,
 		crypto:          crypto,
-		egress:          egress,
 		rekey:           rekey,
 		serviceHandler:  serviceHandler,
 		mtu:             mtu,
@@ -60,7 +57,7 @@ func (t *transportHandler) HandleTransport() error {
 		case <-t.ctx.Done():
 			return nil
 		default:
-			n, readErr := t.reader.Read(buffer[:])
+			n, readErr := t.conn.Read(buffer[:])
 			if readErr != nil {
 				if t.ctx.Err() != nil {
 					return nil
@@ -93,7 +90,7 @@ func (t *transportHandler) handleDatagram(pkt []byte) (int, error) {
 	if handled, err := t.serviceHandler.Handle(epoch, plaintext); handled {
 		return 0, err
 	}
-	_, writeErr := t.writer.Write(plaintext)
+	_, writeErr := t.tun.Write(plaintext)
 	if writeErr != nil {
 		if t.ctx.Err() != nil {
 			return 0, nil
