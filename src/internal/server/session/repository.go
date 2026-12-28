@@ -261,17 +261,21 @@ func (r *Repository) ReapIdlePeersLoop(ctx context.Context) {
 
 // reapIdle deletes all sessions whose last activity is older than timeout.
 // Safe to call concurrently; acquires write lock internally.
-// Deleting from a map during range iteration is safe in Go.
+// pubKeyToPeers holds every staged peer: all transports register peers with a client public key.
 func (r *Repository) reapIdle(timeout time.Duration) int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	cutoff := time.Now().Add(-timeout)
-	var count int
-	for _, peer := range r.routeIDToPeer {
-		if peer.LastActivity().Before(cutoff) && !peer.IsClosed() {
-			r.deleteLocked(peer)
-			count++
+	var idle []*Peer
+	for _, peers := range r.pubKeyToPeers {
+		for _, peer := range peers {
+			if peer.LastActivity().Before(cutoff) && !peer.IsClosed() {
+				idle = append(idle, peer)
+			}
 		}
 	}
-	return count
+	for _, peer := range idle {
+		r.deleteLocked(peer)
+	}
+	return len(idle)
 }
