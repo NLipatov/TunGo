@@ -137,7 +137,7 @@ func (r *registrar) registerClient(ctx context.Context, conn net.Conn) (*session
 		}
 	}
 
-	sender := tcptransport.NewSender(conn, cryptoSession, r.mtu)
+	sender := tcptransport.NewSender(framedConn, cryptoSession, r.mtu)
 	go sender.Run()
 	peer := session.NewPeerWithAuth(
 		cryptoSession, rekeyCoordinator, internalIP, tcpAddr.AddrPort(), clientPubKey, allowedIPs, sender,

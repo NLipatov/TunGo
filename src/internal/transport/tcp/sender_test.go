@@ -2,9 +2,9 @@ package tcp
 
 import (
 	"bytes"
-	"encoding/binary"
 	"errors"
 	"io"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -22,15 +22,15 @@ func (c *plaintextCrypto) Decrypt([]byte) ([]byte, uint16, error) { return c.pla
 
 const testWaitTimeout = time.Second
 
-// recordingWrite describes one transport Write.
+// recordingWrite describes one WriteFrames call: the total size of its frames and their count.
 type recordingWrite struct {
 	size   int
 	frames int
 }
 
-// recordingWriteCloser splits every Write into its length-prefixed frames, hands each frame payload
-// to packets, describes the Write itself on writes, and reports Close via closed.
-type recordingWriteCloser struct {
+// recordingFrameWriter hands a copy of every written frame to packets, describes each
+// WriteFrames call on writes, and reports Close via closed.
+type recordingFrameWriter struct {
 	packets   chan []byte
 	writes    chan recordingWrite
 	closed    chan struct{}
@@ -38,51 +38,47 @@ type recordingWriteCloser struct {
 	err       error
 }
 
-func newRecordingWriteCloser() *recordingWriteCloser {
-	return &recordingWriteCloser{
+func newRecordingFrameWriter() *recordingFrameWriter {
+	return &recordingFrameWriter{
 		packets: make(chan []byte, 1024),
 		writes:  make(chan recordingWrite, 1024),
 		closed:  make(chan struct{}),
 	}
 }
 
-func (w *recordingWriteCloser) Write(data []byte) (int, error) {
-	frames := 0
-	for rest := data; len(rest) > 0; frames++ {
-		end := LengthPrefix + int(binary.BigEndian.Uint16(rest))
-		w.packets <- append([]byte(nil), rest[LengthPrefix:end]...)
-		rest = rest[end:]
+func (w *recordingFrameWriter) WriteFrames(frames [][]byte) error {
+	size := 0
+	for _, frame := range frames {
+		w.packets <- bytes.Clone(frame)
+		size += len(frame)
 	}
-	w.writes <- recordingWrite{size: len(data), frames: frames}
-	if w.err != nil {
-		return 0, w.err
-	}
-	return len(data), nil
+	w.writes <- recordingWrite{size: size, frames: len(frames)}
+	return w.err
 }
 
-func (w *recordingWriteCloser) Close() error {
+func (w *recordingFrameWriter) Close() error {
 	w.closeOnce.Do(func() { close(w.closed) })
 	return nil
 }
 
-// blockingWriteCloser blocks every Write until Close is called.
-type blockingWriteCloser struct {
+// blockingFrameWriter blocks every WriteFrames call until Close is called.
+type blockingFrameWriter struct {
 	writing   chan struct{}
 	closed    chan struct{}
 	closeOnce sync.Once
 }
 
-func newBlockingWriteCloser() *blockingWriteCloser {
-	return &blockingWriteCloser{writing: make(chan struct{}, 1), closed: make(chan struct{})}
+func newBlockingFrameWriter() *blockingFrameWriter {
+	return &blockingFrameWriter{writing: make(chan struct{}, 1), closed: make(chan struct{})}
 }
 
-func (w *blockingWriteCloser) Write([]byte) (int, error) {
+func (w *blockingFrameWriter) WriteFrames([][]byte) error {
 	w.writing <- struct{}{}
 	<-w.closed
-	return 0, io.ErrClosedPipe
+	return io.ErrClosedPipe
 }
 
-func (w *blockingWriteCloser) Close() error {
+func (w *blockingFrameWriter) Close() error {
 	w.closeOnce.Do(func() { close(w.closed) })
 	return nil
 }
@@ -102,7 +98,7 @@ func (failingEncryptCrypto) Encrypt([]byte) ([]byte, error) {
 	return nil, errors.New("nonce exhausted")
 }
 
-func startSender(t *testing.T, writer io.WriteCloser, crypto interface {
+func startSender(t *testing.T, writer FrameWriteCloser, crypto interface {
 	Encrypt([]byte) ([]byte, error)
 }) *Sender {
 	t.Helper()
@@ -151,7 +147,7 @@ func waitClosed(t *testing.T, done <-chan struct{}, what string) {
 }
 
 func TestSender_SendReservesEpochPrefixAndKeepsOrder(t *testing.T) {
-	writer := newRecordingWriteCloser()
+	writer := newRecordingFrameWriter()
 	sender := startSender(t, writer, &plaintextCrypto{})
 	payloads := [][]byte{[]byte("first"), []byte("second"), []byte("third")}
 
@@ -172,7 +168,7 @@ func TestSender_SendReservesEpochPrefixAndKeepsOrder(t *testing.T) {
 }
 
 func TestSender_SendCopiesPayload(t *testing.T) {
-	writer := newRecordingWriteCloser()
+	writer := newRecordingFrameWriter()
 	sender := NewSender(writer, &plaintextCrypto{}, settings.DefaultEthernetMTU)
 	payload := []byte("original")
 
@@ -189,7 +185,7 @@ func TestSender_SendCopiesPayload(t *testing.T) {
 }
 
 func TestSender_BatchesQueuedFramesIntoOneWrite(t *testing.T) {
-	writer := newRecordingWriteCloser()
+	writer := newRecordingFrameWriter()
 	sender := NewSender(writer, &plaintextCrypto{}, settings.DefaultEthernetMTU)
 	payloads := [][]byte{[]byte("first"), []byte("second"), []byte("third")}
 	for _, payload := range payloads {
@@ -216,7 +212,7 @@ func TestSender_BatchesQueuedFramesIntoOneWrite(t *testing.T) {
 }
 
 func TestSender_BatchStaysWithinCapacity(t *testing.T) {
-	writer := newRecordingWriteCloser()
+	writer := newRecordingFrameWriter()
 	sender := NewSender(writer, &plaintextCrypto{}, settings.DefaultEthernetMTU)
 	payload := make([]byte, settings.DefaultEthernetMTU)
 	const queued = 64
@@ -247,7 +243,7 @@ func TestSender_BatchStaysWithinCapacity(t *testing.T) {
 }
 
 func TestSender_SendDropsWithoutBlockingWhenQueueFull(t *testing.T) {
-	sender := NewSender(newRecordingWriteCloser(), &plaintextCrypto{}, settings.DefaultEthernetMTU)
+	sender := NewSender(newRecordingFrameWriter(), &plaintextCrypto{}, settings.DefaultEthernetMTU)
 
 	for range cap(sender.dataq) {
 		if err := sender.Send([]byte("x")); err != nil {
@@ -262,7 +258,7 @@ func TestSender_SendDropsWithoutBlockingWhenQueueFull(t *testing.T) {
 // The size limit follows the MTU given to the sender, not a fixed constant.
 func TestSender_PayloadLimitFollowsMTU(t *testing.T) {
 	const mtu = 9000
-	writer := newRecordingWriteCloser()
+	writer := newRecordingFrameWriter()
 	sender := NewSender(writer, &plaintextCrypto{}, mtu)
 	go func() { _ = sender.Run() }()
 	t.Cleanup(func() { _ = sender.Close() })
@@ -281,7 +277,7 @@ func TestSender_PayloadLimitFollowsMTU(t *testing.T) {
 }
 
 func TestSender_RejectsOversizedPayload(t *testing.T) {
-	sender := NewSender(newRecordingWriteCloser(), &plaintextCrypto{}, settings.DefaultEthernetMTU)
+	sender := NewSender(newRecordingFrameWriter(), &plaintextCrypto{}, settings.DefaultEthernetMTU)
 	oversized := make([]byte, settings.DefaultEthernetMTU+1)
 
 	if err := sender.Send(oversized); !errors.Is(err, io.ErrShortBuffer) {
@@ -293,7 +289,7 @@ func TestSender_RejectsOversizedPayload(t *testing.T) {
 }
 
 func TestSender_ControlAfterRunsBeforeNextEncryption(t *testing.T) {
-	writer := newRecordingWriteCloser()
+	writer := newRecordingFrameWriter()
 	crypto := &epochCrypto{}
 	sender := startSender(t, writer, crypto)
 
@@ -315,7 +311,7 @@ func TestSender_ControlAfterRunsBeforeNextEncryption(t *testing.T) {
 }
 
 func TestSender_CloseUnblocksPendingWrite(t *testing.T) {
-	writer := newBlockingWriteCloser()
+	writer := newBlockingFrameWriter()
 	sender := NewSender(writer, &plaintextCrypto{}, settings.DefaultEthernetMTU)
 	go func() { _ = sender.Run() }()
 
@@ -333,7 +329,7 @@ func TestSender_CloseUnblocksPendingWrite(t *testing.T) {
 }
 
 func TestSender_CloseIsIdempotent(t *testing.T) {
-	sender := NewSender(newRecordingWriteCloser(), &plaintextCrypto{}, settings.DefaultEthernetMTU)
+	sender := NewSender(newRecordingFrameWriter(), &plaintextCrypto{}, settings.DefaultEthernetMTU)
 	result := runSender(sender)
 
 	if err := sender.Close(); err != nil {
@@ -364,7 +360,7 @@ func TestSender_FailureClosesTransport(t *testing.T) {
 		{name: "transport write", crypto: &plaintextCrypto{}, err: io.ErrClosedPipe, wantErr: ErrWriteFailed},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			writer := newRecordingWriteCloser()
+			writer := newRecordingFrameWriter()
 			writer.err = tt.err
 			sender := NewSender(writer, tt.crypto, settings.DefaultEthernetMTU)
 			result := runSender(sender)
@@ -389,5 +385,68 @@ func TestSender_FailureClosesTransport(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+// heldFrameWriter hands the frames of each WriteFrames call to frames as given,
+// without copying, and blocks the call until Close.
+type heldFrameWriter struct {
+	frames    chan [][]byte
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func newHeldFrameWriter() *heldFrameWriter {
+	return &heldFrameWriter{frames: make(chan [][]byte, 1), closed: make(chan struct{})}
+}
+
+func (w *heldFrameWriter) WriteFrames(frames [][]byte) error {
+	w.frames <- frames
+	<-w.closed
+	return io.ErrClosedPipe
+}
+
+func (w *heldFrameWriter) Close() error {
+	w.closeOnce.Do(func() { close(w.closed) })
+	return nil
+}
+
+// Encryption works in place, so a frame handed to WriteFrames lives in its
+// task's pooled buffer: the sender must not return that buffer to the pool,
+// where the next Send would overwrite it, until the write has returned.
+func TestSender_KeepsBuffersUntilWriteReturns(t *testing.T) {
+	// With one P a buffer put back early is the one the next Send gets.
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	writer := newHeldFrameWriter()
+	sender := NewSender(writer, &plaintextCrypto{}, settings.DefaultEthernetMTU)
+	payloads := [][]byte{[]byte("first"), []byte("second"), []byte("third")}
+	for _, payload := range payloads {
+		if err := sender.Send(payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	go func() { _ = sender.Run() }()
+	t.Cleanup(func() { _ = sender.Close() })
+
+	var frames [][]byte
+	select {
+	case frames = <-writer.frames:
+	case <-time.After(testWaitTimeout):
+		t.Fatal("timed out waiting for the write")
+	}
+	overwrite := bytes.Repeat([]byte("X"), 16)
+	for range 64 {
+		if err := sender.Send(overwrite); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if len(frames) != len(payloads) {
+		t.Fatalf("frames in write = %d, want %d", len(frames), len(payloads))
+	}
+	for i, want := range payloads {
+		if got := frames[i][chacha20.TCPEpochPrefixSize:]; !bytes.Equal(got, want) {
+			t.Fatalf("frame %d = %q while being written, want %q", i, got, want)
+		}
 	}
 }

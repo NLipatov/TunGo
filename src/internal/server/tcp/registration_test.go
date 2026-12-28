@@ -3,6 +3,7 @@ package tcp
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -212,8 +213,8 @@ func (c *tcpRegCaptureConn) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-// The session sender frames packets itself, so it must write to the raw
-// connection: the client has to read each packet as exactly one frame.
+// The session sender writes through the connection's framing adapter: the
+// client has to read each packet as exactly one length-prefixed frame.
 func TestRegisterClient_SenderWritesSingleFramedPackets(t *testing.T) {
 	cf := &tcpRegCryptoFactory{
 		crypto: tcpRegCrypto{},
@@ -243,7 +244,8 @@ func TestRegisterClient_SenderWritesSingleFramedPackets(t *testing.T) {
 		t.Fatal("timed out waiting for the sender to write")
 	}
 	// tcpRegCrypto passes the epoch prefix and payload through unchanged.
-	want := tcptransport.AppendFrame(nil, append(make([]byte, chacha20.TCPEpochPrefixSize), payload...))
+	frame := append(make([]byte, chacha20.TCPEpochPrefixSize), payload...)
+	want := append(binary.BigEndian.AppendUint16(nil, uint16(len(frame))), frame...)
 	if !bytes.Equal(written, want) {
 		t.Fatalf("written = %x, want one frame %x", written, want)
 	}
@@ -254,8 +256,8 @@ type tcpRegWriter struct {
 	closed bool
 }
 
-func (*tcpRegWriter) Write(packet []byte) (int, error) { return len(packet), nil }
-func (w *tcpRegWriter) Close() error                   { w.closed = true; return nil }
+func (*tcpRegWriter) WriteFrames([][]byte) error { return nil }
+func (w *tcpRegWriter) Close() error             { w.closed = true; return nil }
 
 // Registration must not touch the client's active session: only the new
 // session's first authenticated packet replaces it.

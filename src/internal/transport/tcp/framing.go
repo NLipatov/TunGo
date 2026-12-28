@@ -25,6 +25,8 @@ type framedConn struct {
 	bufReader *bufio.Reader
 	// pre-allocated header buffer for reads (to avoid any chance of escape/allocation)
 	readHeaderBuffer [2]byte
+
+	framesBuf []byte
 }
 
 func NewFramedConn(
@@ -48,6 +50,22 @@ func NewFramedConn(
 	}, nil
 }
 
+func (f *framedConn) WriteFrames(frames [][]byte) error {
+	f.writeMu.Lock()
+	defer f.writeMu.Unlock()
+	f.framesBuf = f.framesBuf[:0]
+	for _, frame := range frames {
+		if len(frame) == 0 {
+			return ErrZeroLengthFrame
+		}
+		if len(frame) > f.maxFrameSize {
+			return ErrMaxFrameSizeExceeded
+		}
+		f.framesBuf = f.appendLPFrame(f.framesBuf, frame)
+	}
+	return f.writeFull(f.Conn, f.framesBuf)
+}
+
 // Write writes one u16-BE length-prefixed frame. Returns len(data) on success.
 // Header and payload share one write so message transports do not send the
 // length prefix as a separate message. The frame buffer is reused under writeMu.
@@ -62,7 +80,7 @@ func (f *framedConn) Write(data []byte) (int, error) {
 	f.writeMu.Lock()
 	defer f.writeMu.Unlock()
 
-	frame := AppendFrame(f.writeBuffer[:0], data)
+	frame := f.appendLPFrame(f.writeBuffer[:0], data)
 	if err := f.writeFull(f.Conn, frame); err != nil {
 		return 0, err
 	}
@@ -107,8 +125,13 @@ func (f *framedConn) Read(buffer []byte) (int, error) {
 	return length, nil
 }
 
-// AppendFrame appends data to dst as one u16-BE length-prefixed frame.
-func AppendFrame(dst, data []byte) []byte {
-	dst = binary.BigEndian.AppendUint16(dst, uint16(len(data)))
-	return append(dst, data...)
+// appendLPFrame appends a length-prefixed (LP) frame.
+// len(payload) must not exceed math.MaxUint16.
+// LP-frame wire:
+//
+//	| 2B | LP Bytes |
+//	| LP | Payload  |
+func (f *framedConn) appendLPFrame(buf, payload []byte) []byte {
+	buf = binary.BigEndian.AppendUint16(buf, uint16(len(payload)))
+	return append(buf, payload...)
 }
