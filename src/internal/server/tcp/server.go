@@ -17,7 +17,6 @@ import (
 	"tungo/internal/server/session"
 	"tungo/internal/transport/fragment"
 	tcptransport "tungo/internal/transport/tcp"
-	transport "tungo/internal/transport/tcp"
 )
 
 // Server moves packets between a TUN device and TCP-style client transports.
@@ -111,13 +110,16 @@ func (s *Server) runTransport() error {
 func (s *Server) serveClient(conn net.Conn) {
 	peer, sender, transport, err := s.registrar.registerClient(s.ctx, conn)
 	if err != nil {
-		slog.Warn("failed to register client", "err", err)
+		slog.Warn("failed to register client", "external_addr", conn.RemoteAddr().String(), "err", err)
 		return
 	}
-	defer func() {
+	stop := context.AfterFunc(s.ctx, func() {
 		s.peers.Delete(peer)
-		_ = transport.Close()
-		slog.Info("client disconnected", "peer", peer.ExternalAddrPort())
+	})
+	defer func() {
+		stop()
+		s.peers.Delete(peer)
+		slog.Info("client disconnected", "peer", peer)
 	}()
 	buffer := make([]byte, tcptransport.FrameBudget(s.mtu))
 	for {
@@ -127,16 +129,17 @@ func (s *Server) serveClient(conn net.Conn) {
 		n, err := transport.Read(buffer)
 		if err != nil {
 			if !errors.Is(err, io.EOF) {
-				slog.Warn("failed to read from client", "err", err)
+				slog.Warn("failed to read from client", "err", err, "peer", peer)
 			}
 			return
 		}
 		err = s.handleFrame(peer, sender, buffer[:n])
-		if errors.Is(err, session.ErrPeerClosed) {
+		if errors.Is(err, session.ErrPeerClosed) ||
+			errors.Is(err, tcptransport.ErrSenderClosed) {
 			return
 		}
 		if err != nil {
-			slog.Warn("failed to handle client frame", "err", err)
+			slog.Warn("failed to handle client frame", "err", err, "peer", peer)
 			return
 		}
 	}
@@ -144,7 +147,7 @@ func (s *Server) serveClient(conn net.Conn) {
 
 func (s *Server) handleFrame(
 	peer *session.Peer,
-	sender *peerSender,
+	sender *tcptransport.Sender,
 	frame []byte,
 ) error {
 	if len(frame) < chacha20.TCPOverhead ||
@@ -201,11 +204,11 @@ func (s *Server) runTun() error {
 		err = peer.Send(buffer[:n])
 		switch {
 		case err == nil:
-		case errors.Is(err, session.ErrPeerClosed):
-		case errors.Is(err, session.ErrTransportWrite), errors.Is(err, errSendQueueFull):
-			slog.Debug("failed to send packet to peer", "peer", peer.ExternalAddrPort(), "err", err)
+		case errors.Is(err, tcptransport.ErrSenderClosed), errors.Is(err, session.ErrPeerClosed):
+		case errors.Is(err, tcptransport.ErrWriteFailed), errors.Is(err, tcptransport.ErrSendQueueFull):
+			slog.Debug("failed to send packet to peer", "peer", peer, "err", err)
 		default:
-			slog.Warn("dropping peer after send failure", "peer", peer.ExternalAddrPort(), "err", err)
+			slog.Warn("dropping peer after send failure", "peer", peer, "err", err)
 			s.peers.Delete(peer)
 		}
 	}
@@ -213,7 +216,7 @@ func (s *Server) runTun() error {
 
 func (s *Server) handleService(
 	peer *session.Peer,
-	sender *peerSender,
+	sender *tcptransport.Sender,
 	carrierEpoch uint16,
 	plaintext, frame []byte,
 ) (bool, error) {
@@ -226,7 +229,7 @@ func (s *Server) handleService(
 	}
 	if rekeyed {
 		if kind, _, ok := servicepacket.Parse(response); ok && kind == servicepacket.RekeyAckV3 {
-			budget := transport.ServicePacketBudget(s.mtu)
+			budget := tcptransport.ServicePacketBudget(s.mtu)
 			fragments, err := fragment.Split(response, budget)
 			if err != nil {
 				return true, err
@@ -267,7 +270,7 @@ func (s *Server) handleService(
 }
 
 func (s *Server) sendControl(
-	sender *peerSender,
+	sender *tcptransport.Sender,
 	t servicepacket.HeaderType,
 	body, frame []byte, after func(),
 ) error {

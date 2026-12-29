@@ -1,6 +1,7 @@
 package session
 
 import (
+	"log/slog"
 	"net/netip"
 	"sync"
 	"sync/atomic"
@@ -230,4 +231,16 @@ func (p *Peer) AssembleFragment(fragment []byte) ([]byte, bool, error) {
 
 func (p *Peer) IsPromoted() bool {
 	return p.isPromoted.Load()
+}
+
+func (p *Peer) LogValue() slog.Value {
+	ext := p.ExternalAddrPort()
+	return slog.GroupValue(
+		slog.Any("external_addr", UnmapAddrPort(ext)),
+		slog.Any("internal_ip", p.InternalAddr().Unmap()),
+	)
+}
+
+func UnmapAddrPort(ap netip.AddrPort) netip.AddrPort {
+	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
 }

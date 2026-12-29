@@ -16,7 +16,7 @@ import (
 	"tungo/internal/protocol/rekey"
 	"tungo/internal/server/session"
 	"tungo/internal/transport/fragment"
-	transport "tungo/internal/transport/tcp"
+	tcptransport "tungo/internal/transport/tcp"
 )
 
 type responder interface {
@@ -71,8 +71,8 @@ func newRegistrar(
 // creates a Peer, adds it to the repository, and returns it alongside
 // the framing transport. The caller is responsible for driving the
 // packet loop using the returned peer and transport.
-func (r *registrar) registerClient(ctx context.Context, conn net.Conn) (*session.Peer, *peerSender, io.ReadCloser, error) {
-	slog.Info("TCP client connected", "remote_addr", conn.RemoteAddr())
+func (r *registrar) registerClient(ctx context.Context, conn net.Conn) (*session.Peer, *tcptransport.Sender, io.ReadCloser, error) {
+	slog.Info("TCP client connected", "external_addr", conn.RemoteAddr().String())
 
 	// Extract remote address early — needed for cookie IP binding during
 	// the handshake (DoS protection) and later for session tracking.
@@ -82,14 +82,7 @@ func (r *registrar) registerClient(ctx context.Context, conn net.Conn) (*session
 		_ = conn.Close()
 		return nil, nil, nil, fmt.Errorf("invalid remote address type: %T", addr)
 	}
-
-	// Enable OS-level TCP keepalive for dead connection detection.
-	if tcp, ok := conn.(*net.TCPConn); ok {
-		_ = tcp.SetKeepAlive(true)
-		_ = tcp.SetKeepAlivePeriod(settings.ServerIdleTimeout)
-	}
-	deadlineConn := transport.WithReadDeadline(conn, settings.ServerIdleTimeout)
-	framedConn, err := transport.NewFramedConn(deadlineConn, transport.FrameBudget(r.mtu))
+	framedConn, err := tcptransport.NewFramedConn(conn, tcptransport.FrameBudget(r.mtu))
 	if err != nil {
 		_ = conn.Close() // Prevent socket leak on framing adapter failure
 		return nil, nil, nil, err
@@ -114,7 +107,6 @@ func (r *registrar) registerClient(ctx context.Context, conn net.Conn) (*session
 		_ = framedConn.Close()
 		return nil, nil, nil, fmt.Errorf("client %s IP allocation failed: %w", conn.RemoteAddr(), allocErr)
 	}
-	slog.Info("TCP client registered", "remote_addr", conn.RemoteAddr(), "internal_ip", internalIP)
 
 	cryptoSession, epochController, err := r.newCrypto(h, true)
 	if err != nil {
@@ -138,11 +130,12 @@ func (r *registrar) registerClient(ctx context.Context, conn net.Conn) (*session
 		}
 	}
 
-	sender := newPeerSender(deadlineConn, cryptoSession, r.mtu)
-	go sender.processSendQueue()
+	sender := tcptransport.NewSender(framedConn, cryptoSession, r.mtu)
+	go sender.Run()
 	peer := session.NewPeerWithAuth(
 		cryptoSession, rekeyCoordinator, internalIP, tcpAddr.AddrPort(), clientPubKey, allowedIPs, sender,
 	)
 	r.sessionRepo.Stage(peer)
+	slog.Info("TCP client registered", "peer", peer)
 	return peer, sender, framedConn, nil
 }

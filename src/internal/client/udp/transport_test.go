@@ -14,7 +14,6 @@ import (
 	"tungo/internal/client/control"
 	"tungo/internal/transport/fragment"
 
-	"tungo/internal/client/packetsender"
 	"tungo/internal/config/settings"
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/chacha20/rekey"
@@ -71,11 +70,10 @@ func newTestTransportHandlerWith(
 	reader io.Reader,
 	writer io.Writer,
 	crypto chacha20.Crypto,
-	egress sender,
 	rekey rekeySession,
 	mtu int,
 ) *transportHandler {
-	return newActivityTestTransportHandler(ctx, reader, writer, crypto, egress, rekey, mtu, &activityCounter{})
+	return newActivityTestTransportHandler(ctx, reader, writer, crypto, rekey, mtu, &activityCounter{})
 }
 
 func newActivityTestTransportHandler(
@@ -83,12 +81,11 @@ func newActivityTestTransportHandler(
 	reader io.Reader,
 	writer io.Writer,
 	crypto chacha20.Crypto,
-	egress sender,
 	rekey rekeySession,
 	mtu int,
 	activity activityTracker,
 ) *transportHandler {
-	return newTransportHandler(ctx, reader, writer, crypto, egress, rekey, control.NewHandler(&fragment.Assembler{}, rekey), mtu, activity)
+	return newTransportHandler(ctx, reader, writer, crypto, rekey, control.NewHandler(&fragment.Assembler{}, rekey), mtu, activity)
 }
 
 // activityCounter counts packets the transport reports as peer activity.
@@ -123,19 +120,10 @@ func newTestTransportHandler(
 	crypto chacha20.Crypto,
 	epoch testEpochController,
 	ack testRekeyAckHandler,
-	egress sender,
 ) *transportHandler {
-	if egress == nil {
-		egress = discardEgress{}
-	}
 	// The rekey session is a required dependency; the fake ignores whatever a test leaves unset.
-	return newTestTransportHandlerWith(ctx, reader, writer, crypto, egress, testTransportRekey{epoch: epoch, ack: ack}, settings.DefaultMTU)
+	return newTestTransportHandlerWith(ctx, reader, writer, crypto, testTransportRekey{epoch: epoch, ack: ack}, settings.DefaultMTU)
 }
-
-// discardEgress is a sender for tests that do not inspect outgoing packets.
-type discardEgress struct{}
-
-func (discardEgress) Send([]byte) error { return nil }
 
 // thTestCrypto implements chacha20.Crypto for testing TransportHandler
 // Only Decrypt is used in tests.
@@ -241,7 +229,7 @@ func TestHandleTransport_ImmediateCancel(t *testing.T) {
 	}}
 	w := &thTestWriter{}
 	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
-	h := newTestTransportHandler(ctx, r, w, &thTestCrypto{}, ctrl, nil, nil)
+	h := newTestTransportHandler(ctx, r, w, &thTestCrypto{}, ctrl, nil)
 	if err := h.HandleTransport(); err != nil {
 		t.Errorf("expected nil on immediate cancel, got %v", err)
 	}
@@ -254,7 +242,7 @@ func TestHandleTransport_ReadErrorOther(t *testing.T) {
 	}}
 	w := &thTestWriter{}
 	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
-	h := newTestTransportHandler(context.Background(), r, w, &thTestCrypto{}, ctrl, nil, nil)
+	h := newTestTransportHandler(context.Background(), r, w, &thTestCrypto{}, ctrl, nil)
 	exp := fmt.Sprintf("could not read a packet from adapter: %v", errRead)
 	if err := h.HandleTransport(); err == nil || err.Error() != exp {
 		t.Errorf("expected %q, got %v", exp, err)
@@ -275,7 +263,7 @@ func TestHandleTransport_DecryptNonUniqueNonceSkip(t *testing.T) {
 	w := &thTestWriter{}
 	crypto := &thTestCrypto{err: udpcrypto.ErrNonUniqueNonce}
 	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
-	h := newTestTransportHandler(ctx, r, w, crypto, ctrl, nil, nil)
+	h := newTestTransportHandler(ctx, r, w, crypto, ctrl, nil)
 
 	done := make(chan error)
 	go func() { done <- h.HandleTransport() }()
@@ -298,7 +286,7 @@ func TestHandleTransport_DecryptErrorDropped(t *testing.T) {
 	w := &thTestWriter{}
 	crypto := &thTestCrypto{err: errDec}
 	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
-	h := newTestTransportHandler(context.Background(), r, w, crypto, ctrl, nil, nil)
+	h := newTestTransportHandler(context.Background(), r, w, crypto, ctrl, nil)
 	// Should exit with read error (EOF), not decrypt error
 	err := h.HandleTransport()
 	if err == nil || !strings.Contains(err.Error(), "EOF") {
@@ -315,7 +303,7 @@ func TestHandleTransport_WriteError(t *testing.T) {
 	w := &thTestWriter{err: errWrite}
 	crypto := &thTestCrypto{output: d[1:]} // decrypted payload
 	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
-	h := newTestTransportHandler(context.Background(), r, w, crypto, ctrl, nil, nil)
+	h := newTestTransportHandler(context.Background(), r, w, crypto, ctrl, nil)
 	exp := fmt.Sprintf("failed to write to TUN: %v", errWrite)
 	if err := h.HandleTransport(); err == nil || err.Error() != exp {
 		t.Errorf("expected %q, got %v", exp, err)
@@ -335,7 +323,7 @@ func TestHandleTransport_SuccessThenCancel(t *testing.T) {
 	w := &thTestWriter{}
 	crypto := &thTestCrypto{output: decrypted}
 	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
-	h := newTestTransportHandler(ctx, r, w, crypto, ctrl, nil, nil)
+	h := newTestTransportHandler(ctx, r, w, crypto, ctrl, nil)
 
 	done := make(chan error)
 	go func() { done <- h.HandleTransport() }()
@@ -370,7 +358,7 @@ func TestHandleTransport_RekeyAckAfterDoubleInit_CompletesOriginalHandshake(t *t
 	crypto := &tunhandlerTestRakeCrypto{} // passthrough
 	initiator := &fakeRekeyInitiator{}
 	coordinator := tunnelrekey.NewClientRekeyCoordinator(ctrl, 5*time.Millisecond, time.Now(), initiator)
-	tunHandler := newTunHandler(ctx, reader, packetsender.New(writer, crypto), coordinator, nil, settings.DefaultMTU)
+	tunHandler := newTunHandler(ctx, reader, newSender(writer, crypto), coordinator, nil, settings.DefaultMTU)
 
 	doneTun := make(chan struct{})
 	go func() {
@@ -400,7 +388,7 @@ func TestHandleTransport_RekeyAckAfterDoubleInit_CompletesOriginalHandshake(t *t
 		func(p []byte) (int, error) { copy(p, cipherAck); return len(cipherAck), nil },
 		func(p []byte) (int, error) { <-transportCtx.Done(); return 0, errors.New("stop") },
 	}}
-	h := newTestTransportHandler(transportCtx, r, &thTestWriter{}, &thAckCrypto{}, ctrl, coordinator, nil)
+	h := newTestTransportHandler(transportCtx, r, &thTestWriter{}, &thAckCrypto{}, ctrl, coordinator)
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- h.HandleTransport() }()
@@ -437,7 +425,6 @@ func TestHandleDatagram_RejectsStaleRekeyAckAcrossTransactions(t *testing.T) {
 		&thAckCrypto{},
 		controller,
 		coordinator,
-		nil,
 	)
 
 	if _, ok, err := coordinator.MaybeBuildRekeyInit(
@@ -484,8 +471,7 @@ func TestHandleDatagram_AuthenticatedPacketMarksActivity(t *testing.T) {
 	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
 	activity := &activityCounter{}
 	h := newActivityTestTransportHandler(
-		context.Background(), &thTestReader{}, &thTestWriter{}, &thTestCrypto{output: []byte{100}},
-		discardEgress{}, testTransportRekey{epoch: ctrl}, settings.DefaultMTU, activity,
+		context.Background(), &thTestReader{}, &thTestWriter{}, &thTestCrypto{output: []byte{100}}, testTransportRekey{epoch: ctrl}, settings.DefaultMTU, activity,
 	)
 
 	if _, err := h.handleDatagram([]byte{0, 42}); err != nil {
@@ -501,8 +487,7 @@ func TestHandleDatagram_AuthenticatedPacketMarksActivity(t *testing.T) {
 func TestHandleDatagram_DecryptErrorDoesNotMarkActivity(t *testing.T) {
 	activity := &activityCounter{}
 	h := newActivityTestTransportHandler(
-		context.Background(), nil, nil, &thTestCrypto{err: errors.New("decrypt failed")},
-		discardEgress{}, testTransportRekey{}, settings.DefaultMTU, activity,
+		context.Background(), nil, nil, &thTestCrypto{err: errors.New("decrypt failed")}, testTransportRekey{}, settings.DefaultMTU, activity,
 	)
 
 	if _, err := h.handleDatagram([]byte{0, 42}); err != nil {
@@ -525,7 +510,7 @@ func TestHandleTransport_ShortPacket_SkippedAfterServiceCheck(t *testing.T) {
 	w := &thTestWriter{}
 	crypto := &thTestCrypto{output: []byte{42}} // should not be reached
 	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
-	h := newTestTransportHandler(ctx, r, w, crypto, ctrl, nil, nil)
+	h := newTestTransportHandler(ctx, r, w, crypto, ctrl, nil)
 
 	done := make(chan error)
 	go func() { done <- h.HandleTransport() }()
@@ -554,7 +539,7 @@ func TestHandleTransport_EpochExhausted_ReturnsError(t *testing.T) {
 	}}
 	w := &thTestWriter{}
 	crypto := &thAckCrypto{}
-	h := newTestTransportHandler(context.Background(), r, w, crypto, ctrl, coordinator, nil)
+	h := newTestTransportHandler(context.Background(), r, w, crypto, ctrl, coordinator)
 
 	err := h.HandleTransport()
 	if err == nil {
@@ -581,7 +566,7 @@ func TestHandleTransport_DecryptErrorAfterCancel(t *testing.T) {
 	w := &thTestWriter{}
 	crypto := &thTestCrypto{err: errDec}
 	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
-	h := newTestTransportHandler(ctx, r, w, crypto, ctrl, nil, nil)
+	h := newTestTransportHandler(ctx, r, w, crypto, ctrl, nil)
 
 	err := h.HandleTransport()
 	if err != nil {
@@ -606,7 +591,7 @@ func TestHandleTransport_ShortRekeyAck_IgnoredAndContinues(t *testing.T) {
 	w := &thTestWriter{}
 	ctrl := rekey.NewStateMachine(dummyEpochManager{}, make([]byte, 32), make([]byte, 32))
 	coordinator := newTestRekeyCoordinator(ctrl)
-	h := newTestTransportHandler(ctx, r, w, &thAckCrypto{}, ctrl, coordinator, nil)
+	h := newTestTransportHandler(ctx, r, w, &thAckCrypto{}, ctrl, coordinator)
 
 	done := make(chan error)
 	go func() { done <- h.HandleTransport() }()
@@ -620,7 +605,7 @@ func TestHandleTransport_ShortRekeyAck_IgnoredAndContinues(t *testing.T) {
 }
 
 func TestHandleDatagram_TooShortPacket_Ignored(t *testing.T) {
-	h := newTestTransportHandler(context.Background(), &thTestReader{}, &thTestWriter{}, &thTestCrypto{}, nil, nil, nil)
+	h := newTestTransportHandler(context.Background(), &thTestReader{}, &thTestWriter{}, &thTestCrypto{}, nil, nil)
 	n, err := h.handleDatagram([]byte{0x01})
 	if err != nil {
 		t.Fatalf("expected nil error, got %v", err)
@@ -634,7 +619,7 @@ func TestHandleDatagram_WriteErrorAfterCancel_IsSuppressed(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	h := newTestTransportHandler(ctx, &thTestReader{}, &thTestWriter{err: errors.New("write fail")}, &thTestCrypto{output: []byte{1, 2}}, nil, nil, nil)
+	h := newTestTransportHandler(ctx, &thTestReader{}, &thTestWriter{err: errors.New("write fail")}, &thTestCrypto{output: []byte{1, 2}}, nil, nil)
 	n, err := h.handleDatagram([]byte{0x00, 0x01})
 	if err != nil {
 		t.Fatalf("expected nil error after cancel, got %v", err)
@@ -657,7 +642,7 @@ func TestHandleTransport_NilRekeyController(t *testing.T) {
 	}}
 	w := &thTestWriter{}
 	crypto := &thTestCrypto{output: decrypted}
-	h := newTestTransportHandler(ctx, r, w, crypto, nil, nil, nil)
+	h := newTestTransportHandler(ctx, r, w, crypto, nil, nil)
 
 	done := make(chan error)
 	go func() { done <- h.HandleTransport() }()
@@ -687,7 +672,7 @@ func TestHandleTransport_EncryptedPong_ConsumedSilently(t *testing.T) {
 	w := &thTestWriter{}
 	crypto := &thTestCrypto{output: pongSP}
 	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
-	h := newTestTransportHandler(ctx, r, w, crypto, ctrl, nil, nil)
+	h := newTestTransportHandler(ctx, r, w, crypto, ctrl, nil)
 
 	done := make(chan error)
 	go func() { done <- h.HandleTransport() }()
@@ -717,7 +702,7 @@ func TestHandleTransport_WriteErrorAfterCancel(t *testing.T) {
 	crypto := &thTestCrypto{output: decrypted}
 	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
 
-	h := newTestTransportHandler(ctx, r, w, crypto, ctrl, nil, nil)
+	h := newTestTransportHandler(ctx, r, w, crypto, ctrl, nil)
 	// Force context done before write error check.
 	cancel()
 

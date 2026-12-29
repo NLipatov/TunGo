@@ -422,7 +422,7 @@ func TestDialTCP_Success(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	adapter, err := dialTCP(ctx, ap.String(), settings.DefaultEthernetMTU)
+	adapter, err := dialTCP(ctx, ap.String())
 	if err != nil {
 		t.Fatalf("dialTCP failed: %v", err)
 	}
@@ -443,7 +443,7 @@ func TestDialTCP_Refused(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 
-	adapter, err := dialTCP(ctx, ap.String(), settings.DefaultEthernetMTU)
+	adapter, err := dialTCP(ctx, ap.String())
 	if err == nil {
 		_ = adapter.Close()
 		t.Fatalf("expected error dialing to closed port")
@@ -633,9 +633,9 @@ func (t *cfBlockingTransport) Close() error {
 func TestHandshake_ConfigurationErrorClosesAdapter(t *testing.T) {
 	client := newTestClient(t)
 	tr := &cfUnitTransport{}
-	conn, crypto, rekey, err := client.handshake(t.Context(), tr, testFragmentBudget, settings.TCP)
-	if err == nil || conn != nil || crypto != nil || rekey != nil {
-		t.Fatalf("handshake with no configuration: conn=%v crypto=%v rekey=%v err=%v", conn, crypto, rekey, err)
+	crypto, rekey, err := client.handshake(t.Context(), tr, testFragmentBudget, settings.TCP)
+	if err == nil || crypto != nil || rekey != nil {
+		t.Fatalf("handshake with no configuration: crypto=%v rekey=%v err=%v", crypto, rekey, err)
 	}
 	if !tr.closed {
 		t.Fatal("configuration error did not close the adapter")
@@ -647,7 +647,7 @@ func TestHandshake_HandshakeError_ClosesAdapter(t *testing.T) {
 	client := connectionTestClient(t, configuration)
 	tr := &cfUnitTransport{readErr: io.ErrUnexpectedEOF}
 
-	_, _, _, err := client.handshake(
+	_, _, err := client.handshake(
 		context.Background(),
 		tr,
 		testFragmentBudget,
@@ -669,7 +669,7 @@ func TestHandshake_CancelClosesAdapter(t *testing.T) {
 
 	errCh := make(chan error, 1)
 	go func() {
-		_, _, _, err := client.handshake(ctx, transport, testFragmentBudget, settings.TCP)
+		_, _, err := client.handshake(ctx, transport, testFragmentBudget, settings.TCP)
 		errCh <- err
 	}()
 
@@ -703,7 +703,7 @@ func TestDialErrorBranches(t *testing.T) {
 	defer cancel()
 
 	t.Run("dialTCP error", func(t *testing.T) {
-		_, err := dialTCP(ctx, "127.0.0.1:1", settings.DefaultEthernetMTU)
+		_, err := dialTCP(ctx, "127.0.0.1:1")
 		if err == nil {
 			t.Fatal("expected dialTCP error")
 		}
@@ -751,7 +751,7 @@ func TestHandshake_Success(t *testing.T) {
 		serverErrCh <- serr
 	}()
 
-	adapter, crypto, coordinator, err := client.handshake(
+	crypto, coordinator, err := client.handshake(
 		context.Background(),
 		clientAdapter,
 		testFragmentBudget,
@@ -760,8 +760,8 @@ func TestHandshake_Success(t *testing.T) {
 	if err != nil {
 		t.Fatalf("establishSecuredConnection failed: %v", err)
 	}
-	if adapter == nil || crypto == nil || coordinator == nil {
-		t.Fatal("expected non-nil adapter, crypto, and rekey coordinator")
+	if crypto == nil || coordinator == nil {
+		t.Fatal("expected non-nil crypto and rekey coordinator")
 	}
 	if serr := <-serverErrCh; serr != nil {
 		t.Fatalf("server handshake failed: %v", serr)
@@ -857,7 +857,8 @@ func connectionTestDNS(t *testing.T, addresses ...string) func() []dnsmessage.Ty
 
 func TestConnect_ConfigurationError(t *testing.T) {
 	client := newTestClient(t)
-	conn, crypto, rekey, err := client.connect(t.Context())
+	session, err := client.connect(t.Context())
+	conn, crypto, rekey := sessionConn(session), session.crypto, session.rekey
 	if err == nil || conn != nil || crypto != nil || rekey != nil {
 		t.Fatalf("connect with no configuration: conn=%v crypto=%v rekey=%v err=%v", conn, crypto, rekey, err)
 	}
@@ -877,7 +878,8 @@ func TestConnect_DialErrorsPreserveCause(t *testing.T) {
 			client := connectionTestClient(t, testConfigurationWithSettings(s))
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
-			conn, crypto, rekey, err := client.connect(ctx)
+			session, err := client.connect(ctx)
+			conn, crypto, rekey := sessionConn(session), session.crypto, session.rekey
 			var dialErr *net.OpError
 			if !errors.As(err, &dialErr) || dialErr.Op != "dial" {
 				t.Fatalf("connect error = %v, want underlying dial error", err)
@@ -934,7 +936,8 @@ func TestConnect_AddressPriority(t *testing.T) {
 				client := connectionTestClient(t, configuration)
 				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 				defer cancel()
-				conn, crypto, rekey, err := client.connect(ctx)
+				session, err := client.connect(ctx)
+				conn, crypto, rekey := sessionConn(session), session.crypto, session.rekey
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -993,7 +996,8 @@ func TestConnect_TriesAllDomainAddresses(t *testing.T) {
 			if !slices.Equal(resolved, want) {
 				t.Fatalf("DNS candidates = %v, want unreachable address before listener: %v", resolved, want)
 			}
-			conn, _, _, err := client.connect(ctx)
+			session, err := client.connect(ctx)
+			conn := sessionConn(session)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1050,7 +1054,8 @@ func TestConnect_HandshakeFailureFallsBack(t *testing.T) {
 				// Both attempts must finish before the old five-second timeout floor.
 				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 				defer cancel()
-				conn, _, _, err := client.connect(ctx)
+				session, err := client.connect(ctx)
+				conn := sessionConn(session)
 				if err != nil {
 					t.Fatalf("fallback after %s: %v", failure, err)
 				}
@@ -1101,7 +1106,8 @@ func TestConnect_CancellationDuringHandshake(t *testing.T) {
 			var connectErr error
 			go func() {
 				defer close(done)
-				conn, crypto, rekey, err := client.connect(ctx)
+				session, err := client.connect(ctx)
+				conn, crypto, rekey := sessionConn(session), session.crypto, session.rekey
 				connectErr = err
 				if conn != nil || crypto != nil || rekey != nil {
 					t.Error("canceled connect returned session state")
@@ -1148,7 +1154,8 @@ func TestConnect_DNSFailureStillTriesExplicitAddress(t *testing.T) {
 			client := connectionTestClient(t, configuration)
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
-			conn, crypto, rekey, err := client.connect(ctx)
+			session, err := client.connect(ctx)
+			conn, crypto, rekey := sessionConn(session), session.crypto, session.rekey
 			select {
 			case <-started:
 			default:
@@ -1195,7 +1202,9 @@ func TestConnect_UDPSessionDatagramsAreNotFragmented(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
-	conn, _, _, err := client.connect(ctx)
+	session, err := client.connect(ctx)
+
+	conn := sessionConn(session)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1230,7 +1239,8 @@ func TestConnect_DNSFailureWithoutFallback(t *testing.T) {
 			if err == nil || len(addresses) != 0 {
 				t.Fatalf("resolveServerAddresses = %v, %v; want no addresses and an error", addresses, err)
 			}
-			conn, crypto, rekey, err := client.connect(ctx)
+			session, err := client.connect(ctx)
+			conn, crypto, rekey := sessionConn(session), session.crypto, session.rekey
 			if conn != nil {
 				defer func() { _ = conn.Close() }()
 			}
@@ -1275,7 +1285,8 @@ func TestConnect_ContextEndsDuringDNS(t *testing.T) {
 				var connectErr error
 				go func() {
 					defer close(done)
-					conn, crypto, rekey, err := client.connect(ctx)
+					session, err := client.connect(ctx)
+					conn, crypto, rekey := sessionConn(session), session.crypto, session.rekey
 					connectErr = err
 					if conn != nil || crypto != nil || rekey != nil {
 						t.Error("interrupted DNS lookup returned session state")
@@ -1318,5 +1329,68 @@ func TestCloneDefaultTransport_WhenGlobalDefaultIsCustomRoundTripper(t *testing.
 	tr := cloneDefaultTransport()
 	if tr == nil {
 		t.Fatal("expected non-nil transport clone")
+	}
+}
+
+// sessionConn returns the transport connect chose, or nil if it chose none.
+func sessionConn(session connection) net.Conn {
+	if session.tcpConn != nil {
+		return session.tcpConn
+	}
+	if session.udpConn != nil {
+		return session.udpConn
+	}
+	return nil
+}
+
+func TestConnection_RemoteAddrAndCloseUseActiveTransport(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+	rawTCP, err := net.Dial("tcp4", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	framed, err := transport.NewFramedConn(rawTCP, transport.FrameBudget(settings.DefaultEthernetMTU))
+	if err != nil {
+		t.Fatal(err)
+	}
+	udpConn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 9})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tt := range []struct {
+		name string
+		conn connection
+		want netip.Addr
+	}{
+		{name: "TCP", conn: connection{tcpConn: framed}, want: netip.MustParseAddr("127.0.0.1")},
+		{name: "UDP", conn: connection{udpConn: udpConn}, want: netip.MustParseAddr("127.0.0.2")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := tt.conn.RemoteAddr()
+			if err != nil || got != tt.want {
+				t.Fatalf("RemoteAddr = %v, %v; want %v", got, err, tt.want)
+			}
+			if err := tt.conn.Close(); err != nil {
+				t.Fatalf("Close = %v", err)
+			}
+			if _, err := sessionConn(tt.conn).Write([]byte("x")); err == nil {
+				t.Fatal("transport still writable after Close")
+			}
+		})
+	}
+}
+
+func TestConnection_WithoutTransportFails(t *testing.T) {
+	var conn connection
+	if _, err := conn.RemoteAddr(); err == nil {
+		t.Fatal("RemoteAddr without a transport returned nil error")
+	}
+	if err := conn.Close(); err == nil {
+		t.Fatal("Close without a transport returned nil error")
 	}
 }

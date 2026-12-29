@@ -172,7 +172,7 @@ func (s *Server) newTCPTunnel(
 	tun io.ReadWriter,
 	workerSettings settings.Settings,
 ) (protocolTunnel, error) {
-	sessionManager := session.NewRepository()
+	repo := session.NewRepository()
 
 	addrPort, addrPortErr := s.addrPortToListen(workerSettings.Server, workerSettings.Port)
 	if addrPortErr != nil {
@@ -183,12 +183,9 @@ func (s *Server) newTCPTunnel(
 	if err != nil {
 		return nil, fmt.Errorf("failed to listen TCP: %w", err)
 	}
-	slog.Info("server listening", "protocol", workerSettings.Protocol, "address", listener.Addr())
-
-	s.register(sessionManager)
 
 	server := tcp.New(
-		ctx, tun, listener, sessionManager,
+		ctx, tun, listener, repo,
 		noise.NewResponder(
 			s.configuration.MLKEMPublicKey,
 			s.configuration.MLKEMPrivateKey,
@@ -204,6 +201,9 @@ func (s *Server) newTCPTunnel(
 		workerSettings.IPv4Subnet, workerSettings.IPv6Subnet,
 		workerSettings.MTU,
 	)
+	s.register(repo)
+	go repo.ReapIdlePeersLoop(ctx)
+	slog.Info("server listening", "protocol", workerSettings.Protocol, "address", listener.Addr())
 	return server, nil
 }
 
@@ -212,7 +212,7 @@ func (s *Server) newWSTunnel(
 	tun io.ReadWriter,
 	workerSettings settings.Settings,
 ) (protocolTunnel, error) {
-	sessionManager := session.NewRepository()
+	repo := session.NewRepository()
 
 	addrPort, addrPortErr := s.addrPortToListen(workerSettings.Server, workerSettings.Port)
 	if addrPortErr != nil {
@@ -229,12 +229,9 @@ func (s *Server) newWSTunnel(
 		_ = tcpListener.Close()
 		return nil, fmt.Errorf("failed to listen WebSocket: %w", wsListenerErr)
 	}
-	slog.Info("server listening", "protocol", workerSettings.Protocol, "address", tcpListener.Addr())
-
-	s.register(sessionManager)
 
 	server := tcp.New(
-		ctx, tun, wsListener, sessionManager,
+		ctx, tun, wsListener, repo,
 		noise.NewResponder(
 			s.configuration.MLKEMPublicKey,
 			s.configuration.MLKEMPrivateKey,
@@ -250,6 +247,9 @@ func (s *Server) newWSTunnel(
 		workerSettings.IPv4Subnet, workerSettings.IPv6Subnet,
 		workerSettings.MTU,
 	)
+	s.register(repo)
+	go repo.ReapIdlePeersLoop(ctx)
+	slog.Info("server listening", "protocol", workerSettings.Protocol, "address", tcpListener.Addr())
 	return server, nil
 }
 
@@ -258,7 +258,7 @@ func (s *Server) newUDPTunnel(
 	tun io.ReadWriter,
 	workerSettings settings.Settings,
 ) (protocolTunnel, error) {
-	sessionManager := session.NewRepository()
+	repo := session.NewRepository()
 
 	addrPort, addrPortErr := s.addrPortToListen(workerSettings.Server, workerSettings.Port)
 	if addrPortErr != nil {
@@ -270,7 +270,7 @@ func (s *Server) newUDPTunnel(
 		return nil, fmt.Errorf("failed to listen on port: %s", err)
 	}
 	server, err := udp.New(
-		ctx, tun, conn, sessionManager,
+		ctx, tun, conn, repo,
 		noise.NewResponder(
 			s.configuration.MLKEMPublicKey,
 			s.configuration.MLKEMPrivateKey,
@@ -290,8 +290,9 @@ func (s *Server) newUDPTunnel(
 		_ = conn.Close()
 		return nil, err
 	}
+	s.register(repo)
+	go repo.ReapIdlePeersLoop(ctx)
 	slog.Info("server listening", "protocol", workerSettings.Protocol, "address", conn.LocalAddr())
-	s.register(sessionManager)
 	return server, nil
 }
 

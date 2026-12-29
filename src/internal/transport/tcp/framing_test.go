@@ -292,6 +292,99 @@ func TestWrite_PayloadWriteErrorAfterSomeBytes(t *testing.T) {
 	}
 }
 
+// --- WriteFrames tests ---
+
+func TestWriteFrames_WritesConsecutiveFramesInOneWrite(t *testing.T) {
+	mock := &framedConnMockConn{}
+	conn, err := NewFramedConn(mock, 1500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frames := [][]byte{[]byte("first"), []byte("second"), []byte("third")}
+
+	if err := conn.WriteFrames(frames); err != nil {
+		t.Fatal(err)
+	}
+	var want []byte
+	for _, frame := range frames {
+		want = append(want, mkFrame(frame)...)
+	}
+	if mock.wCalls != 1 {
+		t.Fatalf("writes = %d, want 1", mock.wCalls)
+	}
+	if got := mock.writeBuf.Bytes(); !bytes.Equal(got, want) {
+		t.Fatalf("written mismatch:\nwant=%x\ngot =%x", want, got)
+	}
+}
+
+func TestWriteFrames_CompletesPartialWrites(t *testing.T) {
+	mock := &framedConnMockConn{writeChunks: []int{1, 4, 3}}
+	conn, err := NewFramedConn(mock, 1500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frames := [][]byte{[]byte("first"), []byte("second")}
+
+	if err := conn.WriteFrames(frames); err != nil {
+		t.Fatal(err)
+	}
+	want := append(mkFrame(frames[0]), mkFrame(frames[1])...)
+	if got := mock.writeBuf.Bytes(); !bytes.Equal(got, want) {
+		t.Fatalf("written mismatch:\nwant=%x\ngot =%x", want, got)
+	}
+}
+
+// One invalid frame rejects the whole batch before anything reaches the wire,
+// so the stream never holds part of a batch.
+func TestWriteFrames_RejectsWholeBatch(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		invalid []byte
+		wantErr error
+	}{
+		{name: "zero length", invalid: []byte{}, wantErr: ErrZeroLengthFrame},
+		{name: "over max frame size", invalid: make([]byte, 11), wantErr: ErrMaxFrameSizeExceeded},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := &framedConnMockConn{}
+			conn, err := NewFramedConn(mock, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			err = conn.WriteFrames([][]byte{[]byte("valid"), tt.invalid, []byte("valid")})
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("WriteFrames error = %v, want %v", err, tt.wantErr)
+			}
+			if mock.wCalls != 0 || mock.writeBuf.Len() != 0 {
+				t.Fatalf("rejected batch wrote %d bytes in %d writes", mock.writeBuf.Len(), mock.wCalls)
+			}
+		})
+	}
+}
+
+func TestWriteFrames_DoesNotAllocate(t *testing.T) {
+	conn, err := NewFramedConn(framedConnDiscard{}, 1500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// As many full frames as the sender batches at most.
+	frames := make([][]byte, batchCap/(LengthPrefix+1500))
+	for i := range frames {
+		frames[i] = make([]byte, 1500)
+	}
+
+	allocs := testing.AllocsPerRun(100, func() {
+		err = conn.WriteFrames(frames)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if allocs != 0 {
+		t.Fatalf("WriteFrames allocations=%v, want 0", allocs)
+	}
+}
+
 // --- Read tests ---
 
 func TestRead_Success_WithPartials(t *testing.T) {

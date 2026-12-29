@@ -1,11 +1,11 @@
-package packetsender
+package udp
 
 import (
 	"io"
 	"sync"
 )
 
-type packetSender struct {
+type sender struct {
 	writer io.Writer
 	crypto interface {
 		Encrypt([]byte) ([]byte, error)
@@ -13,13 +13,13 @@ type packetSender struct {
 	mu sync.Mutex
 }
 
-func New(writer io.Writer, crypto interface {
+func newSender(writer io.Writer, crypto interface {
 	Encrypt([]byte) ([]byte, error)
-}) *packetSender {
-	return &packetSender{writer: writer, crypto: crypto}
+}) *sender {
+	return &sender{writer: writer, crypto: crypto}
 }
 
-func (s *packetSender) Send(plaintext []byte) error {
+func (s *sender) Send(plaintext []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 

@@ -19,10 +19,9 @@ type activityTracker interface {
 
 type transportHandler struct {
 	ctx             context.Context
-	reader          io.Reader
-	writer          io.Writer
+	conn            io.Reader
+	tun             io.Writer
 	crypto          chacha20.Crypto
-	egress          sender
 	rekey           rekeySession
 	serviceHandler  serviceHandler
 	mtu             int
@@ -31,10 +30,9 @@ type transportHandler struct {
 
 func newTransportHandler(
 	ctx context.Context,
-	reader io.Reader,
-	writer io.Writer,
+	conn io.Reader,
+	tun io.Writer,
 	crypto chacha20.Crypto,
-	egress sender,
 	rekey rekeySession,
 	serviceHandler serviceHandler,
 	mtu int,
@@ -42,10 +40,9 @@ func newTransportHandler(
 ) *transportHandler {
 	t := &transportHandler{
 		ctx:             ctx,
-		reader:          reader,
-		writer:          writer,
+		conn:            conn,
+		tun:             tun,
 		crypto:          crypto,
-		egress:          egress,
 		rekey:           rekey,
 		serviceHandler:  serviceHandler,
 		mtu:             mtu,
@@ -61,7 +58,7 @@ func (t *transportHandler) HandleTransport() error {
 		case <-t.ctx.Done():
 			return nil
 		default:
-			n, readErr := t.reader.Read(buffer[:])
+			n, readErr := t.conn.Read(buffer[:])
 			if readErr != nil {
 				if t.ctx.Err() != nil {
 					return nil
@@ -88,7 +85,7 @@ func (t *transportHandler) HandleTransport() error {
 				}
 				return err
 			}
-			if _, err := t.writer.Write(plaintext); err != nil {
+			if _, err := t.tun.Write(plaintext); err != nil {
 				slog.Error("failed to write to TUN", "err", err)
 				return err
 			}

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/netip"
 	"sync/atomic"
 	"time"
@@ -17,7 +16,6 @@ import (
 	clientconfig "tungo/internal/config/client"
 	"tungo/internal/config/settings"
 	"tungo/internal/trafficstats"
-	transport "tungo/internal/transport"
 	clienttun "tungo/internal/tun/client"
 )
 
@@ -147,12 +145,12 @@ func (c *Client) runTunnel(
 			c.tunManager = nil
 		}
 	}()
-	conn, crypto, rekey, err := c.connect(ctx)
+	connection, err := c.connect(ctx)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = conn.Close() }()
-	serverAddr, err := transport.NetipAddrFrom(conn.RemoteAddr())
+	defer func() { _ = connection.Close() }()
+	serverAddr, err := connection.RemoteAddr()
 	if err != nil {
 		return err
 	}
@@ -164,18 +162,14 @@ func (c *Client) runTunnel(
 	allowed := allowedSources(activeSettings)
 	defer c.ready.Store(false)
 	probes := resume.Watch(ctx)
-	switch activeSettings.Protocol {
-	case settings.UDP:
-		udpConn, ok := conn.(*net.UDPConn)
-		if !ok {
-			return fmt.Errorf("udp transport must be *net.UDPConn, got %T", conn)
-		}
+	switch {
+	case connection.udpConn != nil:
 		tunnel := udp.New(
 			ctx,
-			udpConn,
+			connection.udpConn,
 			tun,
-			crypto,
-			rekey,
+			connection.crypto,
+			connection.rekey,
 			allowed,
 			activeSettings.MTU,
 			probes,
@@ -184,14 +178,23 @@ func (c *Client) runTunnel(
 		c.sessionReadyAt = time.Now()
 		slog.Info("tunneling traffic via TUN device")
 		return tunnel.Run()
-	case settings.TCP, settings.WS, settings.WSS:
-		tunnel := tcp.New(ctx, conn, tun, crypto, rekey, allowed, activeSettings.MTU, probes)
+	case connection.tcpConn != nil:
+		tunnel := tcp.New(
+			ctx,
+			connection.tcpConn,
+			tun,
+			connection.crypto,
+			connection.rekey,
+			allowed,
+			activeSettings.MTU,
+			probes,
+		)
 		c.ready.Store(true)
 		c.sessionReadyAt = time.Now()
 		slog.Info("tunneling traffic via TUN device")
 		return tunnel.Run()
 	default:
-		return fmt.Errorf("unsupported protocol %q", activeSettings.Protocol)
+		return fmt.Errorf("connect returned invalid transport")
 	}
 }
 

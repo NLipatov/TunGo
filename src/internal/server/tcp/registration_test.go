@@ -1,7 +1,9 @@
 package tcp
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -173,13 +175,89 @@ func TestRegisterClient_Success(t *testing.T) {
 	}
 }
 
+// The idle reaper ends TCP and WS sessions by deleting them from the
+// repository; with no read deadline left, that deletion must close the
+// client's connection.
+func TestRegisterClient_DeletingSessionClosesConn(t *testing.T) {
+	cf := &tcpRegCryptoFactory{
+		crypto: tcpRegCrypto{},
+		ctrl:   rekey.NewStateMachine(tcpRegEpochManager{}, []byte("c2s"), []byte("s2c")),
+	}
+	repo := session.NewRepository()
+	reg := newRegistrar(&tcpRegResponder{clientID: 1}, cf.FromHandshake, repo, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultEthernetMTU)
+	conn := &tcpRegConn{remoteAddr: &net.TCPAddr{IP: net.IPv4(192, 168, 1, 1), Port: 12345}}
+
+	peer, _, _, err := reg.registerClient(context.Background(), conn)
+	if err != nil {
+		t.Fatalf("registerClient error = %v", err)
+	}
+	if conn.closed.Load() {
+		t.Fatal("registration closed the session conn")
+	}
+
+	repo.Delete(peer)
+
+	if !conn.closed.Load() {
+		t.Fatal("deleting the session left its conn open")
+	}
+}
+
+// tcpRegCaptureConn records what the server writes to the client.
+type tcpRegCaptureConn struct {
+	tcpRegConn
+	writes chan []byte
+}
+
+func (c *tcpRegCaptureConn) Write(b []byte) (int, error) {
+	c.writes <- bytes.Clone(b)
+	return len(b), nil
+}
+
+// The session sender writes through the connection's framing adapter: the
+// client has to read each packet as exactly one length-prefixed frame.
+func TestRegisterClient_SenderWritesSingleFramedPackets(t *testing.T) {
+	cf := &tcpRegCryptoFactory{
+		crypto: tcpRegCrypto{},
+		ctrl:   rekey.NewStateMachine(tcpRegEpochManager{}, []byte("c2s"), []byte("s2c")),
+	}
+	repo := session.NewRepository()
+	reg := newRegistrar(&tcpRegResponder{clientID: 1}, cf.FromHandshake, repo, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultEthernetMTU)
+	conn := &tcpRegCaptureConn{
+		tcpRegConn: tcpRegConn{remoteAddr: &net.TCPAddr{IP: net.IPv4(192, 168, 1, 1), Port: 12345}},
+		writes:     make(chan []byte, 1),
+	}
+
+	peer, sender, _, err := reg.registerClient(context.Background(), conn)
+	if err != nil {
+		t.Fatalf("registerClient error = %v", err)
+	}
+	t.Cleanup(func() { repo.Delete(peer) })
+	payload := []byte("packet")
+	if err := sender.Send(payload); err != nil {
+		t.Fatalf("Send error = %v", err)
+	}
+
+	var written []byte
+	select {
+	case written = <-conn.writes:
+	case <-time.After(testWaitTimeout):
+		t.Fatal("timed out waiting for the sender to write")
+	}
+	// tcpRegCrypto passes the epoch prefix and payload through unchanged.
+	frame := append(make([]byte, chacha20.TCPEpochPrefixSize), payload...)
+	want := append(binary.BigEndian.AppendUint16(nil, uint16(len(frame))), frame...)
+	if !bytes.Equal(written, want) {
+		t.Fatalf("written = %x, want one frame %x", written, want)
+	}
+}
+
 // tcpRegWriter tracks Close calls.
 type tcpRegWriter struct {
 	closed bool
 }
 
-func (*tcpRegWriter) Write(packet []byte) (int, error) { return len(packet), nil }
-func (w *tcpRegWriter) Close() error                   { w.closed = true; return nil }
+func (*tcpRegWriter) WriteFrames([][]byte) error { return nil }
+func (w *tcpRegWriter) Close() error             { w.closed = true; return nil }
 
 // Registration must not touch the client's active session: only the new
 // session's first authenticated packet replaces it.
@@ -196,7 +274,7 @@ func TestRegisterClient_KeepsExistingSessionUntilPromoted(t *testing.T) {
 	ip := netip.MustParseAddr("10.0.0.2")
 	oldWriter := &tcpRegWriter{}
 	existingPeer := session.NewPeer(
-		tcpRegCrypto{}, nil, ip, netip.MustParseAddrPort("192.168.1.100:9999"), startPeerSender(t, oldWriter, tcpRegCrypto{}),
+		tcpRegCrypto{}, nil, ip, netip.MustParseAddrPort("192.168.1.100:9999"), startSender(t, oldWriter, tcpRegCrypto{}, settings.DefaultEthernetMTU),
 	)
 	repo.Stage(existingPeer)
 	repo.Promote(existingPeer)

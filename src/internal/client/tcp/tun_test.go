@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"golang.org/x/crypto/chacha20poly1305"
 	"io"
 	"net/netip"
 	"testing"
@@ -14,7 +13,8 @@ import (
 	"tungo/internal/transport/fragment"
 	transport "tungo/internal/transport/tcp"
 
-	"tungo/internal/client/packetsender"
+	"golang.org/x/crypto/chacha20poly1305"
+
 	"tungo/internal/config/settings"
 	"tungo/internal/protocol/chacha20"
 	"tungo/internal/protocol/chacha20/rekey"
@@ -116,8 +116,37 @@ func rdr(seq ...struct {
 	return &TunHandlerMockReader{seq: seq}
 }
 
-func mockEgress(w io.Writer, c chacha20.Crypto) sender {
-	return packetsender.New(w, c)
+// syncSender frames like the real sender, reserving the epoch prefix before
+// encryption, but writes synchronously so tests can inspect w right away.
+// It counts SendControl calls in controls.
+type syncSender struct {
+	w        io.Writer
+	crypto   chacha20.Crypto
+	controls int
+}
+
+func (s *syncSender) Send(plaintext []byte) error {
+	frame, err := s.crypto.Encrypt(append(make([]byte, chacha20.TCPEpochPrefixSize), plaintext...))
+	if err != nil {
+		return err
+	}
+	_, err = s.w.Write(frame)
+	return err
+}
+
+func (s *syncSender) SendControl(plaintext []byte, after func()) error {
+	s.controls++
+	if err := s.Send(plaintext); err != nil {
+		return err
+	}
+	if after != nil {
+		after()
+	}
+	return nil
+}
+
+func newSyncSender(w io.Writer, c chacha20.Crypto) *syncSender {
+	return &syncSender{w: w, crypto: c}
 }
 
 // ---- Tests ----
@@ -127,7 +156,7 @@ func TestTunHandler_ContextDone(t *testing.T) {
 	cancel() // canceled before entering the loop
 
 	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
-	h := newTunHandler(ctx, rdr(), mockEgress(io.Discard, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl), nil, settings.DefaultEthernetMTU)
+	h := newTunHandler(ctx, rdr(), newSyncSender(io.Discard, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl), nil, settings.DefaultEthernetMTU)
 	if err := h.HandleTun(); err != nil {
 		t.Fatalf("want nil, got %v", err)
 	}
@@ -140,7 +169,7 @@ func TestTunHandler_EOF(t *testing.T) {
 			data []byte
 			err  error
 		}{nil, io.EOF}),
-		mockEgress(io.Discard, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl),
+		newSyncSender(io.Discard, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl),
 
 		nil, settings.DefaultEthernetMTU)
 
@@ -157,7 +186,7 @@ func TestTunHandler_ReadError(t *testing.T) {
 			data []byte
 			err  error
 		}{nil, readErr}),
-		mockEgress(io.Discard, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl),
+		newSyncSender(io.Discard, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl),
 
 		nil, settings.DefaultEthernetMTU)
 
@@ -176,7 +205,7 @@ func TestTunHandler_EncryptError(t *testing.T) {
 				err  error
 			}{[]byte{1, 2, 3}, nil},
 		),
-		mockEgress(io.Discard, &TunHandlerMockCrypto{err: encErr}), newTestRekeyCoordinator(ctrl),
+		newSyncSender(io.Discard, &TunHandlerMockCrypto{err: encErr}), newTestRekeyCoordinator(ctrl),
 
 		nil, settings.DefaultEthernetMTU)
 
@@ -194,7 +223,7 @@ func TestTunHandler_WriteError(t *testing.T) {
 			data []byte
 			err  error
 		}{[]byte{9, 9}, nil}),
-		mockEgress(w, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl),
+		newSyncSender(w, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl),
 
 		nil, settings.DefaultEthernetMTU)
 
@@ -221,7 +250,7 @@ func TestTunHandler_HappyPath_SinglePacket_ThenEOF(t *testing.T) {
 				err  error
 			}{nil, io.EOF},
 		),
-		mockEgress(w, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl),
+		newSyncSender(w, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl),
 
 		nil, settings.DefaultEthernetMTU)
 
@@ -245,7 +274,7 @@ func TestTunHandler_ReadError_WhenContextCanceled_ReturnsNil(t *testing.T) {
 			data []byte
 			err  error
 		}{nil, readErr}),
-		mockEgress(io.Discard, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl),
+		newSyncSender(io.Discard, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl),
 
 		nil, settings.DefaultEthernetMTU)
 
@@ -269,7 +298,7 @@ func TestTunHandler_RekeyInitSentAfterPayload(t *testing.T) {
 				err  error
 			}{nil, io.EOF},
 		),
-		mockEgress(w, &TunHandlerMockCrypto{}), newDueTestRekeyCoordinator(ctrl),
+		newSyncSender(w, &TunHandlerMockCrypto{}), newDueTestRekeyCoordinator(ctrl),
 
 		nil, settings.DefaultEthernetMTU)
 
@@ -285,7 +314,7 @@ func TestTunHandler_RekeyInitSentAfterPayload(t *testing.T) {
 }
 
 func TestTunHandler_RekeyInitSendError_Continues(t *testing.T) {
-	// When sending a rekey init via egress fails, the handler should log and continue.
+	// When sending a rekey init through the sender fails, the handler should log and continue.
 	ctrl := rekey.NewStateMachine(dummyEpochManager{}, make([]byte, 32), make([]byte, 32))
 	h := newTunHandler(context.Background(),
 		rdr(
@@ -298,34 +327,27 @@ func TestTunHandler_RekeyInitSendError_Continues(t *testing.T) {
 				err  error
 			}{nil, io.EOF},
 		),
-		mockEgress(io.Discard, &TunHandlerMockCrypto{}), newDueTestRekeyCoordinator(ctrl),
+		newSyncSender(io.Discard, &TunHandlerMockCrypto{}), newDueTestRekeyCoordinator(ctrl),
 
 		nil, settings.DefaultEthernetMTU)
 
 	th := h
 
-	// Replace egress with one that fails on the second Send (the control packet).
-	th.egress = &failingControlEgress{err: errors.New("send fail")}
+	// Replace the sender with one whose control sends fail.
+	th.sender = &failingControlSender{err: errors.New("send fail")}
 
 	if err := th.HandleTun(); err != io.EOF {
 		t.Fatalf("want io.EOF, got %v", err)
 	}
 }
 
-// failingControlEgress succeeds for data and fails on the following control send.
-type failingControlEgress struct {
-	calls int
-	err   error
+// failingControlSender accepts data and fails every control send.
+type failingControlSender struct {
+	err error
 }
 
-func (e *failingControlEgress) Send(_ []byte) error {
-	e.calls++
-	if e.calls > 1 {
-		return e.err
-	}
-	return nil
-}
-func (e *failingControlEgress) Close() error { return nil }
+func (e *failingControlSender) Send([]byte) error                { return nil }
+func (e *failingControlSender) SendControl([]byte, func()) error { return e.err }
 
 func TestTunHandler_RekeyInitPrepareError_Continues(t *testing.T) {
 	// When MaybeBuildRekeyInit returns an error, the handler should log and continue (not exit).
@@ -346,7 +368,7 @@ func TestTunHandler_RekeyInitPrepareError_Continues(t *testing.T) {
 				err  error
 			}{nil, io.EOF},
 		),
-		mockEgress(mockW, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl),
+		newSyncSender(mockW, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl),
 
 		nil, settings.DefaultEthernetMTU)
 
@@ -382,7 +404,7 @@ func TestTunHandler_ZeroLengthPayload_ThenEOF(t *testing.T) {
 				err  error
 			}{nil, io.EOF},
 		),
-		mockEgress(w, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl),
+		newSyncSender(w, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl),
 
 		nil, settings.DefaultEthernetMTU)
 
@@ -419,7 +441,7 @@ func TestTunHandler_ReadError_ContextCanceledDuringRead(t *testing.T) {
 	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
 	h := newTunHandler(ctx,
 		&tunBlockingReader{ctx: ctx},
-		mockEgress(io.Discard, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl),
+		newSyncSender(io.Discard, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl),
 
 		nil, settings.DefaultEthernetMTU)
 
@@ -462,7 +484,7 @@ func TestTunHandler_SourceFilter_DropsNonVPN(t *testing.T) {
 				err  error
 			}{nil, io.EOF},
 		),
-		mockEgress(w, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl),
+		newSyncSender(w, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl),
 
 		allowed, settings.DefaultEthernetMTU)
 
@@ -488,7 +510,7 @@ func TestTunHandler_ReadBufferFollowsMTU(t *testing.T) {
 		reader := &tunReadSizeRecorder{}
 		ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
 		h := newTunHandler(context.Background(), reader,
-			mockEgress(io.Discard, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl), nil, mtu)
+			newSyncSender(io.Discard, &TunHandlerMockCrypto{}), newTestRekeyCoordinator(ctrl), nil, mtu)
 
 		if err := h.HandleTun(); err != io.EOF {
 			t.Fatalf("mtu %d: want io.EOF, got %v", mtu, err)
@@ -519,6 +541,7 @@ func TestTunHandler_SendsLargeRekeyInitAsFragments(t *testing.T) {
 				ctrl, time.Hour, time.Now().Add(-time.Hour-time.Second), &fakeRekeyInitiator{msg1Size: kemMsg1Size},
 			)
 			w := &frameCapture{}
+			sender := newSyncSender(w, &TunHandlerMockCrypto{})
 			h := newTunHandler(context.Background(),
 				rdr(
 					struct {
@@ -530,13 +553,17 @@ func TestTunHandler_SendsLargeRekeyInitAsFragments(t *testing.T) {
 						err  error
 					}{nil, io.EOF},
 				),
-				mockEgress(w, &TunHandlerMockCrypto{}), coordinator, nil, mtu)
+				sender, coordinator, nil, mtu)
 
 			if err := h.HandleTun(); err != io.EOF {
 				t.Fatalf("want io.EOF, got %v", err)
 			}
-			// frames[0] is the data packet; the rest carry the rekey init.
+			// frames[0] is the data packet; the rest carry the rekey init,
+			// which must bypass the droppable data queue.
 			rekeyFrames := w.frames[1:]
+			if sender.controls != len(rekeyFrames) {
+				t.Fatalf("control sends = %d, want one per rekey frame (%d)", sender.controls, len(rekeyFrames))
+			}
 			var assembler fragment.Assembler
 			var assembled []byte
 			for i, frame := range rekeyFrames {
@@ -563,5 +590,82 @@ func TestTunHandler_SendsLargeRekeyInitAsFragments(t *testing.T) {
 				t.Fatalf("assembled msg1 is %d bytes, want %d", got, kemMsg1Size)
 			}
 		})
+	}
+}
+
+// recordingSender keeps a copy of every data packet handed to Send. The
+// first failFirst sends report a full queue.
+type recordingSender struct {
+	packets   [][]byte
+	failFirst int
+}
+
+func (s *recordingSender) Send(plaintext []byte) error {
+	if s.failFirst > 0 {
+		s.failFirst--
+		return transport.ErrSendQueueFull
+	}
+	s.packets = append(s.packets, bytes.Clone(plaintext))
+	return nil
+}
+
+func (s *recordingSender) SendControl([]byte, func()) error { return nil }
+
+// The sender reserves the epoch prefix itself: the TUN handler must hand it
+// the bare packet, or the server receives two prefixes.
+func TestTunHandler_SendsBarePacket(t *testing.T) {
+	packet := []byte{0x45, 0x01, 0x02, 0x03}
+	sender := &recordingSender{}
+	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
+	h := newTunHandler(context.Background(),
+		rdr(
+			struct {
+				data []byte
+				err  error
+			}{packet, nil},
+			struct {
+				data []byte
+				err  error
+			}{nil, io.EOF},
+		),
+		sender, newTestRekeyCoordinator(ctrl), nil, settings.DefaultEthernetMTU)
+
+	if err := h.HandleTun(); err != io.EOF {
+		t.Fatalf("want io.EOF, got %v", err)
+	}
+	if len(sender.packets) != 1 || !bytes.Equal(sender.packets[0], packet) {
+		t.Fatalf("sent %x, want exactly the TUN packet %x", sender.packets, packet)
+	}
+}
+
+// A full send queue is backpressure, not a dead connection: the packet is
+// dropped and the handler keeps reading.
+func TestTunHandler_FullSendQueueDropsPacket(t *testing.T) {
+	dropped := []byte{0x45, 0xAA}
+	next := []byte{0x45, 0xBB}
+	sender := &recordingSender{failFirst: 1}
+	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
+	h := newTunHandler(context.Background(),
+		rdr(
+			struct {
+				data []byte
+				err  error
+			}{dropped, nil},
+			struct {
+				data []byte
+				err  error
+			}{next, nil},
+			struct {
+				data []byte
+				err  error
+			}{nil, io.EOF},
+		),
+		sender, newTestRekeyCoordinator(ctrl), nil, settings.DefaultEthernetMTU)
+
+	if err := h.HandleTun(); err != io.EOF {
+		t.Fatalf("want io.EOF after a dropped packet, got %v", err)
+	}
+	if len(sender.packets) != 1 || !bytes.Equal(sender.packets[0], next) {
+		t.Fatalf("sent %x, want only the packet after the drop %x", sender.packets, next)
 	}
 }

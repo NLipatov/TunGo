@@ -1,7 +1,10 @@
 package session
 
 import (
+	"bytes"
+	"context"
 	"errors"
+	"log/slog"
 	"net/netip"
 	"sync"
 	"testing"
@@ -216,11 +219,90 @@ func TestRepository_RevocationAndIdleReaping(t *testing.T) {
 	activate(t, repo, active)
 	activate(t, repo, idle)
 
-	if count := repo.ReapIdle(time.Minute); count != 1 || !idle.IsClosed() {
-		t.Fatalf("reaped=%d idleClosed=%v", count, idle.IsClosed())
+	if reaped := repo.reapIdle(time.Minute); len(reaped) != 1 || reaped[0] != idle || !idle.IsClosed() {
+		t.Fatalf("reaped=%v idleClosed=%v, want only the idle peer", reaped, idle.IsClosed())
 	}
 	if count := repo.TerminateByPubKey(pubKey); count != 1 || !active.IsClosed() {
 		t.Fatalf("revoked=%d activeClosed=%v", count, active.IsClosed())
+	}
+}
+
+// newStreamPeer builds a peer the way TCP and WebSocket registration does:
+// its crypto has no route ID, so the peer never enters the route ID index.
+func newStreamPeer(internal string, pubKey []byte) (*Peer, *testEgress) {
+	egress := &testEgress{}
+	return NewPeerWithAuth(&testCrypto{}, nil, netip.MustParseAddr(internal),
+		netip.MustParseAddrPort("192.0.2.1:1"), pubKey, nil, egress), egress
+}
+
+// TCP and WebSocket sessions have no read deadline: the reaper is the only thing
+// that ends a session whose client stopped sending without closing the connection.
+func TestRepository_ReapIdleClosesStreamPeers(t *testing.T) {
+	t.Run("promoted", func(t *testing.T) {
+		repo := NewRepository()
+		idle, egress := newStreamPeer("10.0.0.2", []byte("key"))
+		activate(t, repo, idle)
+		idle.lastActivity.Store(time.Now().Add(-time.Hour).Unix())
+
+		if reaped := repo.reapIdle(time.Minute); len(reaped) != 1 {
+			t.Fatalf("reaped %d sessions, want 1", len(reaped))
+		}
+		if !idle.IsClosed() || !egress.closed {
+			t.Fatalf("idle stream session left open: closed=%v senderClosed=%v", idle.IsClosed(), egress.closed)
+		}
+		if _, err := repo.FindByDestinationIP(netip.MustParseAddr("10.0.0.2")); err == nil {
+			t.Fatal("the reaped session still routes its internal address")
+		}
+	})
+
+	// A reconnect that never sends a frame stays staged behind the active
+	// session; it is in no routing index, and must still be reaped.
+	t.Run("staged behind an active session", func(t *testing.T) {
+		repo := NewRepository()
+		active, activeEgress := newStreamPeer("10.0.0.2", []byte("key"))
+		activate(t, repo, active)
+		staged, stagedEgress := newStreamPeer("10.0.0.2", []byte("key"))
+		staged.lastActivity.Store(time.Now().Add(-time.Hour).Unix())
+		repo.Stage(staged)
+		if staged.IsPromoted() {
+			t.Fatal("setup: the staged peer must wait behind the active session")
+		}
+
+		if reaped := repo.reapIdle(time.Minute); len(reaped) != 1 {
+			t.Fatalf("reaped %d sessions, want 1", len(reaped))
+		}
+		if !staged.IsClosed() || !stagedEgress.closed {
+			t.Fatalf("idle staged session left open: closed=%v senderClosed=%v", staged.IsClosed(), stagedEgress.closed)
+		}
+		if active.IsClosed() || activeEgress.closed {
+			t.Fatal("the active session was reaped")
+		}
+		if got, err := repo.FindByDestinationIP(netip.MustParseAddr("10.0.0.2")); err != nil || got != active {
+			t.Fatalf("the active session lost its route: peer=%p err=%v", got, err)
+		}
+	})
+}
+
+// Sessions are reaped only after the timeout; one idle session per client
+// key does not take the others with it.
+func TestRepository_ReapIdleKeepsActiveSessions(t *testing.T) {
+	repo := NewRepository()
+	key := []byte("key")
+	idle, _ := newStreamPeer("10.0.0.2", key)
+	recent, _ := newStreamPeer("10.0.0.3", key)
+	activate(t, repo, idle)
+	activate(t, repo, recent)
+	idle.lastActivity.Store(time.Now().Add(-time.Hour).Unix())
+	recent.lastActivity.Store(time.Now().Add(-30 * time.Second).Unix())
+
+	if reaped := repo.reapIdle(time.Minute); len(reaped) != 1 || reaped[0] != idle || !idle.IsClosed() {
+		t.Fatalf("reaped=%v idleClosed=%v, want only the idle session", reaped, idle.IsClosed())
+	}
+	if recent.IsClosed() {
+		t.Fatal("a session active within the timeout was reaped")
+	}
+	if count := repo.TerminateByPubKey(key); count != 1 {
+		t.Fatalf("the key index holds %d sessions after the reap, want 1", count)
 	}
 }
 
@@ -344,7 +426,7 @@ func TestRepository_PromoteReplacesPreviousOwner(t *testing.T) {
 func TestRepository_RemovingStagedPeerKeepsActiveRoute(t *testing.T) {
 	for name, remove := range map[string]func(*Repository, *Peer){
 		"delete":    func(repo *Repository, peer *Peer) { repo.Delete(peer) },
-		"idle reap": func(repo *Repository, _ *Peer) { repo.ReapIdle(time.Minute) },
+		"idle reap": func(repo *Repository, _ *Peer) { repo.reapIdle(time.Minute) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			repo := NewRepository()
@@ -388,5 +470,39 @@ func TestRepository_RevokedStagedPeerIsNotPromoted(t *testing.T) {
 	}
 	if got, err := repo.FindByDestinationIP(netip.MustParseAddr("10.0.0.2")); err != nil || got != owner {
 		t.Fatalf("a revoked peer must not take the internal address: peer=%p err=%v", got, err)
+	}
+}
+
+// A dual-stack listener reports IPv4 clients as IPv4-mapped IPv6 addresses;
+// logs show them as plain IPv4, with the port that tells NATed clients apart.
+func TestPeer_LogValueUnmapsAddresses(t *testing.T) {
+	peer := NewPeer(&testCrypto{}, nil,
+		netip.MustParseAddr("::ffff:10.0.0.2"),
+		netip.MustParseAddrPort("[::ffff:192.0.2.1]:57696"),
+		&testEgress{})
+	var out bytes.Buffer
+	slog.New(slog.NewTextHandler(&out, nil)).Info("event", "peer", peer)
+
+	for _, want := range []string{"peer.external_addr=192.0.2.1:57696", "peer.internal_ip=10.0.0.2"} {
+		if !bytes.Contains(out.Bytes(), []byte(want)) {
+			t.Errorf("log line lacks %q:\n%s", want, &out)
+		}
+	}
+}
+
+func TestRepository_ReapIdlePeersLoopStopsWithContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		NewRepository().ReapIdlePeersLoop(ctx)
+	}()
+
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("ReapIdlePeersLoop kept running after its context ended")
 	}
 }

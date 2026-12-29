@@ -8,12 +8,10 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
-	"time"
 
 	"golang.org/x/net/ipv4"
 	"golang.org/x/net/ipv6"
 
-	"tungo/internal/config/settings"
 	"tungo/internal/protocol/chacha20"
 	udpcrypto "tungo/internal/protocol/chacha20/udp"
 	"tungo/internal/protocol/ip"
@@ -99,7 +97,6 @@ func (s *Server) Run() error {
 func (s *Server) runTransport() error {
 	defer func() { _ = s.conn.Close() }()
 
-	go s.reapIdlePeers()
 	_ = s.conn.SetReadBuffer(4 * 1024 * 1024)
 	_ = s.conn.SetWriteBuffer(4 * 1024 * 1024)
 	_ = context.AfterFunc(s.ctx, func() {
@@ -119,21 +116,6 @@ func (s *Server) runTransport() error {
 		}
 		if err := s.handleDatagram(addr, s.transportBuffer[:n], oob[:oobn]); err != nil {
 			slog.Warn("failed to handle UDP packet", "err", err)
-		}
-	}
-}
-
-func (s *Server) reapIdlePeers() {
-	ticker := time.NewTicker(settings.IdleReaperInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-s.ctx.Done():
-			return
-		case <-ticker.C:
-			if count := s.peers.ReapIdle(settings.ServerIdleTimeout); count > 0 {
-				slog.Info("reaped idle sessions", "count", count)
-			}
 		}
 	}
 }
@@ -339,9 +321,9 @@ func (s *Server) peerSend(peer *session.Peer, payload []byte) {
 	case err == nil:
 	case errors.Is(err, session.ErrPeerClosed):
 	case errors.Is(err, session.ErrTransportWrite):
-		slog.Debug("failed to send packet to peer", "peer", peer.ExternalAddrPort(), "err", err)
+		slog.Debug("failed to send packet to peer", "peer", peer, "err", err)
 	default:
-		slog.Warn("dropping peer after send failure", "peer", peer.ExternalAddrPort(), "err", err)
+		slog.Warn("dropping peer after send failure", "peer", peer, "err", err)
 		s.peers.Delete(peer)
 	}
 }

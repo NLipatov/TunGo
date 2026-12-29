@@ -1,4 +1,4 @@
-package packetsender_test
+package udp
 
 import (
 	"errors"
@@ -9,8 +9,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"tungo/internal/client/packetsender"
 )
 
 type encryptFunc func([]byte) ([]byte, error)
@@ -29,7 +27,7 @@ func TestSendSerializesEncryptionAndWrite(t *testing.T) {
 	const count = 32
 	var inFlight atomic.Bool
 	written := make(chan string, count)
-	sender := packetsender.New(
+	sender := newSender(
 		writerFunc(func(ciphertext []byte) (int, error) {
 			// Let competing sends run while this packet is still being written.
 			runtime.Gosched()
@@ -77,7 +75,7 @@ func TestSendReturnsErrorAndAllowsNextSend(t *testing.T) {
 		t.Run(failAt, func(t *testing.T) {
 			failure := errors.New("send failed")
 			var written []string
-			sender := packetsender.New(
+			sender := newSender(
 				writerFunc(func(ciphertext []byte) (int, error) {
 					written = append(written, string(ciphertext))
 					if failAt == "write" && string(ciphertext) == "encrypted:first" {

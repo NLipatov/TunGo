@@ -2,25 +2,36 @@ package udp
 
 import (
 	"fmt"
-	"io"
 	"net/netip"
 	"sync"
 
 	"tungo/internal/server/session"
 )
 
-type peerSender struct {
-	writer io.Writer
-	crypto interface {
-		Encrypt([]byte) ([]byte, error)
-	}
-	mu sync.Mutex
+type conn interface {
+	Write(ciphertext []byte) (int, error)
+	Close() error
+	SetAddrPort(netip.AddrPort)
 }
 
-func newPeerSender(writer io.Writer, crypto interface {
+type crypto interface {
 	Encrypt([]byte) ([]byte, error)
-}) *peerSender {
-	return &peerSender{writer: writer, crypto: crypto}
+}
+
+type peerSender struct {
+	conn   conn
+	crypto crypto
+	mu     sync.Mutex
+}
+
+func newPeerSender(
+	wc conn,
+	crypto crypto,
+) *peerSender {
+	return &peerSender{
+		conn:   wc,
+		crypto: crypto,
+	}
 }
 
 func (s *peerSender) Send(plaintext []byte) error {
@@ -31,21 +42,16 @@ func (s *peerSender) Send(plaintext []byte) error {
 	if err != nil {
 		return fmt.Errorf("%w: %w", session.ErrEncryption, err)
 	}
-	if _, err = s.writer.Write(ciphertext); err != nil {
+	if _, err = s.conn.Write(ciphertext); err != nil {
 		return fmt.Errorf("%w: %w", session.ErrTransportWrite, err)
 	}
 	return nil
 }
 
 func (s *peerSender) Close() error {
-	if closer, ok := s.writer.(io.Closer); ok {
-		return closer.Close()
-	}
-	return nil
+	return s.conn.Close()
 }
 
 func (s *peerSender) SetAddrPort(addr netip.AddrPort) {
-	if setter, ok := s.writer.(interface{ SetAddrPort(netip.AddrPort) }); ok {
-		setter.SetAddrPort(addr)
-	}
+	s.conn.SetAddrPort(addr)
 }

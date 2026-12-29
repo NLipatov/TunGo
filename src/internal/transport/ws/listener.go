@@ -135,10 +135,17 @@ func (l *Listener) handle(w http.ResponseWriter, r *http.Request) {
 		local = addr
 	}
 
-	adapted := &Conn{ctx: l.ctx, conn: conn, lAddr: local, rAddr: remote, mtu: l.mtu}
+	adapted := NewConn(
+		l.ctx,
+		conn,
+		local,
+		remote,
+		l.mtu,
+	)
 	select {
 	case l.queue <- adapted:
 	default:
+		_ = adapted.stop()
 		_ = conn.Close(queueFullCloseCode, "could not accept new connection")
 	}
 }

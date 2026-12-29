@@ -2,6 +2,7 @@ package tcp
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/netip"
@@ -20,8 +21,8 @@ type rekeyInitiator interface {
 
 type tunHandler struct {
 	ctx            context.Context
-	reader         io.Reader // abstraction over TUN device
-	egress         sender
+	tun            io.Reader
+	sender         sender
 	rekeyInit      rekeyInitiator
 	allowedSources map[netip.Addr]struct{}
 	mtu            int
@@ -30,16 +31,16 @@ type tunHandler struct {
 }
 
 func newTunHandler(ctx context.Context,
-	reader io.Reader,
-	egress sender,
+	tun io.Reader,
+	sender sender,
 	rekeyInit rekeyInitiator,
 	allowedSources map[netip.Addr]struct{},
 	mtu int,
 ) *tunHandler {
 	return &tunHandler{
 		ctx:            ctx,
-		reader:         reader,
-		egress:         egress,
+		tun:            tun,
+		sender:         sender,
 		rekeyInit:      rekeyInit,
 		allowedSources: allowedSources,
 		mtu:            mtu,
@@ -47,14 +48,13 @@ func newTunHandler(ctx context.Context,
 }
 
 func (t *tunHandler) HandleTun() error {
-	buffer := make([]byte, transport.FrameBudget(t.mtu))
-	payload := buffer[chacha20.TCPEpochPrefixSize : t.mtu+chacha20.TCPEpochPrefixSize]
+	buffer := make([]byte, t.mtu)
 	for {
 		select {
 		case <-t.ctx.Done():
 			return nil
 		default:
-			n, err := t.reader.Read(payload)
+			n, err := t.tun.Read(buffer)
 			if err != nil {
 				if t.ctx.Err() != nil {
 					return nil
@@ -63,18 +63,20 @@ func (t *tunHandler) HandleTun() error {
 				return err
 			}
 
-			if len(t.allowedSources) > 0 && !ip.IsAllowedSource(payload[:n], t.allowedSources) {
+			if len(t.allowedSources) > 0 && !ip.IsAllowedSource(buffer[:n], t.allowedSources) {
 				continue
 			}
-
-			// Pass buffer including the 2-byte epoch prefix reservation.
-			if err := t.egress.Send(buffer[:chacha20.TCPEpochPrefixSize+n]); err != nil {
+			if err := t.sender.Send(buffer[:n]); err != nil {
+				if errors.Is(err, transport.ErrSendQueueFull) {
+					slog.Debug("write to TCP failed, packet dropped", "err", err)
+					continue
+				}
 				slog.Error("write to TCP failed", "err", err)
 				return err
 			}
 			servicePayload, ok, err := t.rekeyInit.MaybeBuildRekeyInit(
 				time.Now().UTC(),
-				t.rekeyBuffer[chacha20.TCPEpochPrefixSize:],
+				t.rekeyBuffer[:],
 			)
 			if err != nil {
 				slog.Warn("failed to prepare rekey init", "err", err)
@@ -87,12 +89,12 @@ func (t *tunHandler) HandleTun() error {
 					continue
 				}
 				for _, fragment := range fragments {
-					n, err := servicepacket.Put(t.rekeyBuffer[chacha20.TCPEpochPrefixSize:], servicepacket.Fragment, fragment)
+					n, err := servicepacket.Put(t.rekeyBuffer[:], servicepacket.Fragment, fragment)
 					if err != nil {
 						slog.Warn("failed to encode rekey init fragment", "err", err)
 						break
 					}
-					if err := t.egress.Send(t.rekeyBuffer[:chacha20.TCPEpochPrefixSize+n]); err != nil {
+					if err := t.sender.SendControl(t.rekeyBuffer[:n], nil); err != nil {
 						slog.Warn("failed to send rekey init", "err", err)
 						break
 					}
