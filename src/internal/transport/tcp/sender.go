@@ -90,6 +90,8 @@ func (s *Sender) Close() error {
 	return err
 }
 
+// Send queues a packet without blocking; it drops the packet and returns
+// ErrSendQueueFull when the queue is full.
 func (s *Sender) Send(plaintext []byte) error {
 	if len(plaintext)+chacha20.TCPOverhead > s.maxFrameSize {
 		return io.ErrShortBuffer
@@ -115,6 +117,8 @@ func (s *Sender) Send(plaintext []byte) error {
 	return nil
 }
 
+// SendControl queues a control frame, waiting for queue space instead of
+// dropping it, and calls after once the frame is written.
 func (s *Sender) SendControl(plaintext []byte, after func()) error {
 	if len(plaintext)+chacha20.TCPOverhead > s.maxFrameSize {
 		return io.ErrShortBuffer
