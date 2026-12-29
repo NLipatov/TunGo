@@ -1342,3 +1342,55 @@ func sessionConn(session connection) net.Conn {
 	}
 	return nil
 }
+
+func TestConnection_RemoteAddrAndCloseUseActiveTransport(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+	rawTCP, err := net.Dial("tcp4", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	framed, err := transport.NewFramedConn(rawTCP, transport.FrameBudget(settings.DefaultEthernetMTU))
+	if err != nil {
+		t.Fatal(err)
+	}
+	udpConn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 9})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tt := range []struct {
+		name string
+		conn connection
+		want netip.Addr
+	}{
+		{name: "TCP", conn: connection{tcpConn: framed}, want: netip.MustParseAddr("127.0.0.1")},
+		{name: "UDP", conn: connection{udpConn: udpConn}, want: netip.MustParseAddr("127.0.0.2")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := tt.conn.RemoteAddr()
+			if err != nil || got != tt.want {
+				t.Fatalf("RemoteAddr = %v, %v; want %v", got, err, tt.want)
+			}
+			if err := tt.conn.Close(); err != nil {
+				t.Fatalf("Close = %v", err)
+			}
+			if _, err := sessionConn(tt.conn).Write([]byte("x")); err == nil {
+				t.Fatal("transport still writable after Close")
+			}
+		})
+	}
+}
+
+func TestConnection_WithoutTransportFails(t *testing.T) {
+	var conn connection
+	if _, err := conn.RemoteAddr(); err == nil {
+		t.Fatal("RemoteAddr without a transport returned nil error")
+	}
+	if err := conn.Close(); err == nil {
+		t.Fatal("Close without a transport returned nil error")
+	}
+}

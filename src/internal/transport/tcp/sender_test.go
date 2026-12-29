@@ -450,3 +450,127 @@ func TestSender_KeepsBuffersUntilWriteReturns(t *testing.T) {
 		}
 	}
 }
+
+// failingNthEncryptCrypto fails the nth Encrypt call and passes the others through.
+type failingNthEncryptCrypto struct {
+	n     int
+	calls int
+}
+
+func (c *failingNthEncryptCrypto) Encrypt(data []byte) ([]byte, error) {
+	c.calls++
+	if c.calls == c.n {
+		return nil, errors.New("nonce exhausted")
+	}
+	return data, nil
+}
+
+// A control frame that fails to encrypt or write fails the sender like a data frame does.
+func TestSender_ControlFailureClosesTransport(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		crypto  interface{ Encrypt([]byte) ([]byte, error) }
+		err     error
+		wantErr error
+	}{
+		{name: "encryption", crypto: failingEncryptCrypto{}, wantErr: ErrEncryptionFailed},
+		{name: "transport write", crypto: &plaintextCrypto{}, err: io.ErrClosedPipe, wantErr: ErrWriteFailed},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			writer := newRecordingFrameWriter()
+			writer.err = tt.err
+			sender := NewSender(writer, tt.crypto, settings.DefaultEthernetMTU)
+			result := runSender(sender)
+			afterCalled := make(chan struct{}, 1)
+
+			if err := sender.SendControl([]byte("x"), func() { afterCalled <- struct{}{} }); err != nil {
+				t.Fatal(err)
+			}
+			waitClosed(t, writer.closed, "transport close")
+
+			if err := waitRunResult(t, result); !errors.Is(err, tt.wantErr) {
+				t.Fatalf("Run error = %v, want %v", err, tt.wantErr)
+			}
+			select {
+			case <-afterCalled:
+				t.Fatal("after ran for a control frame that was not written")
+			default:
+			}
+			if err := sender.Close(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// A frame that fails to encrypt while a batch is being collected fails the sender
+// before anything of that batch is written.
+func TestSender_EncryptionFailureInsideBatch(t *testing.T) {
+	writer := newRecordingFrameWriter()
+	sender := NewSender(writer, &failingNthEncryptCrypto{n: 2}, settings.DefaultEthernetMTU)
+	for range 2 {
+		if err := sender.Send([]byte("x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	result := runSender(sender) // both frames are queued, so they land in one batch
+
+	if err := waitRunResult(t, result); !errors.Is(err, ErrEncryptionFailed) {
+		t.Fatalf("Run error = %v, want %v", err, ErrEncryptionFailed)
+	}
+	waitClosed(t, writer.closed, "transport close")
+	select {
+	case w := <-writer.writes:
+		t.Fatalf("wrote %d frames of a failed batch", w.frames)
+	default:
+	}
+}
+
+func TestSender_SendControlRefusedOnceClosing(t *testing.T) {
+	sender := NewSender(newRecordingFrameWriter(), &plaintextCrypto{}, settings.DefaultEthernetMTU)
+	close(sender.closing) // Close has begun; the writer has not stopped yet
+
+	if err := sender.SendControl([]byte("x"), nil); !errors.Is(err, ErrSenderClosed) {
+		t.Fatalf("SendControl while closing error = %v, want %v", err, ErrSenderClosed)
+	}
+}
+
+// SendControl waits for room in the control queue, but not past the sender's end.
+func TestSender_SendControlWaitingForRoomEndsWithSender(t *testing.T) {
+	stopErr := errors.New("writer stopped")
+	for _, tt := range []struct {
+		name    string
+		stop    func(*Sender)
+		wantErr error
+	}{
+		{name: "closing", stop: func(s *Sender) { close(s.closing) }, wantErr: ErrSenderClosed},
+		{name: "writer stopped", stop: func(s *Sender) { s.err = stopErr; close(s.done) }, wantErr: stopErr},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			sender := NewSender(newRecordingFrameWriter(), &plaintextCrypto{}, settings.DefaultEthernetMTU)
+			for range cap(sender.controlq) { // nothing runs the queue, so it stays full
+				if err := sender.SendControl([]byte("x"), nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			result := make(chan error, 1)
+			go func() { result <- sender.SendControl([]byte("x"), nil) }()
+			select {
+			case err := <-result:
+				t.Fatalf("SendControl on a full queue returned %v without waiting", err)
+			case <-time.After(20 * time.Millisecond):
+			}
+
+			tt.stop(sender)
+
+			select {
+			case err := <-result:
+				if !errors.Is(err, tt.wantErr) {
+					t.Fatalf("SendControl error = %v, want %v", err, tt.wantErr)
+				}
+			case <-time.After(testWaitTimeout):
+				t.Fatal("SendControl kept waiting after the sender ended")
+			}
+		})
+	}
+}

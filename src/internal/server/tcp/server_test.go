@@ -810,3 +810,95 @@ func TestServer_ShutdownClosesSilentClient(t *testing.T) {
 		t.Errorf("the session outlived the server: %v", err)
 	}
 }
+
+// decryptErrCrypto fails every Decrypt with err.
+type decryptErrCrypto struct {
+	tcpRegCrypto
+	err error
+}
+
+func (c decryptErrCrypto) Decrypt([]byte) ([]byte, uint16, error) { return nil, 0, c.err }
+
+// serveClientLogs runs serveClient over a connection that delivers data and then EOF,
+// and returns what it logged.
+func serveClientLogs(t *testing.T, responder *tcpRegResponder, crypto chacha20.Crypto, data []byte) (string, *tcpRegConn, *session.Repository) {
+	t.Helper()
+	var logs bytes.Buffer
+	originalLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(originalLogger) })
+
+	cf := &tcpRegCryptoFactory{
+		crypto: crypto,
+		ctrl:   rekey.NewStateMachine(tcpRegEpochManager{}, []byte("c2s"), []byte("s2c")),
+	}
+	peers := session.NewRepository()
+	server := &Server{
+		ctx:   t.Context(),
+		peers: peers,
+		mtu:   settings.DefaultEthernetMTU,
+		registrar: newRegistrar(
+			responder, cf.FromHandshake, peers,
+			netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{},
+			settings.DefaultEthernetMTU,
+		),
+	}
+	conn := &tcpRegConn{
+		remoteAddr: &net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 12345},
+		reader:     bytes.NewReader(data),
+	}
+	server.serveClient(conn)
+	return logs.String(), conn, peers
+}
+
+// lengthPrefixed frames payload the way the client transport does.
+func lengthPrefixed(payload []byte) []byte {
+	return append([]byte{byte(len(payload) >> 8), byte(len(payload))}, payload...)
+}
+
+func TestServer_ServeClientRegistrationFailure(t *testing.T) {
+	logs, _, peers := serveClientLogs(t, &tcpRegResponder{err: errors.New("bad handshake")}, tcpRegCrypto{}, nil)
+
+	if !strings.Contains(logs, "failed to register client") || !strings.Contains(logs, "192.0.2.1:12345") {
+		t.Errorf("missing registration warning with the client address:\n%s", logs)
+	}
+	if strings.Contains(logs, "client disconnected") {
+		t.Errorf("logged a disconnect for a client that never registered:\n%s", logs)
+	}
+	if _, err := peers.FindByDestinationIP(netip.MustParseAddr("10.0.0.2")); !errors.Is(err, session.ErrNotFound) {
+		t.Errorf("failed registration left a session: %v", err)
+	}
+}
+
+// A frame error ends the session; a closed session ends it quietly.
+func TestServer_ServeClientFrameErrorEndsSession(t *testing.T) {
+	frame := lengthPrefixed(make([]byte, chacha20.TCPOverhead+1))
+	for _, tt := range []struct {
+		name     string
+		err      error
+		wantWarn bool
+	}{
+		{name: "decrypt failure", err: errors.New("auth failed"), wantWarn: true},
+		{name: "session closed", err: session.ErrPeerClosed},
+		{name: "sender closed", err: tcptransport.ErrSenderClosed},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// A second frame shows that the loop stopped at the first one.
+			data := append(bytes.Clone(frame), frame...)
+			logs, conn, peers := serveClientLogs(t, &tcpRegResponder{clientID: 1}, decryptErrCrypto{err: tt.err}, data)
+
+			if got := strings.Count(logs, "failed to handle client frame"); got != map[bool]int{true: 1}[tt.wantWarn] {
+				t.Errorf("frame warnings = %d, want warning %v; logs:\n%s", got, tt.wantWarn, logs)
+			}
+			if !strings.Contains(logs, "client disconnected") {
+				t.Errorf("missing disconnect log:\n%s", logs)
+			}
+			if !conn.closed.Load() {
+				t.Error("connection was not closed")
+			}
+			if _, err := peers.FindByDestinationIP(netip.MustParseAddr("10.0.0.2")); !errors.Is(err, session.ErrNotFound) {
+				t.Errorf("session outlived the frame error: %v", err)
+			}
+		})
+	}
+}

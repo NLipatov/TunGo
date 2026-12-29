@@ -2,6 +2,7 @@ package session
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"log/slog"
 	"net/netip"
@@ -486,5 +487,22 @@ func TestPeer_LogValueUnmapsAddresses(t *testing.T) {
 		if !bytes.Contains(out.Bytes(), []byte(want)) {
 			t.Errorf("log line lacks %q:\n%s", want, &out)
 		}
+	}
+}
+
+func TestRepository_ReapIdlePeersLoopStopsWithContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		NewRepository().ReapIdlePeersLoop(ctx)
+	}()
+
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("ReapIdlePeersLoop kept running after its context ended")
 	}
 }
