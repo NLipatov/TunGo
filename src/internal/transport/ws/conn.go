@@ -115,10 +115,12 @@ func (a *Conn) Read(buf []byte) (int, error) {
 }
 
 func (a *Conn) Close() error {
-	if !a.stop() {
-		return nil
+	a.stop()
+	// A repeated CloseNow waits for the earlier close to finish and returns net.ErrClosed.
+	if err := a.conn.CloseNow(); !errors.Is(err, net.ErrClosed) {
+		return err
 	}
-	return a.conn.CloseNow()
+	return nil
 }
 
 func (a *Conn) LocalAddr() net.Addr {

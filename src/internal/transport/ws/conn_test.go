@@ -319,16 +319,18 @@ func TestConn_Read_NonBinaryFramesAreDrained_ThenBinaryRead(t *testing.T) {
 
 // ---------- Tests: Close & addresses ----------
 
-// Close drops the connection at once: the server only closes peers it has
-// decided to remove, so there is nothing to negotiate with them.
-func TestConn_CloseClosesAtOnce(t *testing.T) {
-	conn := &AdapterMockConn{closeErr: errors.New("close failed")}
+// Close after cancellation still goes to CloseNow, which waits for the close
+// the cancellation started, and reports the already-closed socket as success.
+func TestConn_CloseAfterCancellationWaitsForClose(t *testing.T) {
+	conn := &AdapterMockConn{closeErr: fmt.Errorf("wrapped: %w", net.ErrClosed)}
 	a := newMockConn(context.Background(), conn, nil, nil)
-	if err := a.Close(); !errors.Is(err, conn.closeErr) {
-		t.Fatalf("Close error = %v, want %v", err, conn.closeErr)
+	a.stop = func() bool { return false } // the cancellation hook has already fired
+
+	if err := a.Close(); err != nil {
+		t.Fatalf("Close after cancellation = %v, want nil", err)
 	}
 	if conn.closeCalls != 1 {
-		t.Fatalf("CloseNow calls = %d, want 1", conn.closeCalls)
+		t.Fatalf("CloseNow calls = %d, want 1: Close must wait on the socket, not return early", conn.closeCalls)
 	}
 }
 
