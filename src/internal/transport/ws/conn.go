@@ -15,7 +15,7 @@ import (
 type socket interface {
 	Reader(context.Context) (websocket.MessageType, io.Reader, error)
 	Write(context.Context, websocket.MessageType, []byte) error
-	Close(websocket.StatusCode, string) error
+	CloseNow() (err error)
 }
 
 var _ net.Conn = (*Conn)(nil)
@@ -45,7 +45,7 @@ func NewConn(
 		mtu:   mtu,
 	}
 	c.stop = context.AfterFunc(ctx, func() {
-		_ = conn.Close(websocket.StatusGoingAway, "")
+		_ = conn.CloseNow()
 	})
 	return &c
 }
@@ -118,7 +118,7 @@ func (a *Conn) Close() error {
 	if !a.stop() {
 		return nil
 	}
-	return a.conn.Close(websocket.StatusNormalClosure, "")
+	return a.conn.CloseNow()
 }
 
 func (a *Conn) LocalAddr() net.Addr {

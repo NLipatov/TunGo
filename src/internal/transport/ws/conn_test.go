@@ -29,10 +29,8 @@ type AdapterMockConn struct {
 	readerFactory func(ctx context.Context) (websocket.MessageType, io.Reader, error)
 
 	// Close capture
-	closeCode   websocket.StatusCode
-	closeReason string
-	closeCalls  int
-	closeErr    error
+	closeCalls int
+	closeErr   error
 }
 
 func (m *AdapterMockConn) Write(ctx context.Context, mt websocket.MessageType, data []byte) error {
@@ -55,11 +53,9 @@ func (m *AdapterMockConn) Reader(ctx context.Context) (websocket.MessageType, io
 	return fn(ctx)
 }
 
-func (m *AdapterMockConn) Close(code websocket.StatusCode, reason string) error {
+func (m *AdapterMockConn) CloseNow() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.closeCode = code
-	m.closeReason = reason
 	m.closeCalls++
 	return m.closeErr
 }
@@ -323,14 +319,16 @@ func TestConn_Read_NonBinaryFramesAreDrained_ThenBinaryRead(t *testing.T) {
 
 // ---------- Tests: Close & addresses ----------
 
-func TestConn_Close_NormalClosure(t *testing.T) {
-	conn := &AdapterMockConn{}
+// Close drops the connection at once: the server only closes peers it has
+// decided to remove, so there is nothing to negotiate with them.
+func TestConn_CloseClosesAtOnce(t *testing.T) {
+	conn := &AdapterMockConn{closeErr: errors.New("close failed")}
 	a := newMockConn(context.Background(), conn, nil, nil)
-	if err := a.Close(); err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	if err := a.Close(); !errors.Is(err, conn.closeErr) {
+		t.Fatalf("Close error = %v, want %v", err, conn.closeErr)
 	}
-	if conn.closeCalls != 1 || conn.closeCode != websocket.StatusNormalClosure || conn.closeReason != "" {
-		t.Fatalf("unexpected close capture: calls=%d code=%d reason=%q", conn.closeCalls, conn.closeCode, conn.closeReason)
+	if conn.closeCalls != 1 {
+		t.Fatalf("CloseNow calls = %d, want 1", conn.closeCalls)
 	}
 }
 
@@ -591,8 +589,8 @@ func TestNewConn_ContextCancellationClosesConnection(t *testing.T) {
 
 	cancel()
 
-	if err := waitErr(t, serverClosed); websocket.CloseStatus(err) != websocket.StatusGoingAway {
-		t.Fatalf("server Read error = %v, want close status %d", err, websocket.StatusGoingAway)
+	if err := waitErr(t, serverClosed); !errors.Is(err, io.EOF) {
+		t.Fatalf("server Read error = %v, want the connection closed (EOF)", err)
 	}
 	if err := waitErr(t, readErr); err == nil {
 		t.Fatal("blocked Read returned nil error after cancellation")
@@ -612,14 +610,62 @@ func TestNewConn_CloseIsIdempotentAndDetachesContext(t *testing.T) {
 	if err := c.Close(); err != nil {
 		t.Fatalf("first Close = %v", err)
 	}
-	if err := waitErr(t, serverClosed); websocket.CloseStatus(err) != websocket.StatusNormalClosure {
-		t.Fatalf("server Read error = %v, want close status %d", err, websocket.StatusNormalClosure)
+	if err := waitErr(t, serverClosed); !errors.Is(err, io.EOF) {
+		t.Fatalf("server Read error = %v, want the connection closed (EOF)", err)
 	}
 	if err := c.Close(); err != nil {
 		t.Fatalf("second Close = %v, want nil", err)
 	}
 	if c.stop() {
 		t.Fatal("context hook is still registered after Close")
+	}
+}
+
+// closeWithin fails the test if Close takes longer than limit.
+func closeWithin(t *testing.T, c *Conn, limit time.Duration) {
+	t.Helper()
+	closed := make(chan error, 1)
+	go func() { closed <- c.Close() }()
+	select {
+	case <-closed:
+	case <-time.After(limit):
+		t.Fatalf("Close blocked for over %s", limit)
+	}
+}
+
+// The repository closes a removed session while lookups wait on it: Close must
+// not wait for a close handshake that a vanished client never answers.
+func TestNewConn_CloseDoesNotWaitForUnresponsivePeer(t *testing.T) {
+	_, client := wsPair(t) // the server end never reads, so it never answers a close frame
+	c := NewConn(context.Background(), client, nil, nil, settings.DefaultEthernetMTU)
+	closeWithin(t, c, time.Second)
+}
+
+// A client that stopped reading leaves the session sender blocked in Write;
+// closing the session must release that write at once.
+func TestNewConn_CloseReleasesBlockedWrite(t *testing.T) {
+	_, client := wsPair(t) // the server end never reads, so socket buffers fill up
+	c := NewConn(context.Background(), client, nil, nil, settings.DefaultEthernetMTU)
+	writeErr := make(chan error, 1)
+	go func() {
+		packet := make([]byte, settings.DefaultEthernetMTU)
+		for {
+			if _, err := c.Write(packet); err != nil {
+				writeErr <- err
+				return
+			}
+		}
+	}()
+	time.Sleep(200 * time.Millisecond) // let the writer fill the buffers and block
+
+	closeWithin(t, c, time.Second)
+	select {
+	case err := <-writeErr:
+		if err == nil {
+			t.Fatal("blocked Write returned nil after Close")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close did not release the blocked Write")
 	}
 }
 
