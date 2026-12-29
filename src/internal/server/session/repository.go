@@ -78,7 +78,7 @@ func (r *Repository) promoteLocked(peer *Peer) {
 	}
 	// Index internal address for O(1) peer lookup (e.g. primary IPv4 address)
 	if old, ok := r.ip2Peer[peer.internalIP.Unmap()]; ok && old != peer {
-		slog.Info("replacing existing session", "internal_ip", old.internalIP.Unmap())
+		slog.Info("replacing existing session", "peer", old)
 		r.deleteLocked(old)
 	}
 	// Index allowed addresses for O(1) peer lookup (e.g. secondary IPv6 address)
@@ -252,8 +252,13 @@ func (r *Repository) ReapIdlePeersLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if count := r.reapIdle(settings.ServerIdleTimeout); count > 0 {
-				slog.Info("reaped idle sessions", "count", count)
+			reapedPeers := r.reapIdle(settings.ServerIdleTimeout)
+			for _, peer := range reapedPeers {
+				slog.Info(
+					"reaped idle session",
+					"idle_for", time.Since(peer.LastActivity()).Round(time.Second),
+					"peer", peer,
+				)
 			}
 		}
 	}
@@ -262,7 +267,7 @@ func (r *Repository) ReapIdlePeersLoop(ctx context.Context) {
 // reapIdle deletes all sessions whose last activity is older than timeout.
 // Safe to call concurrently; acquires write lock internally.
 // pubKeyToPeers holds every staged peer: all transports register peers with a client public key.
-func (r *Repository) reapIdle(timeout time.Duration) int {
+func (r *Repository) reapIdle(timeout time.Duration) []*Peer {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	cutoff := time.Now().Add(-timeout)
@@ -277,5 +282,5 @@ func (r *Repository) reapIdle(timeout time.Duration) int {
 	for _, peer := range idle {
 		r.deleteLocked(peer)
 	}
-	return len(idle)
+	return idle
 }

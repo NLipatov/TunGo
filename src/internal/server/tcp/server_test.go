@@ -731,3 +731,82 @@ func TestRunTransport_ShutdownEndsAcceptPause(t *testing.T) {
 		}
 	})
 }
+
+// silentConn is a client that stays connected and sends nothing: Read blocks
+// until the connection is closed.
+type silentConn struct {
+	tcpRegConn
+	done      chan struct{}
+	closeOnce sync.Once
+}
+
+func newSilentConn() *silentConn {
+	return &silentConn{
+		tcpRegConn: tcpRegConn{remoteAddr: &net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 12345}},
+		done:       make(chan struct{}),
+	}
+}
+
+func (c *silentConn) Read([]byte) (int, error) {
+	<-c.done
+	return 0, net.ErrClosed
+}
+
+func (c *silentConn) Close() error {
+	c.closeOnce.Do(func() { close(c.done) })
+	return c.tcpRegConn.Close()
+}
+
+// Nothing bounds a client read: when the server stops, it has to close the
+// session itself, or a silent client keeps its socket and goroutines.
+func TestServer_ShutdownClosesSilentClient(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cf := &tcpRegCryptoFactory{
+		crypto: tcpRegCrypto{},
+		ctrl:   rekey.NewStateMachine(tcpRegEpochManager{}, []byte("c2s"), []byte("s2c")),
+	}
+	peers := session.NewRepository()
+	server := &Server{
+		ctx:   ctx,
+		peers: peers,
+		mtu:   settings.DefaultEthernetMTU,
+		registrar: newRegistrar(
+			&tcpRegResponder{clientID: 1}, cf.FromHandshake, peers,
+			netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{},
+			settings.DefaultEthernetMTU,
+		),
+	}
+	conn := newSilentConn()
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		server.serveClient(conn)
+	}()
+
+	internal := netip.MustParseAddr("10.0.0.2")
+	deadline := time.Now().Add(testWaitTimeout)
+	for {
+		if _, err := peers.FindByDestinationIP(internal); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("client was not registered")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	cancel()
+
+	select {
+	case <-served:
+	case <-time.After(testWaitTimeout):
+		t.Fatal("serveClient kept reading from a silent client after the server stopped")
+	}
+	if !conn.closed.Load() {
+		t.Error("the client connection was left open")
+	}
+	if _, err := peers.FindByDestinationIP(internal); !errors.Is(err, session.ErrNotFound) {
+		t.Errorf("the session outlived the server: %v", err)
+	}
+}

@@ -162,13 +162,13 @@ func (r *registrar) registerClient(key registrationKey, reg registration) {
 
 	internalIP, allocErr := addressing.AllocateClientIP(r.interfaceSubnet, clientID)
 	if allocErr != nil {
-		slog.Error("UDP host IP allocation failed", "client", clientAddrPort.Addr().Unmap(), "err", allocErr)
+		slog.Error("UDP host IP allocation failed", "external_addr", session.UnmapAddrPort(clientAddrPort).String(), "err", allocErr)
 		return
 	}
 
 	cryptoSession, epochController, err := r.newCrypto(h, true)
 	if err != nil {
-		slog.Error("failed to init UDP crypto session", "client", clientAddrPort.Addr().Unmap(), "err", err)
+		slog.Error("failed to init UDP crypto session", "external_addr", session.UnmapAddrPort(clientAddrPort).String(), "err", err)
 		return
 	}
 	var rekeyCoordinator *rekey.ServerRekeyCoordinator
@@ -187,12 +187,12 @@ func (r *registrar) registerClient(key registrationKey, reg registration) {
 			allowedIPs = append(allowedIPs, netip.PrefixFrom(ipv6Addr, 128))
 		}
 	}
-
+	sender := newPeerSender(regTransport, cryptoSession)
 	peer := session.NewPeerWithAuth(
-		cryptoSession, rekeyCoordinator, internalIP, clientAddrPort, clientPubKey, allowedIPs, newPeerSender(regTransport, cryptoSession),
+		cryptoSession, rekeyCoordinator, internalIP, clientAddrPort, clientPubKey, allowedIPs, sender,
 	)
 	r.sessionRepo.Stage(peer)
-	slog.Info("UDP client registered", "client", clientAddrPort.Addr(), "internal_ip", internalIP)
+	slog.Info("UDP client registered", "peer", peer)
 }
 
 func (r *registrar) removeRegistration(key registrationKey, reg registration) {

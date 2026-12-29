@@ -110,13 +110,16 @@ func (s *Server) runTransport() error {
 func (s *Server) serveClient(conn net.Conn) {
 	peer, sender, transport, err := s.registrar.registerClient(s.ctx, conn)
 	if err != nil {
-		slog.Warn("failed to register client", "err", err)
+		slog.Warn("failed to register client", "external_addr", conn.RemoteAddr().String(), "err", err)
 		return
 	}
-	defer func() {
+	stop := context.AfterFunc(s.ctx, func() {
 		s.peers.Delete(peer)
-		_ = transport.Close()
-		slog.Info("client disconnected", "peer", peer.ExternalAddrPort())
+	})
+	defer func() {
+		stop()
+		s.peers.Delete(peer)
+		slog.Info("client disconnected", "peer", peer)
 	}()
 	buffer := make([]byte, tcptransport.FrameBudget(s.mtu))
 	for {
@@ -126,7 +129,7 @@ func (s *Server) serveClient(conn net.Conn) {
 		n, err := transport.Read(buffer)
 		if err != nil {
 			if !errors.Is(err, io.EOF) {
-				slog.Warn("failed to read from client", "err", err)
+				slog.Warn("failed to read from client", "err", err, "peer", peer)
 			}
 			return
 		}
@@ -136,7 +139,7 @@ func (s *Server) serveClient(conn net.Conn) {
 			return
 		}
 		if err != nil {
-			slog.Warn("failed to handle client frame", "err", err)
+			slog.Warn("failed to handle client frame", "err", err, "peer", peer)
 			return
 		}
 	}
@@ -203,9 +206,9 @@ func (s *Server) runTun() error {
 		case err == nil:
 		case errors.Is(err, tcptransport.ErrSenderClosed), errors.Is(err, session.ErrPeerClosed):
 		case errors.Is(err, tcptransport.ErrWriteFailed), errors.Is(err, tcptransport.ErrSendQueueFull):
-			slog.Debug("failed to send packet to peer", "peer", peer.ExternalAddrPort(), "err", err)
+			slog.Debug("failed to send packet to peer", "peer", peer, "err", err)
 		default:
-			slog.Warn("dropping peer after send failure", "peer", peer.ExternalAddrPort(), "err", err)
+			slog.Warn("dropping peer after send failure", "peer", peer, "err", err)
 			s.peers.Delete(peer)
 		}
 	}

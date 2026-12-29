@@ -1,7 +1,9 @@
 package session
 
 import (
+	"bytes"
 	"errors"
+	"log/slog"
 	"net/netip"
 	"sync"
 	"testing"
@@ -216,8 +218,8 @@ func TestRepository_RevocationAndIdleReaping(t *testing.T) {
 	activate(t, repo, active)
 	activate(t, repo, idle)
 
-	if count := repo.reapIdle(time.Minute); count != 1 || !idle.IsClosed() {
-		t.Fatalf("reaped=%d idleClosed=%v", count, idle.IsClosed())
+	if reaped := repo.reapIdle(time.Minute); len(reaped) != 1 || reaped[0] != idle || !idle.IsClosed() {
+		t.Fatalf("reaped=%v idleClosed=%v, want only the idle peer", reaped, idle.IsClosed())
 	}
 	if count := repo.TerminateByPubKey(pubKey); count != 1 || !active.IsClosed() {
 		t.Fatalf("revoked=%d activeClosed=%v", count, active.IsClosed())
@@ -241,8 +243,8 @@ func TestRepository_ReapIdleClosesStreamPeers(t *testing.T) {
 		activate(t, repo, idle)
 		idle.lastActivity.Store(time.Now().Add(-time.Hour).Unix())
 
-		if count := repo.reapIdle(time.Minute); count != 1 {
-			t.Fatalf("reaped %d sessions, want 1", count)
+		if reaped := repo.reapIdle(time.Minute); len(reaped) != 1 {
+			t.Fatalf("reaped %d sessions, want 1", len(reaped))
 		}
 		if !idle.IsClosed() || !egress.closed {
 			t.Fatalf("idle stream session left open: closed=%v senderClosed=%v", idle.IsClosed(), egress.closed)
@@ -265,8 +267,8 @@ func TestRepository_ReapIdleClosesStreamPeers(t *testing.T) {
 			t.Fatal("setup: the staged peer must wait behind the active session")
 		}
 
-		if count := repo.reapIdle(time.Minute); count != 1 {
-			t.Fatalf("reaped %d sessions, want 1", count)
+		if reaped := repo.reapIdle(time.Minute); len(reaped) != 1 {
+			t.Fatalf("reaped %d sessions, want 1", len(reaped))
 		}
 		if !staged.IsClosed() || !stagedEgress.closed {
 			t.Fatalf("idle staged session left open: closed=%v senderClosed=%v", staged.IsClosed(), stagedEgress.closed)
@@ -292,8 +294,8 @@ func TestRepository_ReapIdleKeepsActiveSessions(t *testing.T) {
 	idle.lastActivity.Store(time.Now().Add(-time.Hour).Unix())
 	recent.lastActivity.Store(time.Now().Add(-30 * time.Second).Unix())
 
-	if count := repo.reapIdle(time.Minute); count != 1 || !idle.IsClosed() {
-		t.Fatalf("reaped=%d idleClosed=%v, want only the idle session", count, idle.IsClosed())
+	if reaped := repo.reapIdle(time.Minute); len(reaped) != 1 || reaped[0] != idle || !idle.IsClosed() {
+		t.Fatalf("reaped=%v idleClosed=%v, want only the idle session", reaped, idle.IsClosed())
 	}
 	if recent.IsClosed() {
 		t.Fatal("a session active within the timeout was reaped")
@@ -467,5 +469,22 @@ func TestRepository_RevokedStagedPeerIsNotPromoted(t *testing.T) {
 	}
 	if got, err := repo.FindByDestinationIP(netip.MustParseAddr("10.0.0.2")); err != nil || got != owner {
 		t.Fatalf("a revoked peer must not take the internal address: peer=%p err=%v", got, err)
+	}
+}
+
+// A dual-stack listener reports IPv4 clients as IPv4-mapped IPv6 addresses;
+// logs show them as plain IPv4, with the port that tells NATed clients apart.
+func TestPeer_LogValueUnmapsAddresses(t *testing.T) {
+	peer := NewPeer(&testCrypto{}, nil,
+		netip.MustParseAddr("::ffff:10.0.0.2"),
+		netip.MustParseAddrPort("[::ffff:192.0.2.1]:57696"),
+		&testEgress{})
+	var out bytes.Buffer
+	slog.New(slog.NewTextHandler(&out, nil)).Info("event", "peer", peer)
+
+	for _, want := range []string{"peer.external_addr=192.0.2.1:57696", "peer.internal_ip=10.0.0.2"} {
+		if !bytes.Contains(out.Bytes(), []byte(want)) {
+			t.Errorf("log line lacks %q:\n%s", want, &out)
+		}
 	}
 }

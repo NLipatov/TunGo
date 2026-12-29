@@ -321,9 +321,9 @@ func (s *Server) peerSend(peer *session.Peer, payload []byte) {
 	case err == nil:
 	case errors.Is(err, session.ErrPeerClosed):
 	case errors.Is(err, session.ErrTransportWrite):
-		slog.Debug("failed to send packet to peer", "peer", peer.ExternalAddrPort(), "err", err)
+		slog.Debug("failed to send packet to peer", "peer", peer, "err", err)
 	default:
-		slog.Warn("dropping peer after send failure", "peer", peer.ExternalAddrPort(), "err", err)
+		slog.Warn("dropping peer after send failure", "peer", peer, "err", err)
 		s.peers.Delete(peer)
 	}
 }

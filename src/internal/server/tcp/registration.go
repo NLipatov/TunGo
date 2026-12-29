@@ -72,7 +72,7 @@ func newRegistrar(
 // the framing transport. The caller is responsible for driving the
 // packet loop using the returned peer and transport.
 func (r *registrar) registerClient(ctx context.Context, conn net.Conn) (*session.Peer, *tcptransport.Sender, io.ReadCloser, error) {
-	slog.Info("TCP client connected", "remote_addr", conn.RemoteAddr())
+	slog.Info("TCP client connected", "external_addr", conn.RemoteAddr().String())
 
 	// Extract remote address early — needed for cookie IP binding during
 	// the handshake (DoS protection) and later for session tracking.
@@ -107,7 +107,6 @@ func (r *registrar) registerClient(ctx context.Context, conn net.Conn) (*session
 		_ = framedConn.Close()
 		return nil, nil, nil, fmt.Errorf("client %s IP allocation failed: %w", conn.RemoteAddr(), allocErr)
 	}
-	slog.Info("TCP client registered", "remote_addr", conn.RemoteAddr(), "internal_ip", internalIP)
 
 	cryptoSession, epochController, err := r.newCrypto(h, true)
 	if err != nil {
@@ -137,5 +136,6 @@ func (r *registrar) registerClient(ctx context.Context, conn net.Conn) (*session
 		cryptoSession, rekeyCoordinator, internalIP, tcpAddr.AddrPort(), clientPubKey, allowedIPs, sender,
 	)
 	r.sessionRepo.Stage(peer)
+	slog.Info("TCP client registered", "peer", peer)
 	return peer, sender, framedConn, nil
 }

@@ -615,7 +615,7 @@ func TestRegisterClient_KeepsExistingSessionUntilPromoted(t *testing.T) {
 	)
 	existing := session.NewPeerWithAuth(
 		udpRegCrypto{routeID: 1}, staleRekey, internalIP, netip.MustParseAddrPort("192.168.1.10:1234"), nil, nil,
-		newPeerSender(io.Discard, udpRegCrypto{}),
+		newPeerSender(&sessionConn{Writer: io.Discard}, udpRegCrypto{}),
 	)
 	repo.Stage(existing)
 	repo.Promote(existing)

@@ -381,7 +381,7 @@ func TestServer_RunTunRoutesPacketDirectlyToPeer(t *testing.T) {
 	copy(packet, ipv4Packet(netip.MustParseAddr("1.1.1.1"), internal))
 	tun := &testTun{packet: packet}
 	writer := &captureWriter{}
-	peer := session.NewPeer(&passthroughCrypto{}, nil, internal, netip.MustParseAddrPort("192.0.2.1:1"), newPeerSender(writer, &passthroughCrypto{}))
+	peer := session.NewPeer(&passthroughCrypto{}, nil, internal, netip.MustParseAddrPort("192.0.2.1:1"), newPeerSender(&sessionConn{Writer: writer}, &passthroughCrypto{}))
 	peers := session.NewRepository()
 	activatePeer(t, peers, peer)
 	server := &Server{ctx: context.Background(), tun: tun, peers: peers, mtu: settings.MaximumMTU}
@@ -422,7 +422,7 @@ func TestServer_RunTunSendFailure(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			internal := netip.MustParseAddr("10.0.0.2")
 			tun := &testTun{packet: ipv4Packet(netip.MustParseAddr("1.1.1.1"), internal)}
-			peer := session.NewPeer(tt.crypto, nil, internal, netip.MustParseAddrPort("192.0.2.1:1"), newPeerSender(tt.writer, tt.crypto))
+			peer := session.NewPeer(tt.crypto, nil, internal, netip.MustParseAddrPort("192.0.2.1:1"), newPeerSender(&sessionConn{Writer: tt.writer}, tt.crypto))
 			peers := session.NewRepository()
 			activatePeer(t, peers, peer)
 			server := &Server{ctx: context.Background(), tun: tun, peers: peers, mtu: settings.MaximumMTU}
@@ -447,7 +447,7 @@ func newServiceTestServer(mtu int) *Server {
 
 func TestServer_PingDoesNotRequireRekey(t *testing.T) {
 	writer := &captureWriter{}
-	peer := session.NewPeer(&passthroughCrypto{}, nil, netip.Addr{}, netip.AddrPort{}, newPeerSender(writer, &passthroughCrypto{}))
+	peer := session.NewPeer(&passthroughCrypto{}, nil, netip.Addr{}, netip.AddrPort{}, newPeerSender(&sessionConn{Writer: writer}, &passthroughCrypto{}))
 	server := newServiceTestServer(settings.DefaultMTU)
 	ping := make([]byte, 3)
 	if _, err := servicepacket.Put(ping, servicepacket.Ping, nil); err != nil {
@@ -477,7 +477,7 @@ func TestServer_RekeySendsAckWithoutPrematureUDPActivation(t *testing.T) {
 	fsm := rekey.NewStateMachine(&epochManager{}, bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32))
 	coordinator := tunnelrekey.NewServerRekeyCoordinator(fsm, nil)
 	writer := &captureWriter{}
-	peer := session.NewPeer(&passthroughCrypto{}, coordinator, netip.Addr{}, netip.AddrPort{}, newPeerSender(writer, &passthroughCrypto{}))
+	peer := session.NewPeer(&passthroughCrypto{}, coordinator, netip.Addr{}, netip.AddrPort{}, newPeerSender(&sessionConn{Writer: writer}, &passthroughCrypto{}))
 	server := newServiceTestServer(settings.DefaultMTU)
 
 	handled, err := server.handleService(peer, 0, init)
@@ -504,7 +504,7 @@ func TestServer_NoiseRekeySendsAckWithoutPrematureUDPActivation(t *testing.T) {
 			fsm := rekey.NewStateMachine(&epochManager{}, bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32))
 			coordinator := tunnelrekey.NewServerRekeyCoordinator(fsm, rekeyResponder{pattern: &pattern})
 			writer := &captureWriter{}
-			peer := session.NewPeer(&passthroughCrypto{}, coordinator, netip.Addr{}, netip.AddrPort{}, newPeerSender(writer, &passthroughCrypto{}))
+			peer := session.NewPeer(&passthroughCrypto{}, coordinator, netip.Addr{}, netip.AddrPort{}, newPeerSender(&sessionConn{Writer: writer}, &passthroughCrypto{}))
 			server := newServiceTestServer(settings.DefaultMTU)
 
 			handled, err := server.handleService(peer, 0, init)
@@ -545,7 +545,7 @@ func TestServer_RekeyAckV3FragmentsFitDatagramBudget(t *testing.T) {
 			fsm := rekey.NewStateMachine(&epochManager{}, bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32))
 			coordinator := tunnelrekey.NewServerRekeyCoordinator(fsm, rekeyResponder{pattern: &pattern, msg2: msg2})
 			writer := &captureWriter{}
-			peer := session.NewPeer(&passthroughCrypto{}, coordinator, netip.Addr{}, netip.AddrPort{}, newPeerSender(writer, &passthroughCrypto{}))
+			peer := session.NewPeer(&passthroughCrypto{}, coordinator, netip.Addr{}, netip.AddrPort{}, newPeerSender(&sessionConn{Writer: writer}, &passthroughCrypto{}))
 			server := newServiceTestServer(mtu)
 
 			if handled, err := server.handleService(peer, 0, init); err != nil || !handled {
