@@ -902,3 +902,75 @@ func TestServer_ServeClientFrameErrorEndsSession(t *testing.T) {
 		})
 	}
 }
+
+// A client that keeps pinging but never reads the replies blocks the session's
+// writer, then its reader once the control queue is full. Neither has a deadline:
+// the idle reaper has to end the session.
+func TestServer_ReaperEndsSessionOfClientThatStoppedReading(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		// The reaper finds sessions by client key, so the handshake is a real one.
+		realClient := newTCPRegRealClient(t, 1)
+		peers := session.NewRepository()
+		server := &Server{
+			ctx:       ctx,
+			peers:     peers,
+			mtu:       settings.DefaultEthernetMTU,
+			registrar: newTCPRegRealRegistrar(realClient, peers, netip.Prefix{}),
+		}
+		go peers.ReapIdlePeersLoop(ctx)
+
+		// Pipe writes have no buffer, so the first unread reply blocks the server.
+		client, serverEnd := net.Pipe()
+		defer func() { _ = client.Close() }()
+		served := make(chan struct{})
+		go func() {
+			defer close(served)
+			server.serveClient(tcpRegPipeConn{serverEnd})
+		}()
+		if err := realClient.handshake(client); err != nil {
+			t.Fatal(err)
+		}
+
+		// The test crypto passes frames through, so a padded ping is a valid frame.
+		ping := make([]byte, chacha20.TCPOverhead+servicepacket.HeaderLen)
+		if _, err := servicepacket.Put(ping, servicepacket.Ping, nil); err != nil {
+			t.Fatal(err)
+		}
+		var pings atomic.Int32
+		go func() {
+			for {
+				if _, err := client.Write(lengthPrefixed(ping)); err != nil {
+					return
+				}
+				pings.Add(1)
+				time.Sleep(100 * time.Millisecond)
+			}
+		}()
+
+		time.Sleep(2 * time.Second)
+		stuckAt := pings.Load()
+		time.Sleep(2 * time.Second)
+		if got := pings.Load(); stuckAt == 0 || got != stuckAt {
+			t.Fatalf("server took %d, then %d pings; want its reader blocked", stuckAt, got)
+		}
+		select {
+		case <-served:
+			t.Fatal("session ended before it was idle")
+		default:
+		}
+
+		time.Sleep(settings.ServerIdleTimeout + settings.IdleReaperInterval)
+		synctest.Wait()
+
+		select {
+		case <-served:
+		default:
+			t.Fatal("the session of a client that stopped reading was never released")
+		}
+		if _, err := peers.FindByDestinationIP(netip.MustParseAddr("10.0.0.2")); !errors.Is(err, session.ErrNotFound) {
+			t.Errorf("the session outlived the reaper: %v", err)
+		}
+	})
+}
