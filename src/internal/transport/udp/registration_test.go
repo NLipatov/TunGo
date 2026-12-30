@@ -103,7 +103,7 @@ func TestRegistrationConn_Write_Error(t *testing.T) {
 // ReadMessage returns the queue's message as it is.
 func TestRegistrationConn_ReadMessage_OK(t *testing.T) {
 	q := &mockQueue{messages: [][]byte{{0xaa, 0xbb, 0xcc}}}
-	adapter := NewRegistrationConn(nil, netip.MustParseAddrPort("10.0.0.1:8888"), netip.MustParseAddr("192.0.2.1"), q)
+	adapter := NewRegistrationConn(listenRegistrationUDP(t), netip.MustParseAddrPort("10.0.0.1:8888"), netip.MustParseAddr("192.0.2.1"), q)
 
 	msg, err := adapter.ReadMessage()
 	if err != nil {
@@ -117,7 +117,7 @@ func TestRegistrationConn_ReadMessage_OK(t *testing.T) {
 // ReadMessage forwards errors from the queue.
 func TestRegistrationConn_ReadMessage_Error(t *testing.T) {
 	q := &mockQueue{readErr: io.EOF}
-	adapter := NewRegistrationConn(nil, netip.MustParseAddrPort("10.0.0.1:7777"), netip.MustParseAddr("192.0.2.1"), q)
+	adapter := NewRegistrationConn(listenRegistrationUDP(t), netip.MustParseAddrPort("10.0.0.1:7777"), netip.MustParseAddr("192.0.2.1"), q)
 
 	if _, err := adapter.ReadMessage(); !errors.Is(err, io.EOF) {
 		t.Fatalf("expected EOF, got %v", err)
@@ -149,7 +149,7 @@ func TestRegistrationConn_SetAddrPort(t *testing.T) {
 	q := &mockQueue{}
 	original := netip.MustParseAddrPort("10.0.0.1:9999")
 	updated := netip.MustParseAddrPort("10.0.0.2:8888")
-	adapter := NewRegistrationConn(nil, original, netip.MustParseAddr("192.0.2.1"), q)
+	adapter := NewRegistrationConn(listenRegistrationUDP(t), original, netip.MustParseAddr("192.0.2.1"), q)
 
 	adapter.SetAddrPort(updated)
 

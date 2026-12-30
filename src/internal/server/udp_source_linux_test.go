@@ -155,9 +155,7 @@ func TestUDPRepliesUseRequestDestination(t *testing.T) {
 				}
 			}
 			payload := []byte("packet sent through Peer")
-			frame := make([]byte, chacha20.UDPPayloadOffset+len(payload), chacha20.UDPOverhead+len(payload))
-			copy(frame[chacha20.UDPPayloadOffset:], payload)
-			if err := peer.Send(frame); err != nil {
+			if err := peer.Send(payload); err != nil {
 				t.Fatal(err)
 			}
 			receive := func(conn *net.UDPConn) []byte {
