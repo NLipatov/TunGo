@@ -214,7 +214,7 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 
 func TestNewRegistrar_CreatesEmptyRegistrations(t *testing.T) {
 	ctx := context.Background()
-	r := newRegistrar(ctx, nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
+	r := newRegistrar(ctx, nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultMTU)
 	if r == nil {
 		t.Fatal("expected non-nil registrar")
 	}
@@ -224,7 +224,7 @@ func TestNewRegistrar_CreatesEmptyRegistrations(t *testing.T) {
 }
 
 func TestGetOrCreateRegistration_CreatesNew(t *testing.T) {
-	r := newRegistrar(context.Background(), nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
+	r := newRegistrar(context.Background(), nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultMTU)
 	key := registrationKey{clientAddrPort: netip.MustParseAddrPort("192.168.1.1:1234"), serverAddr: netip.MustParseAddr("192.0.2.1")}
 
 	reg := r.getOrCreateRegistration(key)
@@ -239,7 +239,7 @@ func TestGetOrCreateRegistration_CreatesNew(t *testing.T) {
 // A registration lives for the handshake budget from its first packet: the
 // budget covers fragment assembly as well as the handshake.
 func TestGetOrCreateRegistration_ContextHasHandshakeBudget(t *testing.T) {
-	r := newRegistrar(context.Background(), nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
+	r := newRegistrar(context.Background(), nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultMTU)
 	before := time.Now()
 	reg := r.getOrCreateRegistration(registrationKeyN(0))
 
@@ -253,7 +253,7 @@ func TestGetOrCreateRegistration_ContextHasHandshakeBudget(t *testing.T) {
 }
 
 func TestCloseAll_ClearsRegistrations(t *testing.T) {
-	r := newRegistrar(context.Background(), nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
+	r := newRegistrar(context.Background(), nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultMTU)
 	reg1 := r.getOrCreateRegistration(registrationKey{clientAddrPort: netip.MustParseAddrPort("192.168.1.1:1234"), serverAddr: netip.MustParseAddr("192.0.2.1")})
 	reg2 := r.getOrCreateRegistration(registrationKey{clientAddrPort: netip.MustParseAddrPort("192.168.1.2:5678"), serverAddr: netip.MustParseAddr("192.0.2.1")})
 	if registrationCount(r) != 2 {
@@ -292,7 +292,7 @@ func TestEnqueuePacket_CreatesQueueAndStartsRegistration(t *testing.T) {
 		ctrl:   rekey.NewStateMachine(udpRegEpochManager{}, []byte("c2s"), []byte("s2c")),
 	}
 
-	r := newRegistrar(ctx, listener, repo, responder, cf.FromHandshake, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
+	r := newRegistrar(ctx, listener, repo, responder, cf.FromHandshake, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultMTU)
 
 	r.enqueuePacket(key, []byte("hello"))
 
@@ -313,7 +313,7 @@ func TestRegisterClient_Success(t *testing.T) {
 		ctrl:   rekey.NewStateMachine(udpRegEpochManager{}, []byte("c2s"), []byte("s2c")),
 	}
 
-	r := newRegistrar(ctx, listener, repo, responder, cf.FromHandshake, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
+	r := newRegistrar(ctx, listener, repo, responder, cf.FromHandshake, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultMTU)
 
 	reg := r.getOrCreateRegistration(key)
 	q := reg.queue
@@ -360,7 +360,7 @@ func TestRegisterClient_CryptoFactoryError_FailsGracefully(t *testing.T) {
 	responder := &udpRegResponder{clientID: 1}
 	cf := &udpRegCryptoFactory{err: errors.New("crypto failed")}
 
-	r := newRegistrar(ctx, listener, repo, responder, cf.FromHandshake, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
+	r := newRegistrar(ctx, listener, repo, responder, cf.FromHandshake, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultMTU)
 
 	reg := r.getOrCreateRegistration(key)
 	q := reg.queue
@@ -401,7 +401,7 @@ func TestRegisterClient_NegativeClientID_FailsAllocation(t *testing.T) {
 		ctrl:   rekey.NewStateMachine(udpRegEpochManager{}, []byte("c2s"), []byte("s2c")),
 	}
 
-	r := newRegistrar(ctx, listener, repo, responder, cf.FromHandshake, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
+	r := newRegistrar(ctx, listener, repo, responder, cf.FromHandshake, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultMTU)
 
 	reg := r.getOrCreateRegistration(key)
 	q := reg.queue
@@ -441,7 +441,7 @@ func queueClosed(q *registrationQueue) bool {
 // so junk from spoofed addresses cannot lock out real clients. The evicted
 // registration leaves the table, so the ring bounds it.
 func TestGetOrCreateRegistration_FullTableEvictsOldest(t *testing.T) {
-	r := newRegistrar(context.Background(), nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
+	r := newRegistrar(context.Background(), nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultMTU)
 	regs := make([]registration, maxConcurrentRegistrations)
 	for i := range regs {
 		regs[i] = r.getOrCreateRegistration(registrationKeyN(i))
@@ -475,7 +475,7 @@ func TestGetOrCreateRegistration_FullTableEvictsOldest(t *testing.T) {
 
 // A packet for an existing registration does not take a ring slot.
 func TestGetOrCreateRegistration_ExistingKeyDoesNotEvict(t *testing.T) {
-	r := newRegistrar(context.Background(), nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
+	r := newRegistrar(context.Background(), nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultMTU)
 	first := r.getOrCreateRegistration(registrationKeyN(0))
 	for i := 1; i < maxConcurrentRegistrations; i++ {
 		r.getOrCreateRegistration(registrationKeyN(i))
@@ -491,7 +491,7 @@ func TestGetOrCreateRegistration_ExistingKeyDoesNotEvict(t *testing.T) {
 // A late removal of an old registration, such as its AfterFunc running after
 // closeAll, must not remove or close a newer registration of the same key.
 func TestRemoveRegistration_KeepsNewerRegistrationOfSameKey(t *testing.T) {
-	r := newRegistrar(context.Background(), nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
+	r := newRegistrar(context.Background(), nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultMTU)
 	key := registrationKeyN(0)
 	old := r.getOrCreateRegistration(key)
 	r.closeAll()
@@ -511,7 +511,7 @@ func TestRemoveRegistration_KeepsNewerRegistrationOfSameKey(t *testing.T) {
 }
 
 func TestRemoveRegistration_RemovesClosesAndCancelsOwnRegistration(t *testing.T) {
-	r := newRegistrar(context.Background(), nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
+	r := newRegistrar(context.Background(), nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultMTU)
 	key := registrationKeyN(0)
 	reg := r.getOrCreateRegistration(key)
 
@@ -527,7 +527,7 @@ func TestRemoveRegistration_RemovesClosesAndCancelsOwnRegistration(t *testing.T)
 // are removed when the server stops.
 func TestRegistration_ContextEndRemovesRegistrationWithoutGoroutine(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	r := newRegistrar(ctx, nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
+	r := newRegistrar(ctx, nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultMTU)
 	datagrams := taggedFragments(t, testHandshakeMessage(1337), 1232)
 	r.enqueuePacket(registrationKeyN(0), datagrams[0]) // the last fragment never arrives
 	reg := r.getOrCreateRegistration(registrationKeyN(0))
@@ -542,6 +542,49 @@ func TestRegistration_ContextEndRemovesRegistrationWithoutGoroutine(t *testing.T
 
 // A registered session keeps the client's key, so revoking the client in the
 // configuration closes it, and gets the client's IPv6 address.
+// A registered peer must be able to send, and stopping the server must stop its
+// sender and delete it, which zeroizes the session keys.
+func TestRegisterClient_RunsSenderUntilServerStops(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	listener, key := registrationTestSockets(t)
+	repo := session.NewRepository()
+	cf := &udpRegCryptoFactory{
+		crypto: udpRegCrypto{},
+		ctrl:   rekey.NewStateMachine(udpRegEpochManager{}, []byte("c2s"), []byte("s2c")),
+	}
+	// The listener doubles as the client: datagrams sent to it can be read back.
+	key.clientAddrPort = listener.LocalAddr().(*net.UDPAddr).AddrPort()
+	r := newRegistrar(ctx, listener, repo, &udpRegResponder{clientID: 1}, cf.FromHandshake, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultMTU)
+	reg := r.getOrCreateRegistration(key)
+	reg.queue.enqueue([]byte("client-hello"))
+	r.registerClient(key, reg)
+	peer, found := repo.GetByRouteID(0)
+	if !found {
+		t.Fatal("expected the session to be registered")
+	}
+
+	if err := peer.Send([]byte("packet")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, settings.DefaultMTU)
+	for {
+		n, err := listener.Read(buf)
+		if err != nil {
+			t.Fatalf("the peer's packet was not sent: %v", err)
+		}
+		if bytes.HasSuffix(buf[:n], []byte("packet")) {
+			break
+		}
+	}
+
+	cancel()
+	waitFor(t, "the peer to be deleted", func() bool {
+		_, found := repo.GetByRouteID(0)
+		return peer.IsClosed() && !found
+	})
+}
+
 func TestRegisterClient_KeepsClientKeyAndIPv6(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -559,6 +602,7 @@ func TestRegisterClient_KeepsClientKeyAndIPv6(t *testing.T) {
 	r := newRegistrar(ctx, listener, repo, responder, cf.FromHandshake,
 		netip.MustParsePrefix("10.0.0.0/24"),
 		netip.MustParsePrefix("fd00::/64"),
+		settings.DefaultMTU,
 	)
 
 	reg := r.getOrCreateRegistration(key)
@@ -607,7 +651,7 @@ func TestRegisterClient_KeepsExistingSessionUntilPromoted(t *testing.T) {
 		ctrl:   rekey.NewStateMachine(udpRegEpochManager{}, []byte("c2s"), []byte("s2c")),
 	}
 
-	r := newRegistrar(ctx, listener, repo, responder, cf.FromHandshake, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
+	r := newRegistrar(ctx, listener, repo, responder, cf.FromHandshake, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultMTU)
 	internalIP := netip.MustParseAddr("10.0.0.2")
 	staleRekey := tunnelrekey.NewServerRekeyCoordinator(
 		rekey.NewStateMachine(udpRegEpochManager{}, []byte("old-c2s"), []byte("old-s2c")),
@@ -615,7 +659,7 @@ func TestRegisterClient_KeepsExistingSessionUntilPromoted(t *testing.T) {
 	)
 	existing := session.NewPeerWithAuth(
 		udpRegCrypto{routeID: 1}, staleRekey, internalIP, netip.MustParseAddrPort("192.168.1.10:1234"), nil, nil,
-		newPeerSender(&sessionConn{Writer: io.Discard}, udpRegCrypto{}),
+		startSender(t, io.Discard, udpRegCrypto{}, settings.DefaultMTU),
 	)
 	repo.Stage(existing)
 	repo.Promote(existing)
@@ -655,7 +699,7 @@ func TestRegisterClient_KeepsExistingSessionUntilPromoted(t *testing.T) {
 }
 
 func TestGetOrCreateRegistration_SecondCallReusesRegistration(t *testing.T) {
-	r := newRegistrar(context.Background(), nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
+	r := newRegistrar(context.Background(), nil, nil, nil, nil, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultMTU)
 	addr := netip.MustParseAddrPort("192.168.1.1:1234")
 	key := registrationKey{clientAddrPort: addr, serverAddr: netip.MustParseAddr("192.0.2.1")}
 
@@ -734,7 +778,7 @@ func newRecordingRegistrar(t *testing.T, responder *recordingResponder) (*regist
 	t.Cleanup(cancel) // ends every registration and its goroutine
 	listener, key := registrationTestSockets(t)
 	return newRegistrar(ctx, listener, session.NewRepository(), responder, nil,
-		netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}), key
+		netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultMTU), key
 }
 
 // Fragments alone start no registration goroutine: it starts once msg1 is
@@ -882,7 +926,7 @@ func TestEnqueuePacket_RegistersFragmentedMLKEMClientThroughRealResponder(t *tes
 		crypto: udpRegCrypto{},
 		ctrl:   rekey.NewStateMachine(udpRegEpochManager{}, []byte("c2s"), []byte("s2c")),
 	}
-	r := newRegistrar(ctx, listener, repo, responder, cf.FromHandshake, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{})
+	r := newRegistrar(ctx, listener, repo, responder, cf.FromHandshake, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultMTU)
 
 	for _, d := range sent.datagrams {
 		r.enqueuePacket(key, d)

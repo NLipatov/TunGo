@@ -14,7 +14,7 @@ import (
 	"tungo/internal/protocol/noise"
 	"tungo/internal/protocol/rekey"
 	"tungo/internal/server/session"
-	transport "tungo/internal/transport/udp"
+	udptransport "tungo/internal/transport/udp"
 )
 
 type responder interface {
@@ -75,6 +75,7 @@ type registrar struct {
 	ringBufferCur int
 
 	responder responder
+	mtu       int
 }
 
 func newRegistrar(
@@ -85,6 +86,7 @@ func newRegistrar(
 	newCrypto newCrypto,
 	interfaceSubnet netip.Prefix,
 	ipv6Subnet netip.Prefix,
+	mtu int,
 ) *registrar {
 	return &registrar{
 		ctx:             ctx,
@@ -96,6 +98,7 @@ func newRegistrar(
 		ipv6Subnet:      ipv6Subnet,
 		registrations:   make(map[registrationKey]registration),
 		ringBuffer:      make([]registration, maxConcurrentRegistrations),
+		mtu:             mtu,
 	}
 }
 
@@ -148,7 +151,7 @@ func (r *registrar) registerClient(key registrationKey, reg registration) {
 	clientAddrPort := key.clientAddrPort
 	// Transport reads packets queued by the UDP receive loop during registration.
 	// and writes responses to the shared UDP socket.
-	regTransport := transport.NewRegistrationConn(r.listenerConn, clientAddrPort, key.serverAddr, reg.queue)
+	regTransport := udptransport.NewRegistrationConn(r.listenerConn, clientAddrPort, key.serverAddr, reg.queue)
 
 	clientID, h, err := r.responder.Respond(reg.ctx, settings.HandshakeTimeBudget, regTransport)
 	if err != nil {
@@ -187,11 +190,16 @@ func (r *registrar) registerClient(key registrationKey, reg registration) {
 			allowedIPs = append(allowedIPs, netip.PrefixFrom(ipv6Addr, 128))
 		}
 	}
-	sender := newPeerSender(regTransport, cryptoSession)
+	sender := udptransport.NewSender(regTransport, cryptoSession, r.mtu)
 	peer := session.NewPeerWithAuth(
 		cryptoSession, rekeyCoordinator, internalIP, clientAddrPort, clientPubKey, allowedIPs, sender,
 	)
 	r.sessionRepo.Stage(peer)
+	go func() {
+		stop := context.AfterFunc(r.ctx, func() { r.sessionRepo.Delete(peer) })
+		defer stop()
+		_ = sender.Run()
+	}()
 	slog.Info("UDP client registered", "peer", peer)
 }
 

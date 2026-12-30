@@ -9,7 +9,9 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/crypto/chacha20poly1305"
@@ -51,6 +53,30 @@ func (w *captureWriter) Write(packet []byte) (int, error) {
 	w.packet = append(w.packet[:0], packet...)
 	w.packets = append(w.packets, append([]byte(nil), packet...))
 	return len(packet), nil
+}
+
+// sessionConn passes each datagram of a batch to a test writer.
+type sessionConn struct{ io.Writer }
+
+func (c *sessionConn) WriteBatch(batch []byte, segmentSize int) error {
+	for datagram := range slices.Chunk(batch, segmentSize) {
+		if _, err := c.Write(datagram); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+func (*sessionConn) Close() error               { return nil }
+func (*sessionConn) SetAddrPort(netip.AddrPort) {}
+
+// startSender runs a sender until the test ends. In a synctest bubble,
+// synctest.Wait returns once it has written every queued packet.
+func startSender(t *testing.T, writer io.Writer, crypto chacha20.Crypto, mtu int) *transport.Sender {
+	t.Helper()
+	sender := transport.NewSender(&sessionConn{writer}, crypto, mtu)
+	go func() { _ = sender.Run() }()
+	t.Cleanup(func() { _ = sender.Close() })
+	return sender
 }
 
 // assembleAck reassembles the service packet the server sent as Fragment
@@ -214,7 +240,7 @@ func TestServer_HandleDatagramLooksUpPeerByRouteID(t *testing.T) {
 func TestServer_ScreensWholeDatagramsBeforeRegistration(t *testing.T) {
 	responder := newRecordingResponder()
 	responder.rejects = true
-	r := newRegistrar(t.Context(), nil, nil, responder, nil, netip.Prefix{}, netip.Prefix{})
+	r := newRegistrar(t.Context(), nil, nil, responder, nil, netip.Prefix{}, netip.Prefix{}, settings.DefaultMTU)
 	server := &Server{peers: session.NewRepository(), registrar: r, responder: responder}
 	remote := netip.MustParseAddrPort("192.0.2.1:51820")
 
@@ -240,7 +266,7 @@ func TestServer_ScreensWholeDatagramsBeforeRegistration(t *testing.T) {
 }
 
 func TestServer_RegistrationRequiresDestination(t *testing.T) {
-	r := newRegistrar(t.Context(), nil, nil, nil, nil, netip.Prefix{}, netip.Prefix{})
+	r := newRegistrar(t.Context(), nil, nil, nil, nil, netip.Prefix{}, netip.Prefix{}, settings.DefaultMTU)
 	server := &Server{peers: session.NewRepository(), registrar: r, responder: acceptingResponder{}}
 	frame := make([]byte, chacha20.UDPOverhead)
 	remote := netip.MustParseAddrPort("192.0.2.1:51820")
@@ -329,7 +355,7 @@ func TestServer_RunTransportRegistersUnknownPeerAndClosesRegistrationsOnCancel(t
 	r := newRegistrar(
 		context.Background(), conn, session.NewRepository(),
 		h, nil,
-		netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{},
+		netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultMTU,
 	)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -376,25 +402,29 @@ func TestServer_RunTransportRegistersUnknownPeerAndClosesRegistrationsOnCancel(t
 }
 
 func TestServer_RunTunRoutesPacketDirectlyToPeer(t *testing.T) {
-	internal := netip.MustParseAddr("10.0.0.2")
-	packet := make([]byte, settings.MaximumMTU)
-	copy(packet, ipv4Packet(netip.MustParseAddr("1.1.1.1"), internal))
-	tun := &testTun{packet: packet}
-	writer := &captureWriter{}
-	peer := session.NewPeer(&passthroughCrypto{}, nil, internal, netip.MustParseAddrPort("192.0.2.1:1"), newPeerSender(&sessionConn{Writer: writer}, &passthroughCrypto{}))
-	peers := session.NewRepository()
-	activatePeer(t, peers, peer)
-	server := &Server{ctx: context.Background(), tun: tun, peers: peers, mtu: settings.MaximumMTU}
+	synctest.Test(t, func(t *testing.T) {
+		internal := netip.MustParseAddr("10.0.0.2")
+		packet := make([]byte, settings.MaximumMTU)
+		copy(packet, ipv4Packet(netip.MustParseAddr("1.1.1.1"), internal))
+		tun := &testTun{packet: packet}
+		writer := &captureWriter{}
+		sender := startSender(t, writer, &passthroughCrypto{}, settings.MaximumMTU)
+		peer := session.NewPeer(&passthroughCrypto{}, nil, internal, netip.MustParseAddrPort("192.0.2.1:1"), sender)
+		peers := session.NewRepository()
+		activatePeer(t, peers, peer)
+		server := &Server{ctx: context.Background(), tun: tun, peers: peers, mtu: settings.MaximumMTU}
 
-	if err := server.runTun(); err != io.EOF {
-		t.Fatalf("RunTun error = %v, want EOF", err)
-	}
-	if len(writer.packet) != chacha20.UDPPayloadOffset+len(tun.packet) {
-		t.Fatalf("sent length = %d, want %d", len(writer.packet), chacha20.UDPPayloadOffset+len(tun.packet))
-	}
-	if string(writer.packet[chacha20.UDPPayloadOffset:]) != string(tun.packet) {
-		t.Fatal("sent payload differs from TUN packet")
-	}
+		if err := server.runTun(); err != io.EOF {
+			t.Fatalf("RunTun error = %v, want EOF", err)
+		}
+		synctest.Wait()
+		if len(writer.packets) != 1 {
+			t.Fatalf("sent %d packets, want 1", len(writer.packets))
+		}
+		if !bytes.Equal(writer.packet[chacha20.UDPPayloadOffset:], tun.packet) {
+			t.Fatal("sent payload differs from TUN packet")
+		}
+	})
 }
 
 type failingEncryptCrypto struct{}
@@ -420,24 +450,56 @@ func TestServer_RunTunSendFailure(t *testing.T) {
 		{name: "encryption deletes peer", crypto: failingEncryptCrypto{}, writer: &captureWriter{}, wantDeleted: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			internal := netip.MustParseAddr("10.0.0.2")
-			tun := &testTun{packet: ipv4Packet(netip.MustParseAddr("1.1.1.1"), internal)}
-			peer := session.NewPeer(tt.crypto, nil, internal, netip.MustParseAddrPort("192.0.2.1:1"), newPeerSender(&sessionConn{Writer: tt.writer}, tt.crypto))
-			peers := session.NewRepository()
-			activatePeer(t, peers, peer)
-			server := &Server{ctx: context.Background(), tun: tun, peers: peers, mtu: settings.MaximumMTU}
+			synctest.Test(t, func(t *testing.T) {
+				internal := netip.MustParseAddr("10.0.0.2")
+				sender := startSender(t, tt.writer, tt.crypto, settings.MaximumMTU)
+				peer := session.NewPeer(tt.crypto, nil, internal, netip.MustParseAddrPort("192.0.2.1:1"), sender)
+				peers := session.NewRepository()
+				activatePeer(t, peers, peer)
 
-			if err := server.runTun(); err != io.EOF {
-				t.Fatalf("RunTun error = %v, want EOF", err)
-			}
-			if peer.IsClosed() != tt.wantDeleted {
-				t.Fatalf("peer closed = %v, want %v", peer.IsClosed(), tt.wantDeleted)
-			}
-			_, err := peers.FindByDestinationIP(internal)
-			if found := err == nil; found == tt.wantDeleted {
-				t.Fatalf("peer found in repository = %v, want %v", found, !tt.wantDeleted)
-			}
+				// The sender fails on its own goroutine, so the server learns
+				// about the first packet's failure from the second one.
+				for range 2 {
+					tun := &testTun{packet: ipv4Packet(netip.MustParseAddr("1.1.1.1"), internal)}
+					server := &Server{ctx: context.Background(), tun: tun, peers: peers, mtu: settings.MaximumMTU}
+					if err := server.runTun(); err != io.EOF {
+						t.Fatalf("RunTun error = %v, want EOF", err)
+					}
+					synctest.Wait()
+				}
+				if peer.IsClosed() != tt.wantDeleted {
+					t.Fatalf("peer closed = %v, want %v", peer.IsClosed(), tt.wantDeleted)
+				}
+				_, err := peers.FindByDestinationIP(internal)
+				if found := err == nil; found == tt.wantDeleted {
+					t.Fatalf("peer found in repository = %v, want %v", found, !tt.wantDeleted)
+				}
+			})
 		})
+	}
+}
+
+// A traffic burst drops packets but must not disconnect the client.
+func TestServer_FullSendQueueKeepsPeer(t *testing.T) {
+	internal := netip.MustParseAddr("10.0.0.2")
+	crypto := &passthroughCrypto{}
+	// Nothing drains the queue: Run is not started.
+	sender := transport.NewSender(&sessionConn{io.Discard}, crypto, settings.DefaultMTU)
+	peer := session.NewPeer(crypto, nil, internal, netip.MustParseAddrPort("192.0.2.1:1"), sender)
+	peers := session.NewRepository()
+	activatePeer(t, peers, peer)
+	var err error
+	for err == nil {
+		err = peer.Send([]byte("packet"))
+	}
+	if !errors.Is(err, transport.ErrSendQueueFull) {
+		t.Fatalf("Send error = %v, want ErrSendQueueFull", err)
+	}
+
+	(&Server{peers: peers}).peerSend(peer, []byte("packet"))
+
+	if peer.IsClosed() {
+		t.Fatal("a full send queue must not close the peer")
 	}
 }
 
@@ -446,86 +508,95 @@ func newServiceTestServer(mtu int) *Server {
 }
 
 func TestServer_PingDoesNotRequireRekey(t *testing.T) {
-	writer := &captureWriter{}
-	peer := session.NewPeer(&passthroughCrypto{}, nil, netip.Addr{}, netip.AddrPort{}, newPeerSender(&sessionConn{Writer: writer}, &passthroughCrypto{}))
-	server := newServiceTestServer(settings.DefaultMTU)
-	ping := make([]byte, 3)
-	if _, err := servicepacket.Put(ping, servicepacket.Ping, nil); err != nil {
-		t.Fatal(err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		writer := &captureWriter{}
+		peer := session.NewPeer(&passthroughCrypto{}, nil, netip.Addr{}, netip.AddrPort{}, startSender(t, writer, &passthroughCrypto{}, settings.DefaultMTU))
+		server := newServiceTestServer(settings.DefaultMTU)
+		ping := make([]byte, 3)
+		if _, err := servicepacket.Put(ping, servicepacket.Ping, nil); err != nil {
+			t.Fatal(err)
+		}
 
-	handled, err := server.handleService(peer, 0, ping)
-	if err != nil || !handled {
-		t.Fatalf("handled=%v err=%v", handled, err)
-	}
-	kind, _, ok := servicepacket.Parse(writer.packet[chacha20.UDPPayloadOffset:])
-	if !ok || kind != servicepacket.Pong {
-		t.Fatalf("response kind=%v ok=%v", kind, ok)
-	}
+		handled, err := server.handleService(peer, 0, ping)
+		if err != nil || !handled {
+			t.Fatalf("handled=%v err=%v", handled, err)
+		}
+		synctest.Wait()
+		kind, _, ok := servicepacket.Parse(writer.packet[chacha20.UDPPayloadOffset:])
+		if !ok || kind != servicepacket.Pong {
+			t.Fatalf("response kind=%v ok=%v", kind, ok)
+		}
+	})
 }
 
 func TestServer_RekeySendsAckWithoutPrematureUDPActivation(t *testing.T) {
-	deriver := &keys.DefaultKeyDeriver{}
-	clientPub, _, err := deriver.GenerateX25519KeyPair()
-	if err != nil {
-		t.Fatal(err)
-	}
-	init := make([]byte, testRekeyPacketLen)
-	if _, err := servicepacket.Put(init, servicepacket.RekeyInit, clientPub[:]); err != nil {
-		t.Fatal(err)
-	}
-	fsm := rekey.NewStateMachine(&epochManager{}, bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32))
-	coordinator := tunnelrekey.NewServerRekeyCoordinator(fsm, nil)
-	writer := &captureWriter{}
-	peer := session.NewPeer(&passthroughCrypto{}, coordinator, netip.Addr{}, netip.AddrPort{}, newPeerSender(&sessionConn{Writer: writer}, &passthroughCrypto{}))
-	server := newServiceTestServer(settings.DefaultMTU)
+	synctest.Test(t, func(t *testing.T) {
+		deriver := &keys.DefaultKeyDeriver{}
+		clientPub, _, err := deriver.GenerateX25519KeyPair()
+		if err != nil {
+			t.Fatal(err)
+		}
+		init := make([]byte, testRekeyPacketLen)
+		if _, err := servicepacket.Put(init, servicepacket.RekeyInit, clientPub[:]); err != nil {
+			t.Fatal(err)
+		}
+		fsm := rekey.NewStateMachine(&epochManager{}, bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32))
+		coordinator := tunnelrekey.NewServerRekeyCoordinator(fsm, nil)
+		writer := &captureWriter{}
+		peer := session.NewPeer(&passthroughCrypto{}, coordinator, netip.Addr{}, netip.AddrPort{}, startSender(t, writer, &passthroughCrypto{}, settings.DefaultMTU))
+		server := newServiceTestServer(settings.DefaultMTU)
 
-	handled, err := server.handleService(peer, 0, init)
-	if err != nil || !handled {
-		t.Fatalf("handled=%v err=%v", handled, err)
-	}
-	kind, _, ok := servicepacket.Parse(writer.packet[chacha20.UDPPayloadOffset:])
-	if !ok || kind != servicepacket.RekeyAck {
-		t.Fatalf("response kind=%v ok=%v", kind, ok)
-	}
-	if got := fsm.SendEpoch(); got != 0 {
-		t.Fatalf("send epoch=%d, want old epoch 0 until authenticated peer traffic", got)
-	}
+		handled, err := server.handleService(peer, 0, init)
+		if err != nil || !handled {
+			t.Fatalf("handled=%v err=%v", handled, err)
+		}
+		synctest.Wait()
+		kind, _, ok := servicepacket.Parse(writer.packet[chacha20.UDPPayloadOffset:])
+		if !ok || kind != servicepacket.RekeyAck {
+			t.Fatalf("response kind=%v ok=%v", kind, ok)
+		}
+		if got := fsm.SendEpoch(); got != 0 {
+			t.Fatalf("send epoch=%d, want old epoch 0 until authenticated peer traffic", got)
+		}
+	})
 }
 
 func TestServer_NoiseRekeySendsAckWithoutPrematureUDPActivation(t *testing.T) {
 	for _, tc := range noiseRekeyCases {
 		t.Run(tc.name, func(t *testing.T) {
-			init := make([]byte, servicepacket.HeaderLen+len("noise-msg1"))
-			if _, err := servicepacket.Put(init, tc.init, []byte("noise-msg1")); err != nil {
-				t.Fatal(err)
-			}
-			var pattern noise.HandshakePattern
-			fsm := rekey.NewStateMachine(&epochManager{}, bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32))
-			coordinator := tunnelrekey.NewServerRekeyCoordinator(fsm, rekeyResponder{pattern: &pattern})
-			writer := &captureWriter{}
-			peer := session.NewPeer(&passthroughCrypto{}, coordinator, netip.Addr{}, netip.AddrPort{}, newPeerSender(&sessionConn{Writer: writer}, &passthroughCrypto{}))
-			server := newServiceTestServer(settings.DefaultMTU)
+			synctest.Test(t, func(t *testing.T) {
+				init := make([]byte, servicepacket.HeaderLen+len("noise-msg1"))
+				if _, err := servicepacket.Put(init, tc.init, []byte("noise-msg1")); err != nil {
+					t.Fatal(err)
+				}
+				var pattern noise.HandshakePattern
+				fsm := rekey.NewStateMachine(&epochManager{}, bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32))
+				coordinator := tunnelrekey.NewServerRekeyCoordinator(fsm, rekeyResponder{pattern: &pattern})
+				writer := &captureWriter{}
+				peer := session.NewPeer(&passthroughCrypto{}, coordinator, netip.Addr{}, netip.AddrPort{}, startSender(t, writer, &passthroughCrypto{}, settings.DefaultMTU))
+				server := newServiceTestServer(settings.DefaultMTU)
 
-			handled, err := server.handleService(peer, 0, init)
-			if err != nil || !handled {
-				t.Fatalf("handled=%v err=%v", handled, err)
-			}
-			response := writer.packet[chacha20.UDPPayloadOffset:]
-			if tc.ack == servicepacket.RekeyAckV3 {
-				// The V3 ack always travels as Fragment service packets.
-				response = assembleAck(t, writer.packets, settings.DefaultMTU)
-			}
-			kind, _, ok := servicepacket.Parse(response)
-			if !ok || kind != tc.ack || string(response[3:]) != "noise-msg2" {
-				t.Fatalf("unexpected response: kind=%v ok=%v body=%q", kind, ok, response[3:])
-			}
-			if pattern != tc.pattern {
-				t.Fatalf("responder pattern=%d, want %d", pattern, tc.pattern)
-			}
-			if got := fsm.SendEpoch(); got != 0 {
-				t.Fatalf("send epoch=%d, want old epoch 0 until authenticated peer traffic", got)
-			}
+				handled, err := server.handleService(peer, 0, init)
+				if err != nil || !handled {
+					t.Fatalf("handled=%v err=%v", handled, err)
+				}
+				synctest.Wait()
+				response := writer.packet[chacha20.UDPPayloadOffset:]
+				if tc.ack == servicepacket.RekeyAckV3 {
+					// The V3 ack always travels as Fragment service packets.
+					response = assembleAck(t, writer.packets, settings.DefaultMTU)
+				}
+				kind, _, ok := servicepacket.Parse(response)
+				if !ok || kind != tc.ack || string(response[3:]) != "noise-msg2" {
+					t.Fatalf("unexpected response: kind=%v ok=%v body=%q", kind, ok, response[3:])
+				}
+				if pattern != tc.pattern {
+					t.Fatalf("responder pattern=%d, want %d", pattern, tc.pattern)
+				}
+				if got := fsm.SendEpoch(); got != 0 {
+					t.Fatalf("send epoch=%d, want old epoch 0 until authenticated peer traffic", got)
+				}
+			})
 		})
 	}
 }
@@ -537,30 +608,33 @@ func TestServer_RekeyAckV3FragmentsFitDatagramBudget(t *testing.T) {
 	msg2 := bytes.Repeat([]byte{7}, 3184) // Noise IKnoss+psk2+mlkem msg2 with an empty payload
 	for _, mtu := range []int{settings.MinimumIPv4MTU, settings.DefaultMTU, settings.MaximumMTU} {
 		t.Run(fmt.Sprintf("mtu_%d", mtu), func(t *testing.T) {
-			init := make([]byte, servicepacket.HeaderLen+len("noise-msg1"))
-			if _, err := servicepacket.Put(init, servicepacket.RekeyInitV3, []byte("noise-msg1")); err != nil {
-				t.Fatal(err)
-			}
-			var pattern noise.HandshakePattern
-			fsm := rekey.NewStateMachine(&epochManager{}, bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32))
-			coordinator := tunnelrekey.NewServerRekeyCoordinator(fsm, rekeyResponder{pattern: &pattern, msg2: msg2})
-			writer := &captureWriter{}
-			peer := session.NewPeer(&passthroughCrypto{}, coordinator, netip.Addr{}, netip.AddrPort{}, newPeerSender(&sessionConn{Writer: writer}, &passthroughCrypto{}))
-			server := newServiceTestServer(mtu)
+			synctest.Test(t, func(t *testing.T) {
+				init := make([]byte, servicepacket.HeaderLen+len("noise-msg1"))
+				if _, err := servicepacket.Put(init, servicepacket.RekeyInitV3, []byte("noise-msg1")); err != nil {
+					t.Fatal(err)
+				}
+				var pattern noise.HandshakePattern
+				fsm := rekey.NewStateMachine(&epochManager{}, bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32))
+				coordinator := tunnelrekey.NewServerRekeyCoordinator(fsm, rekeyResponder{pattern: &pattern, msg2: msg2})
+				writer := &captureWriter{}
+				peer := session.NewPeer(&passthroughCrypto{}, coordinator, netip.Addr{}, netip.AddrPort{}, startSender(t, writer, &passthroughCrypto{}, mtu))
+				server := newServiceTestServer(mtu)
 
-			if handled, err := server.handleService(peer, 0, init); err != nil || !handled {
-				t.Fatalf("handled=%v err=%v", handled, err)
-			}
-			if len(writer.packets) < 2 {
-				t.Fatalf("sent %d datagrams, want the ack split into at least 2", len(writer.packets))
-			}
-			ack := assembleAck(t, writer.packets, mtu)
-			if kind, _, ok := servicepacket.Parse(ack); !ok || kind != servicepacket.RekeyAckV3 {
-				t.Fatalf("assembled kind=%v ok=%v, want RekeyAckV3", kind, ok)
-			}
-			if !bytes.Equal(ack[servicepacket.HeaderLen:], msg2) {
-				t.Fatal("assembled ack body differs from msg2")
-			}
+				if handled, err := server.handleService(peer, 0, init); err != nil || !handled {
+					t.Fatalf("handled=%v err=%v", handled, err)
+				}
+				synctest.Wait()
+				if len(writer.packets) < 2 {
+					t.Fatalf("sent %d datagrams, want the ack split into at least 2", len(writer.packets))
+				}
+				ack := assembleAck(t, writer.packets, mtu)
+				if kind, _, ok := servicepacket.Parse(ack); !ok || kind != servicepacket.RekeyAckV3 {
+					t.Fatalf("assembled kind=%v ok=%v, want RekeyAckV3", kind, ok)
+				}
+				if !bytes.Equal(ack[servicepacket.HeaderLen:], msg2) {
+					t.Fatal("assembled ack body differs from msg2")
+				}
+			})
 		})
 	}
 }

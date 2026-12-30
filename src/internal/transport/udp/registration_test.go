@@ -157,3 +157,112 @@ func TestRegistrationConn_SetAddrPort(t *testing.T) {
 		t.Fatalf("RemoteAddr() = %v, want %v", got, updated)
 	}
 }
+
+func newTestBatch(segmentSize, total int) []byte {
+	batch := make([]byte, total)
+	for i := range batch {
+		batch[i] = byte(i/segmentSize + 1)
+	}
+	return batch
+}
+
+// requireDatagrams checks that conn receives batch split into segmentSize datagrams.
+func requireDatagrams(t *testing.T, conn *net.UDPConn, batch []byte, segmentSize int, source netip.Addr) {
+	t.Helper()
+	buf := make([]byte, 65535)
+	for i := 0; len(batch) > 0; i++ {
+		want := batch[:min(segmentSize, len(batch))]
+		n, from, err := conn.ReadFromUDPAddrPort(buf)
+		if err != nil {
+			t.Fatalf("datagram %d: %v", i, err)
+		}
+		if !bytes.Equal(buf[:n], want) {
+			t.Fatalf("datagram %d: got %d bytes, want %d or content differs", i, n, len(want))
+		}
+		if from.Addr().Unmap() != source {
+			t.Fatalf("datagram %d: source %s, want %s", i, from.Addr(), source)
+		}
+		batch = batch[len(want):]
+	}
+}
+
+func TestRegistrationConn_WriteBatch(t *testing.T) {
+	batches := []struct {
+		name               string
+		segmentSize, total int
+	}{
+		{"single datagram", 1400, 1400},
+		{"single short datagram", 1400, 300},
+		{"equal datagrams", 1400, 1400 * 10},
+		{"short last datagram", 1400, 1400*9 + 1},
+		{"smaller segment size", 88, 88 * 64},
+	}
+	for _, gso := range []bool{true, false} {
+		name := "default"
+		if !gso {
+			name = "without GSO"
+		}
+		t.Run(name, func(t *testing.T) {
+			listener := listenRegistrationUDP(t)
+			client := listenRegistrationUDP(t)
+			server := listener.LocalAddr().(*net.UDPAddr).AddrPort().Addr()
+			// One connection sends all batches, so the segment size must be updated between them.
+			adapter := NewRegistrationConn(listener, client.LocalAddr().(*net.UDPAddr).AddrPort(), server, &mockQueue{})
+			if !gso {
+				adapter.gsoOOB = nil
+			}
+			for _, tt := range batches {
+				t.Run(tt.name, func(t *testing.T) {
+					batch := newTestBatch(tt.segmentSize, tt.total)
+					if err := adapter.WriteBatch(batch, tt.segmentSize); err != nil {
+						t.Fatal(err)
+					}
+					requireDatagrams(t, client, batch, tt.segmentSize, server)
+				})
+			}
+		})
+	}
+}
+
+func TestRegistrationConn_WriteBatch_UsesUpdatedAddr(t *testing.T) {
+	listener := listenRegistrationUDP(t)
+	original := listenRegistrationUDP(t)
+	updated := listenRegistrationUDP(t)
+	server := listener.LocalAddr().(*net.UDPAddr).AddrPort().Addr()
+	adapter := NewRegistrationConn(listener, original.LocalAddr().(*net.UDPAddr).AddrPort(), server, &mockQueue{})
+	adapter.SetAddrPort(updated.LocalAddr().(*net.UDPAddr).AddrPort())
+
+	batch := newTestBatch(100, 300)
+	if err := adapter.WriteBatch(batch, 100); err != nil {
+		t.Fatal(err)
+	}
+	requireDatagrams(t, updated, batch, 100, server)
+}
+
+// A failed datagram must neither stop the rest nor be hidden by a later success.
+func TestRegistrationConn_WriteBatch_PartialFailure(t *testing.T) {
+	const tooLarge = 65508 // one byte over the largest IPv4 UDP payload
+	listener := listenRegistrationUDP(t)
+	client := listenRegistrationUDP(t)
+	server := listener.LocalAddr().(*net.UDPAddr).AddrPort().Addr()
+	adapter := NewRegistrationConn(listener, client.LocalAddr().(*net.UDPAddr).AddrPort(), server, &mockQueue{})
+
+	batch := newTestBatch(tooLarge, tooLarge+10)
+	if err := adapter.WriteBatch(batch, tooLarge); err == nil {
+		t.Fatal("WriteBatch() must report the failed datagram")
+	}
+	requireDatagrams(t, client, batch[tooLarge:], tooLarge, server)
+}
+
+func TestRegistrationConn_WriteBatch_ClosedSocket(t *testing.T) {
+	listener := listenRegistrationUDP(t)
+	addr := listener.LocalAddr().(*net.UDPAddr).AddrPort()
+	adapter := NewRegistrationConn(listener, addr, addr.Addr(), &mockQueue{})
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := adapter.WriteBatch(newTestBatch(100, 300), 100); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("WriteBatch() = %v, want net.ErrClosed", err)
+	}
+}

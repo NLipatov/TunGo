@@ -19,7 +19,7 @@ import (
 	"tungo/internal/protocol/servicepacket"
 	"tungo/internal/server/session"
 	"tungo/internal/transport/fragment"
-	transport "tungo/internal/transport/udp"
+	udptransport "tungo/internal/transport/udp"
 )
 
 // Server moves packets between a TUN device and UDP client transports.
@@ -63,10 +63,11 @@ func New(
 			},
 			ipv4Subnet,
 			ipv6Subnet,
+			mtu,
 		),
 		responder:       responder,
 		mtu:             mtu,
-		transportBuffer: make([]byte, transport.FrameBudget(mtu)),
+		transportBuffer: make([]byte, udptransport.FrameBudget(mtu)),
 	}, nil
 }
 
@@ -211,8 +212,8 @@ func (s *Server) handleDecrypted(
 }
 
 func (s *Server) runTun() error {
-	buffer := make([]byte, transport.FrameBudget(s.mtu))
-	payload := buffer[chacha20.UDPPayloadOffset : chacha20.UDPPayloadOffset+s.mtu]
+	buffer := make([]byte, s.mtu)
+	payload := buffer[:s.mtu]
 
 	for {
 		if s.ctx.Err() != nil {
@@ -236,7 +237,7 @@ func (s *Server) runTun() error {
 		if err != nil {
 			continue
 		}
-		s.peerSend(peer, buffer[:chacha20.UDPPayloadOffset+n])
+		s.peerSend(peer, buffer[:n])
 	}
 }
 
@@ -276,7 +277,7 @@ func (s *Server) handleRekey(peer *session.Peer, carrierEpoch uint16, plaintext 
 		return nil
 	}
 	if kind, _, ok := servicepacket.Parse(response); ok && kind == servicepacket.RekeyAckV3 {
-		budget := transport.ServicePacketBudget(s.mtu)
+		budget := udptransport.ServicePacketBudget(s.mtu)
 		fragments, err := fragment.Split(
 			response,
 			budget,
@@ -294,12 +295,12 @@ func (s *Server) handleRekey(peer *session.Peer, carrierEpoch uint16, plaintext 
 	if len(response) > s.mtu {
 		return io.ErrShortBuffer
 	}
-	n := copy(s.transportBuffer[chacha20.UDPPayloadOffset:], response)
+	n := copy(s.transportBuffer, response)
 	return s.sendPayload(peer, n)
 }
 
 func (s *Server) sendService(peer *session.Peer, kind servicepacket.HeaderType, body []byte) error {
-	payload := s.transportBuffer[chacha20.UDPPayloadOffset : chacha20.UDPPayloadOffset+s.mtu]
+	payload := s.transportBuffer[:s.mtu]
 	n, err := servicepacket.Put(payload, kind, body)
 	if err != nil {
 		return err
@@ -311,7 +312,7 @@ func (s *Server) sendPayload(peer *session.Peer, n int) error {
 	if n > s.mtu {
 		return io.ErrShortBuffer
 	}
-	s.peerSend(peer, s.transportBuffer[:chacha20.UDPPayloadOffset+n])
+	s.peerSend(peer, s.transportBuffer[:n])
 	return nil
 }
 
@@ -319,8 +320,9 @@ func (s *Server) peerSend(peer *session.Peer, payload []byte) {
 	err := peer.Send(payload)
 	switch {
 	case err == nil:
-	case errors.Is(err, session.ErrPeerClosed):
-	case errors.Is(err, session.ErrTransportWrite):
+	case errors.Is(err, session.ErrPeerClosed),
+		errors.Is(err, udptransport.ErrSenderClosed),
+		errors.Is(err, udptransport.ErrSendQueueFull):
 		slog.Debug("failed to send packet to peer", "peer", peer, "err", err)
 	default:
 		slog.Warn("dropping peer after send failure", "peer", peer, "err", err)
