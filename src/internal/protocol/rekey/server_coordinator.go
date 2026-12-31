@@ -66,19 +66,19 @@ var (
 func (c *ServerRekeyCoordinator) Handle(
 	carrierEpoch uint16,
 	crypto keys.KeyDeriver,
-	plaindata []byte,
+	plaintext []byte,
 ) (response []byte, epoch uint16, ok bool, err error) {
 	if c == nil || c.controller == nil {
 		return nil, 0, false, nil
 	}
-	kind, spBody, ok := servicepacket.Parse(plaindata)
+	kind, spBody, ok := servicepacket.Parse(plaintext)
 	if !ok ||
 		(kind != servicepacket.RekeyInit &&
 			kind != servicepacket.RekeyInitV2 &&
 			kind != servicepacket.RekeyInitV3) {
 		return nil, 0, false, nil
 	}
-	if kind == servicepacket.RekeyInit && (crypto == nil || len(plaindata) != v1PacketLen) {
+	if kind == servicepacket.RekeyInit && (crypto == nil || len(plaintext) != v1PacketLen) {
 		return nil, 0, false, nil
 	}
 	if kind == servicepacket.RekeyInitV2 && (len(spBody) == 0) {
@@ -91,7 +91,7 @@ func (c *ServerRekeyCoordinator) Handle(
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	requestHash := sha256.Sum256(plaindata)
+	requestHash := sha256.Sum256(plaintext)
 	current := c.current.Load()
 	if current != nil && current.requestHash == requestHash {
 		if current.complete() || current.carrierEpoch != carrierEpoch {

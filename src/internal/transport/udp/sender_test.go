@@ -8,8 +8,8 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"sync"
 	"testing"
-	"testing/synctest"
 
 	"golang.org/x/crypto/chacha20poly1305"
 
@@ -39,12 +39,12 @@ func (c *recordingConn) WriteBatch(batch []byte, segmentSize int) error {
 func (c *recordingConn) Close() error                    { c.closed++; return nil }
 func (c *recordingConn) SetAddrPort(addr netip.AddrPort) { c.addr = addr }
 
-// sizeConn records batch sizes without copying, for allocation checks.
-type sizeConn struct{ written chan int }
+// discardConn accepts every batch, for allocation checks.
+type discardConn struct{}
 
-func (c sizeConn) WriteBatch(batch []byte, _ int) error { c.written <- len(batch); return nil }
-func (sizeConn) Close() error                           { return nil }
-func (sizeConn) SetAddrPort(netip.AddrPort)             {}
+func (discardConn) WriteBatch([]byte, int) error { return nil }
+func (discardConn) Close() error                 { return nil }
+func (discardConn) SetAddrPort(netip.AddrPort)   {}
 
 // tagCrypto keeps the UDP wire layout: it fills the prefix, leaves the payload
 // readable and appends a tag in place.
@@ -60,9 +60,19 @@ func (tagCrypto) Encrypt(data []byte) ([]byte, error) {
 	return data, nil
 }
 
-type failingCrypto struct{ err error }
+// failingCrypto encrypts the first left packets and fails with err afterwards.
+type failingCrypto struct {
+	left int
+	err  error
+}
 
-func (c failingCrypto) Encrypt([]byte) ([]byte, error) { return nil, c.err }
+func (c *failingCrypto) Encrypt(data []byte) ([]byte, error) {
+	if c.left == 0 {
+		return nil, c.err
+	}
+	c.left--
+	return tagCrypto{}.Encrypt(data)
+}
 
 func repeat(size, count int) []int { return slices.Repeat([]int{size}, count) }
 
@@ -87,6 +97,20 @@ func splitBatches(t *testing.T, batches []recordedBatch) [][]byte {
 	return payloads
 }
 
+// assertPayloads checks that batches carry packets 0, 1, ... of the given sizes.
+func assertPayloads(t *testing.T, batches []recordedBatch, sizes []int) {
+	t.Helper()
+	payloads := splitBatches(t, batches)
+	if len(payloads) != len(sizes) {
+		t.Fatalf("sent %d datagrams, want %d", len(payloads), len(sizes))
+	}
+	for i, size := range sizes {
+		if !bytes.Equal(payloads[i], payload(i, size)) {
+			t.Fatalf("datagram %d differs from packet %d", i, i)
+		}
+	}
+}
+
 func TestSender_Batches(t *testing.T) {
 	for _, tt := range []struct {
 		name  string
@@ -105,194 +129,198 @@ func TestSender_Batches(t *testing.T) {
 		{"byte limit", repeat(1400, 100), []int{45, 45, 10}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				conn := &recordingConn{}
-				sender := NewSender(conn, tagCrypto{}, testMTU)
-				for i, size := range tt.sizes {
-					packet := payload(i, size)
-					if err := sender.Send(packet); err != nil {
-						t.Fatal(err)
-					}
-					clear(packet) // callers reuse their buffer
-				}
-				go func() { _ = sender.Run() }()
-				synctest.Wait()
-				if err := sender.Close(); err != nil {
+			conn := &recordingConn{}
+			sender := NewSender(conn, tagCrypto{}, testMTU)
+			for i, size := range tt.sizes {
+				packet := payload(i, size)
+				if err := sender.Append(packet); err != nil {
 					t.Fatal(err)
 				}
+				clear(packet) // callers reuse their buffer
+			}
+			if err := sender.Flush(); err != nil {
+				t.Fatal(err)
+			}
 
-				var got []int
-				for i, batch := range conn.batches {
-					if len(batch.data) > batchCap {
-						t.Fatalf("batch %d is %d bytes, limit is %d", i, len(batch.data), batchCap)
-					}
-					got = append(got, (len(batch.data)+batch.segmentSize-1)/batch.segmentSize)
+			var got []int
+			for i, batch := range conn.batches {
+				if len(batch.data) > batchCap {
+					t.Fatalf("batch %d is %d bytes, limit is %d", i, len(batch.data), batchCap)
 				}
-				if !slices.Equal(got, tt.want) {
-					t.Fatalf("datagrams per batch = %v, want %v", got, tt.want)
-				}
-				payloads := splitBatches(t, conn.batches)
-				if len(payloads) != len(tt.sizes) {
-					t.Fatalf("sent %d datagrams, want %d", len(payloads), len(tt.sizes))
-				}
-				for i, size := range tt.sizes {
-					if !bytes.Equal(payloads[i], payload(i, size)) {
-						t.Fatalf("datagram %d differs from packet %d", i, i)
-					}
-				}
-			})
+				got = append(got, (len(batch.data)+batch.segmentSize-1)/batch.segmentSize)
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Fatalf("datagrams per batch = %v, want %v", got, tt.want)
+			}
+			assertPayloads(t, conn.batches, tt.sizes)
 		})
 	}
 }
 
-// A queued packet must not wait for others.
-func TestSender_SendsWithoutWaitingForFullBatch(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		conn := &recordingConn{}
-		sender := NewSender(conn, tagCrypto{}, testMTU)
-		go func() { _ = sender.Run() }()
-		for i := range 3 {
-			if err := sender.Send(payload(i, 100)); err != nil {
-				t.Fatal(err)
-			}
-			synctest.Wait()
-			if len(conn.batches) != i+1 {
-				t.Fatalf("batches = %d after %d packets", len(conn.batches), i+1)
-			}
+// Append only collects packets; Flush sends them once.
+func TestSender_FlushSendsAppendedPackets(t *testing.T) {
+	conn := &recordingConn{}
+	sender := NewSender(conn, tagCrypto{}, testMTU)
+	flush := func(wantBatches int) {
+		t.Helper()
+		if err := sender.Flush(); err != nil {
+			t.Fatal(err)
 		}
-		_ = sender.Close()
-	})
+		if len(conn.batches) != wantBatches {
+			t.Fatalf("batches = %d, want %d", len(conn.batches), wantBatches)
+		}
+	}
+	flush(0) // nothing to send
+
+	sizes := []int{100, 100, 1400}
+	for i, size := range sizes[:2] {
+		if err := sender.Append(payload(i, size)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(conn.batches) != 0 {
+		t.Fatal("Append sent a batch that was not full")
+	}
+	flush(1)
+	flush(1) // already sent
+
+	// The next batch must not inherit the previous segment size.
+	if err := sender.Append(payload(2, sizes[2])); err != nil {
+		t.Fatal(err)
+	}
+	flush(2)
+	assertPayloads(t, conn.batches, sizes)
 }
 
 // A write error loses its batch only: UDP errors are transient.
-func TestSender_WriteErrorDoesNotStopSender(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		conn := &recordingConn{err: errors.New("no buffer space available")}
-		sender := NewSender(conn, tagCrypto{}, testMTU)
-		sizes := []int{1400, 52, 1400}
-		for i, size := range sizes {
-			if err := sender.Send(payload(i, size)); err != nil {
-				t.Fatal(err)
-			}
-		}
-		go func() { _ = sender.Run() }()
-		synctest.Wait()
+func TestSender_WriteErrorLosesOnlyItsBatch(t *testing.T) {
+	cause := errors.New("no buffer space available")
+	conn := &recordingConn{err: cause}
+	sender := NewSender(conn, tagCrypto{}, testMTU)
+	sizes := []int{52, 1400, 1400}
 
-		payloads := splitBatches(t, conn.batches)
-		if len(payloads) != len(sizes) {
-			t.Fatalf("tried to send %d datagrams, want each of %d once", len(payloads), len(sizes))
+	// The second packet does not fit, so Append sends the first one and fails.
+	// The caller treats Append errors as fatal, so it must not see this one.
+	for i, size := range sizes[:2] {
+		if err := sender.Append(payload(i, size)); err != nil {
+			t.Fatalf("Append of packet %d = %v, want nil", i, err)
 		}
-		if err := sender.Send(payload(0, 10)); err != nil {
-			t.Fatalf("Send after a write error = %v, want nil", err)
-		}
-		_ = sender.Close()
-	})
+	}
+	if len(conn.batches) != 1 {
+		t.Fatalf("batches = %d, want 1", len(conn.batches))
+	}
+	if err := sender.Flush(); !errors.Is(err, ErrWriteFailed) || !errors.Is(err, cause) {
+		t.Fatalf("Flush error = %v, want ErrWriteFailed wrapping the cause", err)
+	}
+
+	conn.err = nil
+	if err := sender.Append(payload(2, sizes[2])); err != nil {
+		t.Fatal(err)
+	}
+	if err := sender.Flush(); err != nil {
+		t.Fatalf("Flush after a write error = %v, want nil", err)
+	}
+	assertPayloads(t, conn.batches, sizes) // each packet was tried exactly once
 }
 
-func TestSender_EncryptionErrorStopsSender(t *testing.T) {
-	for _, before := range []int{0, 1} {
+// A packet that failed to encrypt must not corrupt the packets before it.
+func TestSender_AppendReportsEncryptionError(t *testing.T) {
+	for _, before := range []int{0, 2} {
 		cause := errors.New("nonce exhausted")
 		conn := &recordingConn{}
-		sender := NewSender(conn, failingCrypto{cause}, testMTU)
-		for range before + 1 {
-			if err := sender.Send([]byte("packet")); err != nil {
+		sender := NewSender(conn, &failingCrypto{left: before, err: cause}, testMTU)
+		for i := range before {
+			if err := sender.Append(payload(i, 100)); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if err := sender.Run(); !errors.Is(err, ErrEncryptionFailed) || !errors.Is(err, cause) {
-			t.Fatalf("Run error = %v, want ErrEncryptionFailed wrapping the cause", err)
+		if err := sender.Append(payload(before, 100)); !errors.Is(err, ErrEncryptionFailed) || !errors.Is(err, cause) {
+			t.Fatalf("Append error = %v, want ErrEncryptionFailed wrapping the cause", err)
 		}
-		if err := sender.Send([]byte("packet")); !errors.Is(err, ErrEncryptionFailed) {
-			t.Fatalf("Send error = %v, want the error that stopped the sender", err)
-		}
-		if len(conn.batches) != 0 {
-			t.Fatalf("batches = %d, want 0", len(conn.batches))
-		}
-		_ = sender.Close() // must not block after Run returned
-	}
-}
-
-func TestSender_SendRejectsOversizedPacket(t *testing.T) {
-	sender := NewSender(&recordingConn{}, tagCrypto{}, testMTU)
-	if err := sender.Send(make([]byte, testMTU)); err != nil {
-		t.Fatalf("Send of an MTU-sized packet = %v, want nil", err)
-	}
-	if err := sender.Send(make([]byte, testMTU+1)); !errors.Is(err, io.ErrShortBuffer) {
-		t.Fatalf("Send error = %v, want io.ErrShortBuffer", err)
-	}
-}
-
-func TestSender_SendDropsWhenQueueIsFull(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		conn := &recordingConn{}
-		sender := NewSender(conn, tagCrypto{}, testMTU)
-		for range cap(sender.dataq) {
-			if err := sender.Send([]byte("packet")); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := sender.Send([]byte("packet")); !errors.Is(err, ErrSendQueueFull) {
-			t.Fatalf("Send error = %v, want ErrSendQueueFull", err)
-		}
-
-		go func() { _ = sender.Run() }()
-		synctest.Wait()
-		if err := sender.Send([]byte("packet")); err != nil {
-			t.Fatalf("Send after the queue drained = %v, want nil", err)
-		}
-		synctest.Wait()
-		if got := len(splitBatches(t, conn.batches)); got != cap(sender.dataq)+1 {
-			t.Fatalf("sent %d datagrams, want %d", got, cap(sender.dataq)+1)
-		}
-		_ = sender.Close()
-	})
-}
-
-// Close must return only after Run stops encrypting: the owner zeroizes keys next.
-func TestSender_CloseWaitsForRun(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		encrypting, release := make(chan struct{}), make(chan struct{})
-		conn := &recordingConn{}
-		sender := NewSender(conn, blockingCrypto{encrypting, release}, testMTU)
-		result := make(chan error, 1)
-		go func() { result <- sender.Run() }()
-		if err := sender.Send([]byte("packet")); err != nil {
+		if err := sender.Flush(); err != nil {
 			t.Fatal(err)
 		}
-		<-encrypting
-
-		closed := make(chan struct{})
-		go func() {
-			_ = sender.Close()
-			close(closed)
-		}()
-		synctest.Wait()
-		select {
-		case <-closed:
-			t.Fatal("Close returned while a packet was being encrypted")
-		default:
-		}
-		if err := sender.Send([]byte("packet")); !errors.Is(err, ErrSenderClosed) {
-			t.Fatalf("Send while closing = %v, want ErrSenderClosed", err)
-		}
-
-		close(release)
-		<-closed
-		if err := <-result; !errors.Is(err, ErrSenderClosed) {
-			t.Fatalf("Run error = %v, want ErrSenderClosed", err)
-		}
-		if err := sender.Close(); err != nil || conn.closed != 1 {
-			t.Fatalf("second Close = %v, transport closed %d times; want nil, 1", err, conn.closed)
-		}
-	})
+		assertPayloads(t, conn.batches, repeat(100, before))
+	}
 }
 
-type blockingCrypto struct{ encrypting, release chan struct{} }
+func TestSender_AppendRejectsOversizedPacket(t *testing.T) {
+	conn := &recordingConn{}
+	sender := NewSender(conn, tagCrypto{}, testMTU)
+	if err := sender.Append(payload(0, testMTU)); err != nil {
+		t.Fatalf("Append of an MTU-sized packet = %v, want nil", err)
+	}
+	if err := sender.Append(payload(1, testMTU+1)); !errors.Is(err, io.ErrShortBuffer) {
+		t.Fatalf("Append error = %v, want io.ErrShortBuffer", err)
+	}
+	if err := sender.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	assertPayloads(t, conn.batches, []int{testMTU})
+}
 
-func (c blockingCrypto) Encrypt(data []byte) ([]byte, error) {
-	c.encrypting <- struct{}{}
-	<-c.release
-	return tagCrypto{}.Encrypt(data)
+// The TUN loop and the service packets of the transport loop share a sender.
+func TestSender_ConcurrentUse(t *testing.T) {
+	const goroutines, packets = 4, 200
+	conn := &recordingConn{}
+	sender := NewSender(conn, tagCrypto{}, testMTU)
+	var wg sync.WaitGroup
+	for g := range goroutines {
+		wg.Go(func() {
+			for i := range packets {
+				if err := sender.Append(payload(g, 100+g)); err != nil {
+					t.Error(err)
+				}
+				if i%3 == 0 {
+					if err := sender.Flush(); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if err := sender.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	sent := make(map[string]int)
+	for _, packet := range splitBatches(t, conn.batches) {
+		sent[string(packet)]++
+	}
+	for g := range goroutines {
+		if got := sent[string(payload(g, 100+g))]; got != packets {
+			t.Fatalf("sent %d intact packets of goroutine %d, want %d", got, g, packets)
+		}
+	}
+}
+
+func TestSender_DoesNotAllocate(t *testing.T) {
+	sender := NewSender(discardConn{}, tagCrypto{}, testMTU)
+	packet := make([]byte, testMTU)
+	allocs := testing.AllocsPerRun(100, func() {
+		for range 50 { // more than one batch
+			if err := sender.Append(packet); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := sender.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("allocations = %v, want 0", allocs)
+	}
+}
+
+func TestSender_CloseClosesTransport(t *testing.T) {
+	conn := &recordingConn{}
+	if err := NewSender(conn, tagCrypto{}, testMTU).Close(); err != nil {
+		t.Fatal(err)
+	}
+	if conn.closed != 1 {
+		t.Fatalf("transport closed %d times, want 1", conn.closed)
+	}
 }
 
 func TestSender_ForwardsAddrPort(t *testing.T) {
@@ -326,12 +354,13 @@ func TestSender_ClientDecryptsBatches(t *testing.T) {
 	sender := NewSender(conn, serverCrypto, testMTU)
 	sizes := slices.Concat(repeat(1400, 20), []int{600}, repeat(52, 40), []int{1400})
 	for i, size := range sizes {
-		if err := sender.Send(payload(i, size)); err != nil {
+		if err := sender.Append(payload(i, size)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	go func() { _ = sender.Run() }()
-	defer func() { _ = sender.Close() }()
+	if err := sender.Flush(); err != nil {
+		t.Fatal(err)
+	}
 
 	buf := make([]byte, FrameBudget(testMTU))
 	for i, size := range sizes {
@@ -350,17 +379,14 @@ func TestSender_ClientDecryptsBatches(t *testing.T) {
 }
 
 func BenchmarkSender(b *testing.B) {
-	conn := sizeConn{written: make(chan int, 1)}
-	sender := NewSender(conn, tagCrypto{}, testMTU)
-	go func() { _ = sender.Run() }()
+	sender := NewSender(discardConn{}, tagCrypto{}, testMTU)
 	packet := make([]byte, testMTU)
 	b.ReportAllocs()
 	b.SetBytes(testMTU)
 	for b.Loop() {
-		if err := sender.Send(packet); err != nil {
+		if err := sender.Append(packet); err != nil {
 			b.Fatal(err)
 		}
-		<-conn.written
 	}
-	_ = sender.Close()
+	_ = sender.Flush()
 }

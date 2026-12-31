@@ -195,11 +195,6 @@ func (r *registrar) registerClient(key registrationKey, reg registration) {
 		cryptoSession, rekeyCoordinator, internalIP, clientAddrPort, clientPubKey, allowedIPs, sender,
 	)
 	r.sessionRepo.Stage(peer)
-	go func() {
-		stop := context.AfterFunc(r.ctx, func() { r.sessionRepo.Delete(peer) })
-		defer stop()
-		_ = sender.Run()
-	}()
 	slog.Info("UDP client registered", "peer", peer)
 }
 

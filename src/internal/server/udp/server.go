@@ -214,23 +214,43 @@ func (s *Server) handleDecrypted(
 
 func (s *Server) runTun() error {
 	buffer := make([]byte, s.mtu)
-	payload := buffer[:s.mtu]
-
+	pendingPeers := make(map[*session.Peer]struct{})
+	// maxReads limits how many packets are read before pending batches are flushed,
+	// so under constant load no packet waits indefinitely.
+	const maxReads = 64
+	reads := 0
 	for {
 		if s.ctx.Err() != nil {
 			return nil
 		}
-		n, err := s.tun.Read(payload)
-		if err != nil {
-			if temporary, ok := err.(interface{ Temporary() bool }); ok && temporary.Temporary() {
+		var n int
+		var err error
+		switch {
+		case len(pendingPeers) == 0:
+			// no batch being built, can use block read.
+			reads = 0
+			n, err = s.tun.Read(buffer)
+			if err != nil {
+				if temporary, ok := err.(interface{ Temporary() bool }); ok && temporary.Temporary() {
+					continue
+				}
+				return err
+			}
+		case reads >= maxReads:
+			s.flushPeers(pendingPeers)
+			continue
+		default:
+			n, err = s.tun.TryRead(buffer)
+			if err != nil {
+				s.flushPeers(pendingPeers)
 				continue
 			}
-			return err
 		}
+		reads++
 		if n == 0 {
 			continue
 		}
-		destination, ok := ip.ExtractDestIP(payload[:n])
+		destination, ok := ip.ExtractDestIP(buffer[:n])
 		if !ok {
 			continue
 		}
@@ -238,8 +258,24 @@ func (s *Server) runTun() error {
 		if err != nil {
 			continue
 		}
-		s.peerSend(peer, buffer[:n])
+		if err := peer.Append(buffer[:n]); err != nil {
+			if !errors.Is(err, session.ErrPeerClosed) {
+				slog.Warn("dropping peer after send failure", "peer", peer, "err", err)
+				s.peers.Delete(peer)
+			}
+			continue
+		}
+		pendingPeers[peer] = struct{}{}
 	}
+}
+
+func (s *Server) flushPeers(pendingPeers map[*session.Peer]struct{}) {
+	for peer := range pendingPeers {
+		if err := peer.Flush(); err != nil {
+			slog.Debug("UDP batch flush failed", "err", err, "peer", peer)
+		}
+	}
+	clear(pendingPeers)
 }
 
 func (s *Server) handleService(peer *session.Peer, carrierEpoch uint16, plaintext []byte) (bool, error) {
@@ -322,8 +358,7 @@ func (s *Server) peerSend(peer *session.Peer, payload []byte) {
 	switch {
 	case err == nil:
 	case errors.Is(err, session.ErrPeerClosed),
-		errors.Is(err, udptransport.ErrSenderClosed),
-		errors.Is(err, udptransport.ErrSendQueueFull):
+		errors.Is(err, udptransport.ErrWriteFailed):
 		slog.Debug("failed to send packet to peer", "peer", peer, "err", err)
 	default:
 		slog.Warn("dropping peer after send failure", "peer", peer, "err", err)

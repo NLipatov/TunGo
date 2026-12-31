@@ -21,7 +21,7 @@ type rekeySession interface {
 	rekeyInitiator
 
 	ObservePeerEpoch(epoch uint16)
-	HandleRekeyAck(epoch uint16, plaindata []byte) (ok bool, err error)
+	HandleRekeyAck(epoch uint16, plaintext []byte) (ok bool, err error)
 }
 
 // Client moves packets between a TUN device and a TCP-style transport.

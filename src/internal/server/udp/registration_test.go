@@ -542,9 +542,7 @@ func TestRegistration_ContextEndRemovesRegistrationWithoutGoroutine(t *testing.T
 
 // A registered session keeps the client's key, so revoking the client in the
 // configuration closes it, and gets the client's IPv6 address.
-// A registered peer must be able to send, and stopping the server must stop its
-// sender and delete it, which zeroizes the session keys.
-func TestRegisterClient_RunsSenderUntilServerStops(t *testing.T) {
+func TestRegisterClient_RegisteredPeerCanSend(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	listener, key := registrationTestSockets(t)
@@ -577,12 +575,6 @@ func TestRegisterClient_RunsSenderUntilServerStops(t *testing.T) {
 			break
 		}
 	}
-
-	cancel()
-	waitFor(t, "the peer to be deleted", func() bool {
-		_, found := repo.GetByRouteID(0)
-		return peer.IsClosed() && !found
-	})
 }
 
 func TestRegisterClient_KeepsClientKeyAndIPv6(t *testing.T) {
@@ -659,7 +651,7 @@ func TestRegisterClient_KeepsExistingSessionUntilPromoted(t *testing.T) {
 	)
 	existing := session.NewPeerWithAuth(
 		udpRegCrypto{routeID: 1}, staleRekey, internalIP, netip.MustParseAddrPort("192.168.1.10:1234"), nil, nil,
-		startSender(t, io.Discard, udpRegCrypto{}, settings.DefaultMTU),
+		newSender(io.Discard, udpRegCrypto{}, settings.DefaultMTU),
 	)
 	repo.Stage(existing)
 	repo.Promote(existing)

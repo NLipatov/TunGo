@@ -46,7 +46,9 @@ type testEgress struct {
 	addr   netip.AddrPort
 }
 
-func (*testEgress) Send([]byte) error { return nil }
+func (*testEgress) Send([]byte) error   { return nil }
+func (*testEgress) Append([]byte) error { return nil }
+func (*testEgress) Flush() error        { return nil }
 func (e *testEgress) Close() error {
 	e.closed = true
 	return nil
@@ -63,7 +65,9 @@ func (e *blockingEgress) Send([]byte) error {
 	<-e.release
 	return nil
 }
-func (*blockingEgress) Close() error { return nil }
+func (e *blockingEgress) Append(p []byte) error { return e.Send(p) }
+func (*blockingEgress) Flush() error            { return nil }
+func (*blockingEgress) Close() error            { return nil }
 
 func TestPeer_AuthAndLifecycle(t *testing.T) {
 	internal := netip.MustParseAddr("10.0.0.2")

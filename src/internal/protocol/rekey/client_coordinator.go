@@ -92,14 +92,14 @@ func (c *ClientRekeyCoordinator) MaybeBuildRekeyInit(
 // A non-nil error means client and server epochs diverged; the session must be re-established.
 func (c *ClientRekeyCoordinator) HandleRekeyAck(
 	carrierEpoch uint16,
-	plaindata []byte,
+	plaintext []byte,
 ) (ok bool, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.pendingV3Init == nil || c.pendingCarrierEpoch != carrierEpoch {
 		return false, nil // stale or duplicate ack: ignore, don't tear down
 	}
-	c2s, s2c, err := c.rekeyV3Initiator.FinishRekeyV3(plaindata)
+	c2s, s2c, err := c.rekeyV3Initiator.FinishRekeyV3(plaintext)
 	c.pendingV3Init = nil
 	c.pendingCarrierEpoch = 0
 	if err != nil {

@@ -3,7 +3,6 @@ package udp
 import "errors"
 
 var (
-	ErrSendQueueFull    = errors.New("send queue full")
+	ErrWriteFailed      = errors.New("write failed")
 	ErrEncryptionFailed = errors.New("failed to encrypt data")
-	ErrSenderClosed     = errors.New("sender is closed")
 )
