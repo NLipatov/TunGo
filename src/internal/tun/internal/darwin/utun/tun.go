@@ -70,7 +70,6 @@ func (t *tun) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, errors.New("destination slice too small")
 	}
-
 	t.readIOV[0] = t.readHdr[:]
 	t.readIOV[1] = p
 	if !t.io.TryAcquire() {
@@ -85,6 +84,26 @@ func (t *tun) Read(p []byte) (int, error) {
 		return 0, errors.New("short read (no UTUN header)")
 	}
 	return n - headerLen, nil
+}
+
+// TryRead reads a packet into p without waiting for one.
+// It returns unix.EAGAIN if no packet is available.
+//
+// It is NOT safe to call concurrently with another Read or TryRead on the same instance.
+func (t *tun) TryRead(p []byte) (int, error) {
+	if !t.io.TryAcquire() {
+		return 0, unix.EBADF
+	}
+	defer t.io.Release()
+	fds := [1]unix.PollFd{{Fd: int32(t.fd), Events: unix.POLLIN}}
+	n, err := unix.Poll(fds[:], 0) // timeout = 0 - do not wait
+	if err != nil {
+		return 0, err
+	}
+	if n == 0 {
+		return 0, unix.EAGAIN
+	}
+	return t.Read(p)
 }
 
 // Write sends p with the UTUN address-family header for its IP version.

@@ -146,6 +146,8 @@ func (m *epochManager) StageEpoch(_, _ []byte) (uint16, error) {
 func (*epochManager) PromoteSendEpoch(uint16)   {}
 func (*epochManager) RetirePreviousEpoch() bool { return true }
 
+var errTestTunEmpty = errors.New("TUN is empty")
+
 type testTun struct {
 	packet []byte
 	writes [][]byte
@@ -163,7 +165,8 @@ func (t *testTun) Write(packet []byte) (int, error) {
 	t.writes = append(t.writes, append([]byte(nil), packet...))
 	return len(packet), nil
 }
-func (*testTun) Close() error { return nil }
+func (*testTun) TryRead([]byte) (int, error) { return 0, errTestTunEmpty }
+func (*testTun) Close() error                { return nil }
 
 func ipv4Packet(src, dst netip.Addr) []byte {
 	packet := make([]byte, 20)

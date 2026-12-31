@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/netip"
 	"sync/atomic"
@@ -16,6 +15,7 @@ import (
 	clientconfig "tungo/internal/config/client"
 	"tungo/internal/config/settings"
 	"tungo/internal/trafficstats"
+	"tungo/internal/tun"
 	clienttun "tungo/internal/tun/client"
 )
 
@@ -28,7 +28,7 @@ const (
 )
 
 type tunManager interface {
-	Open(serverAddr netip.Addr) (io.ReadWriter, error)
+	Open(serverAddr netip.Addr) (tun.Device, error)
 	Close() error
 }
 
@@ -158,7 +158,7 @@ func (c *Client) runTunnel(
 	if err != nil {
 		return err
 	}
-	tun = trafficstats.WrapTun(tun)
+	tun = trafficstats.NewMeteredTUN(tun)
 	allowed := allowedSources(activeSettings)
 	defer c.ready.Store(false)
 	probes := resume.Watch(ctx)

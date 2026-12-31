@@ -22,6 +22,7 @@ import (
 	clientconfig "tungo/internal/config/client"
 	"tungo/internal/config/settings"
 	"tungo/internal/protocol"
+	"tungo/internal/tun"
 )
 
 type clientTestTUN struct {
@@ -41,7 +42,7 @@ func TestNewClient(t *testing.T) {
 	}
 }
 
-func (*clientTestTUN) Open(netip.Addr) (io.ReadWriter, error) {
+func (*clientTestTUN) Open(netip.Addr) (tun.Device, error) {
 	return nil, nil
 }
 

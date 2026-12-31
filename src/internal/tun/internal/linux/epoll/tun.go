@@ -19,14 +19,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// tun wraps a duplicated non-blocking TUN fd and two epoll instances:
+// TUN wraps a duplicated non-blocking TUN fd and two epoll instances:
 // - epIn  watches for EPOLLIN|ERR|HUP (read readiness)
 // - epOut watches for EPOLLOUT|ERR|HUP (write readiness)
 //
 // Concurrency:
 // - Read and Write may be called concurrently from different goroutines.
 // - Multiple concurrent Reads (or multiple concurrent Writes) on the same instance are NOT supported.
-type tun struct {
+type TUN struct {
 	fd    int
 	epIn  int
 	epOut int
@@ -41,7 +41,7 @@ const epollWaitTimeoutMillis = 250
 
 // New takes ownership of f on success (it closes f before returning).
 // On error, ownership remains with the caller (f is not closed).
-func New(f *os.File) (io.ReadWriteCloser, error) {
+func New(f *os.File) (*TUN, error) {
 	if f == nil {
 		return nil, errors.New("nil file")
 	}
@@ -103,7 +103,7 @@ func New(f *os.File) (io.ReadWriteCloser, error) {
 	_ = f.Close()
 	runtime.KeepAlive(f) // ensure f is alive across syscalls above
 
-	return &tun{
+	return &TUN{
 		fd:    dup,
 		epIn:  epIn,
 		epOut: epOut,
@@ -111,18 +111,50 @@ func New(f *os.File) (io.ReadWriteCloser, error) {
 	}, nil
 }
 
-// Read is NOT safe to call concurrently with another Read on the same instance.
-func (w *tun) Read(p []byte) (int, error) {
-	if !w.io.TryAcquire() {
+// Read reads a packet from TUN in a blocking manner.
+// If a packet is available, it returns it right away.
+// Otherwise, it waits for an EPOLLIN event.
+//
+// It is NOT safe to call concurrently with another Read or TryRead on the same instance.
+func (t *TUN) Read(p []byte) (int, error) {
+	if !t.io.TryAcquire() {
 		return 0, io.ErrClosedPipe
 	}
-	defer w.io.Release()
+	defer t.io.Release()
 
 	for {
-		if w.io.Closing() {
+		if t.io.Closing() {
 			return 0, io.ErrClosedPipe
 		}
-		n, err := unix.Read(w.fd, p)
+		n, err := t.readFd(p)
+		if errors.Is(err, unix.EAGAIN) {
+			// empty, wait for EPOLLIN event
+			if err := t.waitRead(); err != nil {
+				return 0, err
+			}
+			continue
+		}
+		return n, err
+	}
+}
+
+// TryRead reads a packet from TUN in a non-blocking manner.
+// If no packet is available, it returns unix.EAGAIN.
+//
+// It is NOT safe to call concurrently with another Read or TryRead on the same instance.
+func (t *TUN) TryRead(p []byte) (int, error) {
+	if !t.io.TryAcquire() {
+		return 0, io.ErrClosedPipe
+	}
+	defer t.io.Release()
+	return t.readFd(p)
+}
+
+// readFd reads a packet without waiting.
+// It retries on EINTR and returns EAGAIN as is, so the caller decides whether to wait.
+func (t *TUN) readFd(p []byte) (int, error) {
+	for {
+		n, err := unix.Read(t.fd, p)
 		if err == nil {
 			if n == 0 {
 				return 0, io.EOF
@@ -131,16 +163,13 @@ func (w *tun) Read(p []byte) (int, error) {
 		}
 		switch {
 		case errors.Is(err, unix.EINTR):
+			// The read was interrupted by a signal. Try again.
 			continue
 		case errors.Is(err, unix.ENXIO) || errors.Is(err, unix.ENODEV):
 			// Device went away (interface down/removed) – normalize to EOF.
 			return 0, io.EOF
-		case errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK):
-			if err := w.waitRead(); err != nil {
-				return 0, err
-			}
-			continue
 		case errors.Is(err, unix.EBADF):
+			// Bad file descriptor: TUN is already closed.
 			return 0, io.ErrClosedPipe
 		default:
 			return 0, err
@@ -149,25 +178,25 @@ func (w *tun) Read(p []byte) (int, error) {
 }
 
 // Write is NOT safe to call concurrently with another Write on the same instance.
-func (w *tun) Write(p []byte) (int, error) {
-	if !w.io.TryAcquire() {
+func (t *TUN) Write(p []byte) (int, error) {
+	if !t.io.TryAcquire() {
 		return 0, io.ErrClosedPipe
 	}
-	defer w.io.Release()
+	defer t.io.Release()
 
 	if len(p) == 0 {
 		return 0, nil
 	}
 	total := 0
 	for total < len(p) {
-		if w.io.Closing() {
+		if t.io.Closing() {
 			return total, io.ErrClosedPipe
 		}
-		n, err := unix.Write(w.fd, p[total:])
+		n, err := unix.Write(t.fd, p[total:])
 		if err == nil {
 			if n == 0 {
 				// Treat as transient backpressure: wait for writable to avoid spinning.
-				if err := w.waitWrite(); err != nil {
+				if err := t.waitWrite(); err != nil {
 					return total, err
 				}
 				continue
@@ -182,7 +211,7 @@ func (w *tun) Write(p []byte) (int, error) {
 			// Device went away – normalize to EOF to signal permanent link-down.
 			return total, io.EOF
 		case errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK):
-			if err := w.waitWrite(); err != nil {
+			if err := t.waitWrite(); err != nil {
 				return total, err
 			}
 			continue
@@ -198,40 +227,40 @@ func (w *tun) Write(p []byte) (int, error) {
 // Close marks the wrapper closed, drains active I/O, and closes all descriptors.
 // Active epoll waits observe the closing state after at most epollWaitTimeoutMillis.
 // It is safe to call multiple times.
-func (w *tun) Close() error {
-	w.closeOnce.Do(func() {
-		w.io.Drain(nil)
+func (t *TUN) Close() error {
+	t.closeOnce.Do(func() {
+		t.io.Drain(nil)
 
-		if err := unix.Close(w.epIn); err != nil {
-			w.closeErr = err
+		if err := unix.Close(t.epIn); err != nil {
+			t.closeErr = err
 		}
-		if err := unix.Close(w.epOut); err != nil && w.closeErr == nil {
-			w.closeErr = err
+		if err := unix.Close(t.epOut); err != nil && t.closeErr == nil {
+			t.closeErr = err
 		}
-		if err := unix.Close(w.fd); err != nil && w.closeErr == nil {
-			w.closeErr = err
+		if err := unix.Close(t.fd); err != nil && t.closeErr == nil {
+			t.closeErr = err
 		}
 	})
-	return w.closeErr
+	return t.closeErr
 }
 
-func (w *tun) waitRead() error {
+func (t *TUN) waitRead() error {
 	var evs [1]unix.EpollEvent
 	for {
-		n, err := unix.EpollWait(w.epIn, evs[:], epollWaitTimeoutMillis)
+		n, err := unix.EpollWait(t.epIn, evs[:], epollWaitTimeoutMillis)
 		if errors.Is(err, unix.EINTR) {
-			if w.io.Closing() {
+			if t.io.Closing() {
 				return io.ErrClosedPipe
 			}
 			continue
 		}
 		if err != nil {
-			if errors.Is(err, unix.EBADF) || w.io.Closing() {
+			if errors.Is(err, unix.EBADF) || t.io.Closing() {
 				return io.ErrClosedPipe
 			}
 			return err
 		}
-		if w.io.Closing() {
+		if t.io.Closing() {
 			return io.ErrClosedPipe
 		}
 		if n == 0 {
@@ -247,23 +276,23 @@ func (w *tun) waitRead() error {
 	}
 }
 
-func (w *tun) waitWrite() error {
+func (t *TUN) waitWrite() error {
 	var evs [1]unix.EpollEvent
 	for {
-		n, err := unix.EpollWait(w.epOut, evs[:], epollWaitTimeoutMillis)
+		n, err := unix.EpollWait(t.epOut, evs[:], epollWaitTimeoutMillis)
 		if errors.Is(err, unix.EINTR) {
-			if w.io.Closing() {
+			if t.io.Closing() {
 				return io.ErrClosedPipe
 			}
 			continue
 		}
 		if err != nil {
-			if errors.Is(err, unix.EBADF) || w.io.Closing() {
+			if errors.Is(err, unix.EBADF) || t.io.Closing() {
 				return io.ErrClosedPipe
 			}
 			return err
 		}
-		if w.io.Closing() {
+		if t.io.Closing() {
 			return io.ErrClosedPipe
 		}
 		if n == 0 {

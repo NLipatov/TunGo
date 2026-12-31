@@ -27,6 +27,12 @@ import (
 	noiselib "github.com/flynn/noise"
 )
 
+// pipeTUN delivers packets from a pipe and discards written ones.
+type pipeTUN struct{ *io.PipeReader }
+
+func (pipeTUN) TryRead([]byte) (int, error) { return 0, syscall.EAGAIN }
+func (pipeTUN) Write(p []byte) (int, error) { return len(p), nil }
+
 // Loopback clients address secondary local IPs so that a wildcard socket's
 // default reply source differs from the request destination. Linux routes
 // 127.0.0.2 through loopback; CI also adds fd00::2/128 to lo for the IPv6 cases.
@@ -88,10 +94,7 @@ func TestUDPRepliesUseRequestDestination(t *testing.T) {
 				t.Fatal(err)
 			}
 			repo := session.NewRepository()
-			srv, err := serverudp.New(ctx, struct {
-				io.Reader
-				io.Writer
-			}{tunReader, io.Discard}, listener, repo, noise.NewResponder(
+			srv, err := serverudp.New(ctx, pipeTUN{tunReader}, listener, repo, noise.NewResponder(
 				serverMLKEM.Public, serverMLKEM.Private, serverPub, serverPriv[:], allowed, cookies,
 				noise.NewLoadMonitor(noise.DefaultLoadThreshold),
 				func(w io.Writer) io.Writer {

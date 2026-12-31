@@ -3,7 +3,6 @@ package server
 import (
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"os"
@@ -11,6 +10,7 @@ import (
 	"syscall"
 	"tungo/internal/config/settings"
 	"tungo/internal/platform/command"
+	"tungo/internal/tun"
 	"tungo/internal/tun/internal/linux/epoll"
 	"tungo/internal/tun/internal/linux/ioctl"
 	"tungo/internal/tun/internal/linux/ip"
@@ -38,7 +38,7 @@ func NewManager() *Manager {
 	}
 }
 
-func (s Manager) Create(connSettings settings.Settings) (io.ReadWriteCloser, error) {
+func (s Manager) Create(connSettings settings.Settings) (tun.Device, error) {
 	ipv4 := connSettings.IPv4Subnet.IsValid() && connSettings.IPv4Subnet.Addr().Is4()
 	ipv6 := connSettings.IPv6Subnet.IsValid()
 

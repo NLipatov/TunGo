@@ -72,6 +72,61 @@ func TestRead(t *testing.T) {
 	}
 }
 
+func TestTryReadDoesNotWait(t *testing.T) {
+	tun, peer := newSocketTun(t)
+	got := make([]byte, 16)
+	type result struct {
+		n   int
+		err error
+	}
+	tryRead := func() result {
+		t.Helper()
+		done := make(chan result, 1)
+		go func() {
+			n, err := tun.TryRead(got)
+			done <- result{n, err}
+		}()
+		select {
+		case r := <-done:
+			return r
+		case <-time.After(time.Second):
+			t.Fatal("TryRead waited for a packet")
+			return result{}
+		}
+	}
+
+	if r := tryRead(); r.n != 0 || !errors.Is(r.err, unix.EAGAIN) {
+		t.Fatalf("TryRead on empty TUN = (%d, %v), want (0, EAGAIN)", r.n, r.err)
+	}
+	payload := []byte{0x45, 0x11, 0x22, 0x33}
+	if _, err := unix.Write(peer, append(make([]byte, headerLen), payload...)); err != nil {
+		t.Fatalf("write packet: %v", err)
+	}
+	if r := tryRead(); r.err != nil || !bytes.Equal(got[:r.n], payload) {
+		t.Fatalf("TryRead = (%v, %v), want (%v, nil)", got[:r.n], r.err, payload)
+	}
+	if r := tryRead(); r.n != 0 || !errors.Is(r.err, unix.EAGAIN) {
+		t.Fatalf("TryRead after draining TUN = (%d, %v), want (0, EAGAIN)", r.n, r.err)
+	}
+}
+
+func TestTryReadDoesNotAllocate(t *testing.T) {
+	tun, peer := newSocketTun(t)
+	packet := make([]byte, headerLen+100)
+	got := make([]byte, 100)
+	allocs := testing.AllocsPerRun(100, func() {
+		if _, err := unix.Write(peer, packet); err != nil {
+			t.Fatalf("write packet: %v", err)
+		}
+		if _, err := tun.TryRead(got); err != nil {
+			t.Fatalf("TryRead: %v", err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("TryRead allocations = %v, want 0", allocs)
+	}
+}
+
 func TestReadRejectsEmptyDestination(t *testing.T) {
 	tun := &tun{}
 	if _, err := tun.Read(nil); err == nil || err.Error() != "destination slice too small" {
@@ -151,6 +206,20 @@ func TestReadRejectsReusedDescriptor(t *testing.T) {
 
 	if _, err := tun.Read(make([]byte, 1)); !errors.Is(err, unix.EBADF) {
 		t.Fatalf("Read error = %v, want EBADF", err)
+	}
+}
+
+func TestTryReadRejectsReusedDescriptor(t *testing.T) {
+	tun, _ := newSocketTun(t)
+	fd := tun.fd
+	if err := tun.Close(); err != nil {
+		t.Fatalf("close tun: %v", err)
+	}
+
+	// The replacement is empty: polling it would report EAGAIN instead of EBADF.
+	reuseDescriptor(t, fd)
+	if _, err := tun.TryRead(make([]byte, 1)); !errors.Is(err, unix.EBADF) {
+		t.Fatalf("TryRead error = %v, want EBADF", err)
 	}
 }
 

@@ -20,12 +20,13 @@ import (
 	"tungo/internal/server/session"
 	"tungo/internal/transport/fragment"
 	udptransport "tungo/internal/transport/udp"
+	"tungo/internal/tun"
 )
 
 // Server moves packets between a TUN device and UDP client transports.
 type Server struct {
 	ctx             context.Context
-	tun             io.ReadWriter
+	tun             tun.Device
 	conn            *net.UDPConn
 	peers           *session.Repository
 	registrar       *registrar
@@ -39,7 +40,7 @@ type Server struct {
 // retains ownership of conn and must close it.
 func New(
 	ctx context.Context,
-	tun io.ReadWriter,
+	tun tun.Device,
 	conn *net.UDPConn,
 	peers *session.Repository,
 	responder responder,

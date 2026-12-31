@@ -127,6 +127,7 @@ type clientTunMock struct {
 }
 
 func (*clientTunMock) Read([]byte) (int, error)    { return 0, io.EOF }
+func (*clientTunMock) TryRead([]byte) (int, error) { return 0, io.EOF }
 func (*clientTunMock) Write(p []byte) (int, error) { return len(p), nil }
 func (t *clientTunMock) Close() error {
 	t.closeCalls++

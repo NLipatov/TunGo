@@ -14,6 +14,7 @@ import (
 	"tungo/internal/config/client"
 	"tungo/internal/config/settings"
 	"tungo/internal/platform/command"
+	"tungo/internal/tun"
 	"tungo/internal/tun/internal/darwin/defaultroute"
 	"tungo/internal/tun/internal/darwin/dns"
 	"tungo/internal/tun/internal/darwin/ifconfig"
@@ -21,8 +22,8 @@ import (
 	"tungo/internal/tun/internal/darwin/utun"
 )
 
-type tun interface {
-	io.ReadWriteCloser
+type uTUNDevice interface {
+	tun.Device
 	Name() string
 }
 
@@ -44,7 +45,7 @@ type dnsConfigurator interface {
 
 type TUN struct {
 	settings                  settings.Settings
-	tun                       tun
+	tun                       uTUNDevice
 	dns                       dnsConfigurator
 	ifconfig4                 interfaceConfigurator
 	ifconfig6                 interfaceConfigurator
@@ -79,7 +80,7 @@ func New(configuration *client.Configuration) (*TUN, error) {
 	}, nil
 }
 
-func (t *TUN) Open(serverAddr netip.Addr) (io.ReadWriter, error) {
+func (t *TUN) Open(serverAddr netip.Addr) (tun.Device, error) {
 	if !serverAddr.IsValid() {
 		return nil, fmt.Errorf("invalid server address %q", serverAddr)
 	}

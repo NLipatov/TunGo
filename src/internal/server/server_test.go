@@ -15,6 +15,7 @@ import (
 	"tungo/internal/config/settings"
 	"tungo/internal/platform"
 	"tungo/internal/protocol/noise"
+	"tungo/internal/tun"
 )
 
 var errServerLifecycleTest = errors.New("test error")
@@ -22,11 +23,12 @@ var errServerLifecycleTest = errors.New("test error")
 // ------------------- test doubles -------------------
 
 // Nop TUN handle.
-type nopReadWriteCloser struct{}
+type nopTUN struct{}
 
-func (nopReadWriteCloser) Read(_ []byte) (int, error)  { return 0, io.EOF }
-func (nopReadWriteCloser) Write(p []byte) (int, error) { return len(p), nil }
-func (nopReadWriteCloser) Close() error                { return nil }
+func (nopTUN) TryRead([]byte) (int, error) { return 0, io.EOF }
+func (nopTUN) Read(_ []byte) (int, error)  { return 0, io.EOF }
+func (nopTUN) Write(p []byte) (int, error) { return len(p), nil }
+func (nopTUN) Close() error                { return nil }
 
 func mustHost(raw string) settings.Host {
 	ip, err := netip.ParseAddr(raw)
@@ -118,7 +120,7 @@ func TestNewTunnel_UnsupportedProtocol(t *testing.T) {
 	}
 
 	ws := settings.Settings{Protocol: settings.UNKNOWN} // unknown enum value
-	_, err = factory.newTunnel(context.Background(), nopReadWriteCloser{}, ws)
+	_, err = factory.newTunnel(context.Background(), nopTUN{}, ws)
 	if err == nil || err.Error() != "protocol UNKNOWN not supported" {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -151,7 +153,7 @@ func TestNewTunnel_TCP_ListenError(t *testing.T) {
 		},
 	}
 
-	if _, err := factory.newTunnel(context.Background(), nopReadWriteCloser{}, ws); err == nil {
+	if _, err := factory.newTunnel(context.Background(), nopTUN{}, ws); err == nil {
 		t.Fatal("expected listen error due to port in use")
 	}
 }
@@ -187,7 +189,7 @@ func TestNewTunnel_UDP_ListenError(t *testing.T) {
 		},
 	}
 
-	if _, err := factory.newTunnel(context.Background(), nopReadWriteCloser{}, ws); err == nil {
+	if _, err := factory.newTunnel(context.Background(), nopTUN{}, ws); err == nil {
 		t.Fatal("expected listen error due to port in use")
 	}
 }
@@ -219,7 +221,7 @@ func TestNewTunnel_WS_ListenError(t *testing.T) {
 		},
 	}
 
-	if _, err := factory.newTunnel(context.Background(), nopReadWriteCloser{}, ws); err == nil {
+	if _, err := factory.newTunnel(context.Background(), nopTUN{}, ws); err == nil {
 		t.Fatal("expected listen error due to port in use")
 	}
 }
@@ -251,7 +253,7 @@ func TestNewTunnel_WS_ListenerInitError_ClosesTCPListener(t *testing.T) {
 
 	// nil ctx makes ws listener creation fail; underlying TCP listener must be closed.
 	//nolint:staticcheck // This test verifies nil-context cleanup.
-	if _, err := factory.newTunnel(nil, nopReadWriteCloser{}, ws); err == nil {
+	if _, err := factory.newTunnel(nil, nopTUN{}, ws); err == nil {
 		t.Fatal("expected ws listener init error for nil context")
 	}
 
@@ -307,7 +309,7 @@ func TestNewTunnel_TCP_UDP_WS_Success(t *testing.T) {
 				Port:   portNum,
 			},
 		}
-		w, err := factory.newTunnel(ctx, nopReadWriteCloser{}, ws)
+		w, err := factory.newTunnel(ctx, nopTUN{}, ws)
 		if err != nil {
 			t.Fatalf("unexpected error for %s: %v", proto, err)
 		}
@@ -337,6 +339,8 @@ type serverLifecycleTun struct {
 
 func (*serverLifecycleTun) Read([]byte) (int, error)         { return 0, io.EOF }
 func (*serverLifecycleTun) Write(packet []byte) (int, error) { return len(packet), nil }
+func (*serverLifecycleTun) TryRead([]byte) (int, error)      { return 0, io.EOF }
+
 func (t *serverLifecycleTun) Close() error {
 	atomic.AddInt32(&t.closed, 1)
 	return nil
@@ -349,7 +353,7 @@ type serverLifecycleTunManager struct {
 	device       *serverLifecycleTun
 }
 
-func (m *serverLifecycleTunManager) Create(settings.Settings) (io.ReadWriteCloser, error) {
+func (m *serverLifecycleTunManager) Create(settings.Settings) (tun.Device, error) {
 	if m.createErr != nil {
 		return nil, m.createErr
 	}

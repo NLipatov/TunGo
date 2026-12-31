@@ -1,7 +1,6 @@
 package server
 
 import (
-	"io"
 	"sync"
 	"sync/atomic"
 
@@ -9,10 +8,11 @@ import (
 	"tungo/internal/config/settings"
 	"tungo/internal/protocol/noise"
 	"tungo/internal/server/session"
+	"tungo/internal/tun"
 )
 
 type tunManager interface {
-	Create(settings.Settings) (io.ReadWriteCloser, error)
+	Create(settings.Settings) (tun.Device, error)
 	Remove(settings.Settings) error
 }
 

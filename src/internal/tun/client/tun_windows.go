@@ -14,6 +14,7 @@ import (
 
 	"tungo/internal/config/client"
 	"tungo/internal/config/settings"
+	"tungo/internal/tun"
 	"tungo/internal/tun/internal/windows/defaultroute"
 	"tungo/internal/tun/internal/windows/ipcfg"
 	"tungo/internal/tun/internal/windows/wtun"
@@ -39,7 +40,7 @@ type networkConfigurator interface {
 type TUN struct {
 	configuration             *client.Configuration
 	settings                  settings.Settings
-	tun                       io.ReadWriteCloser
+	tun                       tun.Device
 	netConfig4                networkConfigurator
 	netConfig6                networkConfigurator
 	pinnedServerAddr          netip.Addr
@@ -65,7 +66,7 @@ func New(configuration *client.Configuration) (*TUN, error) {
 	}, nil
 }
 
-func (t *TUN) Open(serverAddr netip.Addr) (io.ReadWriter, error) {
+func (t *TUN) Open(serverAddr netip.Addr) (tun.Device, error) {
 	if !serverAddr.IsValid() {
 		return nil, fmt.Errorf("invalid server address %q", serverAddr)
 	}
@@ -96,7 +97,7 @@ func (t *TUN) Open(serverAddr netip.Addr) (io.ReadWriter, error) {
 	return t.tun, nil
 }
 
-func (t *TUN) createTun() (io.ReadWriteCloser, error) {
+func (t *TUN) createTun() (tun.Device, error) {
 	adapter, err := wintun.CreateAdapter(t.settings.TunName, windowsTunnelType, nil)
 	if err != nil {
 		return nil, fmt.Errorf("create adapter: %w", err)
