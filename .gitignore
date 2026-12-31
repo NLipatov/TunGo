@@ -1,5 +1,6 @@
 # Build artifacts
 /src/tungo
+/src/*.exe
 .gocache
 
 # Debug artifacts
