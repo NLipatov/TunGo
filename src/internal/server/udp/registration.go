@@ -151,7 +151,7 @@ func (r *registrar) registerClient(key registrationKey, reg registration) {
 	clientAddrPort := key.clientAddrPort
 	// Transport reads packets queued by the UDP receive loop during registration.
 	// and writes responses to the shared UDP socket.
-	regTransport := udptransport.NewRegistrationConn(r.listenerConn, clientAddrPort, key.serverAddr, reg.queue)
+	regTransport := udptransport.NewServerConn(r.listenerConn, clientAddrPort, key.serverAddr, reg.queue)
 
 	clientID, h, err := r.responder.Respond(reg.ctx, settings.HandshakeTimeBudget, regTransport)
 	if err != nil {

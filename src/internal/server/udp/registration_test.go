@@ -542,6 +542,40 @@ func TestRegistration_ContextEndRemovesRegistrationWithoutGoroutine(t *testing.T
 
 // A registered session keeps the client's key, so revoking the client in the
 // configuration closes it, and gets the client's IPv6 address.
+// After NAT roaming the peer's packets must go to the new address.
+func TestRegisterClient_PeerFollowsAddressChange(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	listener, key := registrationTestSockets(t)
+	roamed, _ := registrationTestSockets(t)
+	repo := session.NewRepository()
+	cf := &udpRegCryptoFactory{
+		crypto: udpRegCrypto{},
+		ctrl:   rekey.NewStateMachine(udpRegEpochManager{}, []byte("c2s"), []byte("s2c")),
+	}
+	r := newRegistrar(ctx, listener, repo, &udpRegResponder{clientID: 1}, cf.FromHandshake, netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultMTU)
+	reg := r.getOrCreateRegistration(key)
+	reg.queue.enqueue([]byte("client-hello"))
+	r.registerClient(key, reg)
+	peer, found := repo.GetByRouteID(0)
+	if !found {
+		t.Fatal("expected the session to be registered")
+	}
+
+	repo.UpdateExternalAddr(peer, roamed.LocalAddr().(*net.UDPAddr).AddrPort())
+	if err := peer.Send([]byte("packet")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, settings.DefaultMTU)
+	n, err := roamed.Read(buf)
+	if err != nil {
+		t.Fatalf("the packet did not reach the new address: %v", err)
+	}
+	if !bytes.HasSuffix(buf[:n], []byte("packet")) {
+		t.Fatalf("got %q at the new address", buf[:n])
+	}
+}
+
 func TestRegisterClient_RegisteredPeerCanSend(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

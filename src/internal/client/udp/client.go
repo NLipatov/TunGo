@@ -2,7 +2,6 @@ package udp
 
 import (
 	"context"
-	"io"
 	"net"
 	"net/netip"
 	"time"
@@ -13,8 +12,7 @@ import (
 	"tungo/internal/protocol/servicepacket"
 	"tungo/internal/transport/fragment"
 	udptransport "tungo/internal/transport/udp"
-
-	"golang.org/x/crypto/chacha20poly1305"
+	"tungo/internal/tun"
 )
 
 type rekeySession interface {
@@ -40,7 +38,7 @@ const (
 func New(
 	ctx context.Context,
 	conn *net.UDPConn,
-	tun io.ReadWriter,
+	tun tun.Device,
 	crypto chacha20.Crypto,
 	rekey rekeySession,
 	allowedSources map[netip.Addr]struct{},
@@ -48,12 +46,12 @@ func New(
 	probes <-chan struct{},
 ) *Client {
 	udpTransport := udptransport.NewClientConn(conn, writeDeadline, mtu)
-	sender := newSender(udpTransport, crypto)
+	sender := udptransport.NewSender(udpTransport, crypto, mtu)
 	ka := keepalive.New(
 		ctx,
 		sender,
-		make([]byte, chacha20.UDPPayloadOffset+servicepacket.HeaderLen, chacha20.UDPPayloadOffset+servicepacket.HeaderLen+chacha20poly1305.Overhead),
-		chacha20.UDPPayloadOffset,
+		make([]byte, servicepacket.HeaderLen),
+		0,
 		probes,
 	)
 	tunHandler := newTunHandler(ctx, tun, sender, rekey, allowedSources, mtu)

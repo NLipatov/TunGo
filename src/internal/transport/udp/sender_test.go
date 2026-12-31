@@ -347,7 +347,7 @@ func TestSender_ClientDecryptsBatches(t *testing.T) {
 	clientCrypto := udpcrypto.NewCrypto(sessionID, newCipher(2), newCipher(1), false)
 
 	listener, client := listenRegistrationUDP(t), listenRegistrationUDP(t)
-	conn := NewRegistrationConn(
+	conn := NewServerConn(
 		listener, client.LocalAddr().(*net.UDPAddr).AddrPort(),
 		listener.LocalAddr().(*net.UDPAddr).AddrPort().Addr(), &mockQueue{},
 	)

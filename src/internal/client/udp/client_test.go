@@ -35,10 +35,7 @@ func TestNew_SendsTunPacketsOverUDPConn(t *testing.T) {
 	vpnAddr := netip.MustParseAddr("10.0.0.2")
 	packet := testIPv4Pkt(vpnAddr)
 	sent := false
-	tun := struct {
-		*fakeReader
-		*fakeWriter
-	}{
+	tun := testTun{
 		fakeReader: &fakeReader{readFunc: func(p []byte) (int, error) {
 			if !sent {
 				sent = true
@@ -93,7 +90,7 @@ func newBlockingTestClient() (*Client, context.CancelFunc) {
 
 	tun := newTunHandler(
 		ctx,
-		&fakeReader{readFunc: blockedRead},
+		newTestTun(blockedRead),
 		nil,
 		nil,
 		nil,
@@ -186,10 +183,7 @@ func TestNew_UnansweredProbeEndsSession(t *testing.T) {
 		<-ctx.Done()
 		return 0, ctx.Err()
 	}
-	tun := struct {
-		*fakeReader
-		*fakeWriter
-	}{&fakeReader{readFunc: blockedRead}, &fakeWriter{}}
+	tun := newTestTun(blockedRead)
 	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
 	probes := make(chan struct{}, 1)
 	client := New(
@@ -216,6 +210,50 @@ func TestNew_UnansweredProbeEndsSession(t *testing.T) {
 		}
 	case <-time.After(settings.PingRestartTimeout):
 		t.Fatal("unanswered probe did not end the session before PingRestartTimeout")
+	}
+}
+
+// A ping must reach the server as a plain service packet, or it is never
+// answered and an idle session is restarted.
+func TestNew_SendsPing(t *testing.T) {
+	server, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = server.Close() }()
+	conn, err := net.DialUDP("udp", nil, server.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
+	probes := make(chan struct{}, 1)
+	client := New(
+		ctx,
+		conn,
+		newTestTun(func([]byte) (int, error) { <-ctx.Done(); return 0, ctx.Err() }),
+		&tunhandlerTestRakeCrypto{},
+		newTestRekeyCoordinator(ctrl),
+		nil,
+		settings.DefaultMTU,
+		probes,
+	)
+	go func() { _ = client.Run() }()
+
+	probes <- struct{}{}
+	if err := server.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 1500)
+	n, err := server.Read(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame := buf[chacha20.UDPPayloadOffset:n]
+	if kind, _, ok := servicepacket.Parse(frame); !ok || kind != servicepacket.Ping {
+		t.Fatalf("server received %x, want a ping", frame)
 	}
 }
 

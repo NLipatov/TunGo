@@ -54,14 +54,14 @@ func listenRegistrationUDP(t *testing.T) *net.UDPConn {
 // ---------------------------
 
 // Write should forward data to listener.WriteMsgUDPAddrPort.
-func TestRegistrationConn_Write_OK(t *testing.T) {
+func TestServerConn_Write_OK(t *testing.T) {
 	q := &mockQueue{}
 	listener := listenRegistrationUDP(t)
 	client := listenRegistrationUDP(t)
 	addr := client.LocalAddr().(*net.UDPAddr).AddrPort()
 	server := listener.LocalAddr().(*net.UDPAddr).AddrPort()
 
-	adapter := NewRegistrationConn(listener, addr, server.Addr(), q)
+	adapter := NewServerConn(listener, addr, server.Addr(), q)
 
 	data := []byte{1, 2, 3, 4}
 
@@ -84,12 +84,12 @@ func TestRegistrationConn_Write_OK(t *testing.T) {
 }
 
 // Write should forward listener errors.
-func TestRegistrationConn_Write_Error(t *testing.T) {
+func TestServerConn_Write_Error(t *testing.T) {
 	q := &mockQueue{}
 	listener := listenRegistrationUDP(t)
 	addr := listener.LocalAddr().(*net.UDPAddr).AddrPort()
 
-	adapter := NewRegistrationConn(listener, addr, addr.Addr(), q)
+	adapter := NewServerConn(listener, addr, addr.Addr(), q)
 	if err := listener.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -101,9 +101,9 @@ func TestRegistrationConn_Write_Error(t *testing.T) {
 }
 
 // ReadMessage returns the queue's message as it is.
-func TestRegistrationConn_ReadMessage_OK(t *testing.T) {
+func TestServerConn_ReadMessage_OK(t *testing.T) {
 	q := &mockQueue{messages: [][]byte{{0xaa, 0xbb, 0xcc}}}
-	adapter := NewRegistrationConn(listenRegistrationUDP(t), netip.MustParseAddrPort("10.0.0.1:8888"), netip.MustParseAddr("192.0.2.1"), q)
+	adapter := NewServerConn(listenRegistrationUDP(t), netip.MustParseAddrPort("10.0.0.1:8888"), netip.MustParseAddr("192.0.2.1"), q)
 
 	msg, err := adapter.ReadMessage()
 	if err != nil {
@@ -115,9 +115,9 @@ func TestRegistrationConn_ReadMessage_OK(t *testing.T) {
 }
 
 // ReadMessage forwards errors from the queue.
-func TestRegistrationConn_ReadMessage_Error(t *testing.T) {
+func TestServerConn_ReadMessage_Error(t *testing.T) {
 	q := &mockQueue{readErr: io.EOF}
-	adapter := NewRegistrationConn(listenRegistrationUDP(t), netip.MustParseAddrPort("10.0.0.1:7777"), netip.MustParseAddr("192.0.2.1"), q)
+	adapter := NewServerConn(listenRegistrationUDP(t), netip.MustParseAddrPort("10.0.0.1:7777"), netip.MustParseAddr("192.0.2.1"), q)
 
 	if _, err := adapter.ReadMessage(); !errors.Is(err, io.EOF) {
 		t.Fatalf("expected EOF, got %v", err)
@@ -125,12 +125,12 @@ func TestRegistrationConn_ReadMessage_Error(t *testing.T) {
 }
 
 // Close closes the registration's queue but not the shared UDP socket.
-func TestRegistrationConn_Close_ClosesQueueOnly(t *testing.T) {
+func TestServerConn_Close_ClosesQueueOnly(t *testing.T) {
 	q := &mockQueue{}
 	listener := listenRegistrationUDP(t)
 	addr := netip.MustParseAddrPort("10.0.0.1:6666")
 
-	adapter := NewRegistrationConn(listener, addr, netip.MustParseAddr("192.0.2.1"), q)
+	adapter := NewServerConn(listener, addr, netip.MustParseAddr("192.0.2.1"), q)
 
 	err := adapter.Close()
 	if err != nil {
@@ -145,11 +145,11 @@ func TestRegistrationConn_Close_ClosesQueueOnly(t *testing.T) {
 	}
 }
 
-func TestRegistrationConn_SetAddrPort(t *testing.T) {
+func TestServerConn_SetAddrPort(t *testing.T) {
 	q := &mockQueue{}
 	original := netip.MustParseAddrPort("10.0.0.1:9999")
 	updated := netip.MustParseAddrPort("10.0.0.2:8888")
-	adapter := NewRegistrationConn(listenRegistrationUDP(t), original, netip.MustParseAddr("192.0.2.1"), q)
+	adapter := NewServerConn(listenRegistrationUDP(t), original, netip.MustParseAddr("192.0.2.1"), q)
 
 	adapter.SetAddrPort(updated)
 
@@ -186,7 +186,7 @@ func requireDatagrams(t *testing.T, conn *net.UDPConn, batch []byte, segmentSize
 	}
 }
 
-func TestRegistrationConn_WriteBatch(t *testing.T) {
+func TestServerConn_WriteBatch(t *testing.T) {
 	batches := []struct {
 		name               string
 		segmentSize, total int
@@ -207,7 +207,7 @@ func TestRegistrationConn_WriteBatch(t *testing.T) {
 			client := listenRegistrationUDP(t)
 			server := listener.LocalAddr().(*net.UDPAddr).AddrPort().Addr()
 			// One connection sends all batches, so the segment size must be updated between them.
-			adapter := NewRegistrationConn(listener, client.LocalAddr().(*net.UDPAddr).AddrPort(), server, &mockQueue{})
+			adapter := NewServerConn(listener, client.LocalAddr().(*net.UDPAddr).AddrPort(), server, &mockQueue{})
 			if !gso {
 				adapter.gsoOOB = nil
 			}
@@ -224,12 +224,12 @@ func TestRegistrationConn_WriteBatch(t *testing.T) {
 	}
 }
 
-func TestRegistrationConn_WriteBatch_UsesUpdatedAddr(t *testing.T) {
+func TestServerConn_WriteBatch_UsesUpdatedAddr(t *testing.T) {
 	listener := listenRegistrationUDP(t)
 	original := listenRegistrationUDP(t)
 	updated := listenRegistrationUDP(t)
 	server := listener.LocalAddr().(*net.UDPAddr).AddrPort().Addr()
-	adapter := NewRegistrationConn(listener, original.LocalAddr().(*net.UDPAddr).AddrPort(), server, &mockQueue{})
+	adapter := NewServerConn(listener, original.LocalAddr().(*net.UDPAddr).AddrPort(), server, &mockQueue{})
 	adapter.SetAddrPort(updated.LocalAddr().(*net.UDPAddr).AddrPort())
 
 	batch := newTestBatch(100, 300)
@@ -240,12 +240,12 @@ func TestRegistrationConn_WriteBatch_UsesUpdatedAddr(t *testing.T) {
 }
 
 // A failed datagram must neither stop the rest nor be hidden by a later success.
-func TestRegistrationConn_WriteBatch_PartialFailure(t *testing.T) {
+func TestServerConn_WriteBatch_PartialFailure(t *testing.T) {
 	const tooLarge = 65508 // one byte over the largest IPv4 UDP payload
 	listener := listenRegistrationUDP(t)
 	client := listenRegistrationUDP(t)
 	server := listener.LocalAddr().(*net.UDPAddr).AddrPort().Addr()
-	adapter := NewRegistrationConn(listener, client.LocalAddr().(*net.UDPAddr).AddrPort(), server, &mockQueue{})
+	adapter := NewServerConn(listener, client.LocalAddr().(*net.UDPAddr).AddrPort(), server, &mockQueue{})
 
 	batch := newTestBatch(tooLarge, tooLarge+10)
 	if err := adapter.WriteBatch(batch, tooLarge); err == nil {
@@ -254,10 +254,10 @@ func TestRegistrationConn_WriteBatch_PartialFailure(t *testing.T) {
 	requireDatagrams(t, client, batch[tooLarge:], tooLarge, server)
 }
 
-func TestRegistrationConn_WriteBatch_ClosedSocket(t *testing.T) {
+func TestServerConn_WriteBatch_ClosedSocket(t *testing.T) {
 	listener := listenRegistrationUDP(t)
 	addr := listener.LocalAddr().(*net.UDPAddr).AddrPort()
-	adapter := NewRegistrationConn(listener, addr, addr.Addr(), &mockQueue{})
+	adapter := NewServerConn(listener, addr, addr.Addr(), &mockQueue{})
 	if err := listener.Close(); err != nil {
 		t.Fatal(err)
 	}
