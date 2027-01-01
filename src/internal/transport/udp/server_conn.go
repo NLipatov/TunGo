@@ -13,10 +13,11 @@ type registrationQueue interface {
 	Close()
 }
 
-// serverConn is a server side of a connection between clients and shared server UDP socket.
+// serverConn is the server side of a connection with one client.
+// All clients share the same server UDP socket.
 type serverConn struct {
 	queue registrationQueue
-	*GSOWriter
+	*gsoWriter
 }
 
 func NewServerConn(
@@ -33,7 +34,7 @@ func NewServerConn(
 	}
 	a := &serverConn{
 		queue:     queue,
-		GSOWriter: NewGSOWriter(conn, oob, peerAddrPort),
+		gsoWriter: newGSOWriter(conn, oob, peerAddrPort),
 	}
 	return a
 }

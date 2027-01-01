@@ -9,7 +9,7 @@ import (
 
 // clientConn is the client side of a connection with the server.
 type clientConn struct {
-	*GSOWriter
+	*gsoWriter
 	conn          *net.UDPConn
 	buffer        []byte
 	writeDeadline time.Duration
@@ -21,7 +21,7 @@ func NewClientConn(
 	mtu int,
 ) *clientConn {
 	return &clientConn{
-		GSOWriter:     NewGSOWriter(conn, nil, netip.AddrPort{}),
+		gsoWriter:     newGSOWriter(conn, nil, netip.AddrPort{}),
 		conn:          conn,
 		writeDeadline: writeDeadline,
 		buffer:        make([]byte, FrameBudget(mtu)),
@@ -32,14 +32,14 @@ func (c *clientConn) Write(buffer []byte) (int, error) {
 	if err := c.extendWriteDeadline(); err != nil {
 		return 0, err
 	}
-	return c.GSOWriter.Write(buffer)
+	return c.gsoWriter.Write(buffer)
 }
 
 func (c *clientConn) WriteBatch(batch []byte, segmentSize int) error {
 	if err := c.extendWriteDeadline(); err != nil {
 		return err
 	}
-	return c.GSOWriter.WriteBatch(batch, segmentSize)
+	return c.gsoWriter.WriteBatch(batch, segmentSize)
 }
 
 func (c *clientConn) extendWriteDeadline() error {

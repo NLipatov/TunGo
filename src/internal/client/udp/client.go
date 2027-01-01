@@ -2,6 +2,7 @@ package udp
 
 import (
 	"context"
+	"log/slog"
 	"net"
 	"net/netip"
 	"time"
@@ -31,7 +32,8 @@ type Client struct {
 }
 
 const (
-	writeDeadline = time.Second
+	writeDeadline  = time.Second
+	readBufferSize = 4 * 1024 * 1024 // 4 MiB
 )
 
 // New builds the complete client UDP packet loop.
@@ -45,6 +47,11 @@ func New(
 	mtu int,
 	probes <-chan struct{},
 ) *Client {
+	// The default buffer overflows when packets arrive in bursts.
+	// A failure only costs speed: the system may limit the size.
+	if err := conn.SetReadBuffer(readBufferSize); err != nil {
+		slog.Debug("failed to set the UDP read buffer", "err", err)
+	}
 	udpTransport := udptransport.NewClientConn(conn, writeDeadline, mtu)
 	sender := udptransport.NewSender(udpTransport, crypto, mtu)
 	ka := keepalive.New(

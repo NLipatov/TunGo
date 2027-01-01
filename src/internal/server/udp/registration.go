@@ -151,9 +151,9 @@ func (r *registrar) registerClient(key registrationKey, reg registration) {
 	clientAddrPort := key.clientAddrPort
 	// Transport reads packets queued by the UDP receive loop during registration.
 	// and writes responses to the shared UDP socket.
-	regTransport := udptransport.NewServerConn(r.listenerConn, clientAddrPort, key.serverAddr, reg.queue)
+	conn := udptransport.NewServerConn(r.listenerConn, clientAddrPort, key.serverAddr, reg.queue)
 
-	clientID, h, err := r.responder.Respond(reg.ctx, settings.HandshakeTimeBudget, regTransport)
+	clientID, h, err := r.responder.Respond(reg.ctx, settings.HandshakeTimeBudget, conn)
 	if err != nil {
 		slog.Warn(
 			"UDP host failed registration",
@@ -190,7 +190,7 @@ func (r *registrar) registerClient(key registrationKey, reg registration) {
 			allowedIPs = append(allowedIPs, netip.PrefixFrom(ipv6Addr, 128))
 		}
 	}
-	sender := udptransport.NewSender(regTransport, cryptoSession, r.mtu)
+	sender := udptransport.NewSender(conn, cryptoSession, r.mtu)
 	peer := session.NewPeerWithAuth(
 		cryptoSession, rekeyCoordinator, internalIP, clientAddrPort, clientPubKey, allowedIPs, sender,
 	)

@@ -6,22 +6,30 @@ import (
 	"sync/atomic"
 )
 
-type GSOWriter struct {
+type gsoWriter struct {
+	// oob and gsoOOB tell the kernel how to send; they are never sent over the network.
+	//
+	//      oob:    [source IP]
+	//      gsoOOB: [source IP][segment size]
+	//
+	// oob is used for a single UDP datagram. It is empty on the client:
+	// the kernel chose the source IP when DialUDP connected the socket.
+	//
+	// gsoOOB is used for a batch of UDP datagrams. It is nil when GSO is not supported.
+	oob, gsoOOB  []byte
 	conn         *net.UDPConn
-	oob          []byte
-	gsoOOB       []byte                         // gsoOOB is nil when GSO is not supported
 	peerAddrPort atomic.Pointer[netip.AddrPort] // zero AddrPort if conn is connected
 }
 
-func NewGSOWriter(
+func newGSOWriter(
 	conn *net.UDPConn,
 	oob []byte,
 	peerAddrPort netip.AddrPort,
-) *GSOWriter {
-	g := GSOWriter{
+) *gsoWriter {
+	g := gsoWriter{
 		conn: conn,
+		oob:  oob,
 	}
-	g.oob = oob
 	g.peerAddrPort.Store(&peerAddrPort)
 	if supportsGSO(conn) {
 		g.gsoOOB = newSegmentOOB(g.oob)
@@ -29,14 +37,14 @@ func NewGSOWriter(
 	return &g
 }
 
-func (g *GSOWriter) Write(p []byte) (int, error) {
+func (g *gsoWriter) Write(p []byte) (int, error) {
 	n, _, err := g.conn.WriteMsgUDPAddrPort(p, g.oob, *g.peerAddrPort.Load())
 	return n, err
 }
 
 // WriteBatch sends batch as datagrams of segmentSize bytes; only the last may
 // be shorter. segmentSize must be positive. It is not safe for concurrent use.
-func (g *GSOWriter) WriteBatch(batch []byte, segmentSize int) error {
+func (g *gsoWriter) WriteBatch(batch []byte, segmentSize int) error {
 	// single datagram
 	if len(batch) <= segmentSize {
 		_, err := g.Write(batch)
@@ -56,7 +64,7 @@ func (g *GSOWriter) WriteBatch(batch []byte, segmentSize int) error {
 }
 
 // writeEach sends every datagram even if some fail, and returns the first error.
-func (g *GSOWriter) writeEach(batch []byte, size int) error {
+func (g *gsoWriter) writeEach(batch []byte, size int) error {
 	// err is most likely to be the same.
 	var firstErr error
 	remaining := batch
@@ -72,6 +80,7 @@ func (g *GSOWriter) writeEach(batch []byte, size int) error {
 }
 
 // SetAddrPort atomically updates the destination address after NAT roaming.
-func (g *GSOWriter) SetAddrPort(addr netip.AddrPort) {
+// It must not be used on a connected socket: writes would fail.
+func (g *gsoWriter) SetAddrPort(addr netip.AddrPort) {
 	g.peerAddrPort.Store(&addr)
 }

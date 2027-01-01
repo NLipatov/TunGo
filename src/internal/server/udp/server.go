@@ -23,6 +23,10 @@ import (
 	"tungo/internal/tun"
 )
 
+const (
+	socketBufferSize = 4 * 1024 * 1024 // 4 MiB
+)
+
 // Server moves packets between a TUN device and UDP client transports.
 type Server struct {
 	ctx             context.Context
@@ -51,6 +55,7 @@ func New(
 	if err := setControlMessage(conn); err != nil {
 		return nil, fmt.Errorf("enable UDP destination control messages: %w", err)
 	}
+	setSocketBuffers(conn)
 	return &Server{
 		ctx: ctx, tun: tun, conn: conn,
 		peers: peers,
@@ -81,6 +86,17 @@ func setControlMessage(conn *net.UDPConn) error {
 	return ipv6.NewPacketConn(conn).SetControlMessage(ipv6.FlagDst, true)
 }
 
+// setSocketBuffers enlarges the buffers, as packets of all clients share them.
+// A failure only costs speed: the system may limit the size.
+func setSocketBuffers(conn *net.UDPConn) {
+	if err := conn.SetReadBuffer(socketBufferSize); err != nil {
+		slog.Debug("failed to set the UDP read buffer", "err", err)
+	}
+	if err := conn.SetWriteBuffer(socketBufferSize); err != nil {
+		slog.Debug("failed to set the UDP write buffer", "err", err)
+	}
+}
+
 // Run moves packets in both directions until the context is cancelled or one
 // direction fails.
 func (s *Server) Run() error {
@@ -99,8 +115,6 @@ func (s *Server) Run() error {
 func (s *Server) runTransport() error {
 	defer func() { _ = s.conn.Close() }()
 
-	_ = s.conn.SetReadBuffer(4 * 1024 * 1024)
-	_ = s.conn.SetWriteBuffer(4 * 1024 * 1024)
 	_ = context.AfterFunc(s.ctx, func() {
 		_ = s.conn.Close()
 	})
