@@ -77,7 +77,7 @@ func New(
 		),
 		responder:   responder,
 		mtu:         mtu,
-		replyBuffer: make([]byte, udptransport.DatagramBudget(mtu)),
+		replyBuffer: make([]byte, mtu),
 	}
 	if udptransport.EnableGRO(conn) {
 		s.transportBuffer = make([]byte, maxReadSize)
