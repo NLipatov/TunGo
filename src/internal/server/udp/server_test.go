@@ -661,6 +661,32 @@ func TestServer_RunTunLimitsWaitUnderLoad(t *testing.T) {
 	}
 }
 
+// interruptedTun fails its first blocking reads with a temporary error.
+type interruptedTun struct {
+	*testTun
+	interrupts int
+}
+
+func (t *interruptedTun) Read(dst []byte) (int, error) {
+	if t.interrupts > 0 {
+		t.interrupts--
+		return 0, errTestTunEmpty{}
+	}
+	return t.testTun.Read(dst)
+}
+
+func TestServer_RunTunSurvivesTemporaryReadErrors(t *testing.T) {
+	peers := session.NewRepository()
+	_, conn := activateBatchPeer(t, peers, batchPeerA, &taggedCrypto{passthroughCrypto{routeID: 1}})
+	want := [][]byte{packetTo(batchPeerA, 1)}
+	tun := &interruptedTun{testTun: &testTun{bursts: [][][]byte{want}}, interrupts: 2}
+	server := &Server{ctx: t.Context(), tun: tun, peers: peers, mtu: settings.DefaultMTU}
+	if err := server.runTun(); err != io.EOF {
+		t.Fatalf("runTun error = %v, want EOF", err)
+	}
+	assertPackets(t, "peer", conn.payloads(), want)
+}
+
 // A peer whose session fails in the middle of a burst must not affect others.
 func TestServer_RunTunContinuesAfterPeerFailure(t *testing.T) {
 	peers := session.NewRepository()

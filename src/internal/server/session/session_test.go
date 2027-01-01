@@ -66,7 +66,7 @@ func (e *blockingEgress) Send([]byte) error {
 	return nil
 }
 func (e *blockingEgress) Append(p []byte) error { return e.Send(p) }
-func (*blockingEgress) Flush() error            { return nil }
+func (e *blockingEgress) Flush() error          { return e.Send(nil) }
 func (*blockingEgress) Close() error            { return nil }
 
 func TestPeer_AuthAndLifecycle(t *testing.T) {
@@ -100,6 +100,12 @@ func TestPeer_AuthAndLifecycle(t *testing.T) {
 	}
 	if err := peer.Send(nil); !errors.Is(err, ErrPeerClosed) {
 		t.Fatalf("closed peer send error = %v", err)
+	}
+	if err := peer.Append(nil); !errors.Is(err, ErrPeerClosed) {
+		t.Fatalf("closed peer append error = %v", err)
+	}
+	if err := peer.Flush(); !errors.Is(err, ErrPeerClosed) {
+		t.Fatalf("closed peer flush error = %v", err)
 	}
 }
 
@@ -181,36 +187,46 @@ func TestRepository_DeleteWaitsForDecrypt(t *testing.T) {
 	}
 }
 
-func TestRepository_DeleteWaitsForSend(t *testing.T) {
-	crypto := &testCrypto{}
-	egress := &blockingEgress{started: make(chan struct{}), release: make(chan struct{})}
-	peer := newPeer(
-		crypto, nil, netip.MustParseAddr("10.0.0.2"), netip.MustParseAddrPort("192.0.2.1:1"), egress,
-	)
-	repo := NewRepository()
-	activate(t, repo, peer)
+func TestRepository_DeleteWaitsForEgress(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		call func(*Peer) error
+	}{
+		{"Send", func(p *Peer) error { return p.Send([]byte("x")) }},
+		{"Append", func(p *Peer) error { return p.Append([]byte("x")) }},
+		{"Flush", (*Peer).Flush},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			crypto := &testCrypto{}
+			egress := &blockingEgress{started: make(chan struct{}), release: make(chan struct{})}
+			peer := newPeer(
+				crypto, nil, netip.MustParseAddr("10.0.0.2"), netip.MustParseAddrPort("192.0.2.1:1"), egress,
+			)
+			repo := NewRepository()
+			activate(t, repo, peer)
 
-	sendDone := make(chan struct{})
-	go func() {
-		_ = peer.Send([]byte("x"))
-		close(sendDone)
-	}()
-	<-egress.started
-	deleteDone := make(chan struct{})
-	go func() {
-		repo.Delete(peer)
-		close(deleteDone)
-	}()
-	select {
-	case <-deleteDone:
-		t.Fatal("delete completed while send still held crypto")
-	case <-time.After(20 * time.Millisecond):
-	}
-	close(egress.release)
-	<-sendDone
-	<-deleteDone
-	if !crypto.zeroized {
-		t.Fatal("crypto was not zeroized")
+			callDone := make(chan error, 1)
+			go func() { callDone <- tt.call(peer) }()
+			<-egress.started
+			deleteDone := make(chan struct{})
+			go func() {
+				repo.Delete(peer)
+				close(deleteDone)
+			}()
+			select {
+			case <-deleteDone:
+				t.Fatal("delete completed while the egress call still held crypto")
+			case <-time.After(20 * time.Millisecond):
+			}
+			close(egress.release)
+			if err := <-callDone; err != nil {
+				t.Fatal(err)
+			}
+			<-deleteDone
+			if !crypto.zeroized {
+				t.Fatal("crypto was not zeroized")
+			}
+		})
 	}
 }
 

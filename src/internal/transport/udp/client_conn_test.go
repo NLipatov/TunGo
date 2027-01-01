@@ -89,6 +89,9 @@ func TestWriteAfterClose(t *testing.T) {
 	if _, err := ad.Write([]byte("x")); err == nil {
 		t.Fatalf("expected error after Close")
 	}
+	if err := ad.WriteBatch([]byte("xy"), 1); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("WriteBatch after Close = %v, want net.ErrClosed", err)
+	}
 }
 
 func TestReadFastPath(t *testing.T) {

@@ -41,6 +41,7 @@ type fakeRekeyInitiator struct {
 	mu        sync.Mutex
 	starts    int
 	finishes  int
+	startErr  error
 	finishErr error
 	msg1Size  int
 }
@@ -54,6 +55,9 @@ func (f *fakeRekeyInitiator) StartRekeyV3([]byte) ([]byte, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.starts++
+	if f.startErr != nil {
+		return nil, f.startErr
+	}
 	msg1 := fmt.Appendf(nil, "noise-msg1-%d", f.starts)
 	for i := 0; len(msg1) < f.msg1Size; i++ {
 		msg1 = append(msg1, byte(i))
@@ -626,6 +630,27 @@ func TestHandleTun_RekeyInitSendError_DoesNotFail(t *testing.T) {
 	}
 }
 
+// The session still works with its current keys when a rekey cannot start.
+func TestHandleTun_RekeyPreparationError_KeepsTraffic(t *testing.T) {
+	packet := testIPv4Pkt(netip.MustParseAddr("10.0.0.2"))
+	device := &burstTun{bursts: [][][]byte{{packet}, {packet}}}
+	writer := &fakeWriter{}
+	initiator := &fakeRekeyInitiator{startErr: errors.New("rekey start fail")}
+	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
+	coordinator := tunnelrekey.NewClientRekeyCoordinator(ctrl, time.Hour, time.Now().Add(-2*time.Hour), initiator)
+	h := newTunHandler(t.Context(), device, newTestSender(writer, &tunhandlerTestRakeCrypto{}), coordinator, nil, settings.DefaultMTU)
+
+	if err := h.HandleTun(); !errors.Is(err, io.EOF) {
+		t.Fatalf("HandleTun() = %v, want the TUN's EOF", err)
+	}
+	if starts, _ := initiator.counts(); starts != 1 {
+		t.Fatalf("rekey started %d times, want 1", starts)
+	}
+	if got := writer.packetCount(); got != 2 {
+		t.Fatalf("sent %d packets, want 2", got)
+	}
+}
+
 func testIPv4Pkt(srcIP netip.Addr) []byte {
 	pkt := make([]byte, 20)
 	pkt[0] = 0x45
@@ -704,6 +729,26 @@ func TestHandleTun_LimitsWaitUnderLoad(t *testing.T) {
 	_ = h.HandleTun()
 	if waited < 0 || waited > 256 {
 		t.Fatalf("the accepted packet waited for %d others", waited)
+	}
+}
+
+// A broken connection must be reported under constant load too, when only the
+// read limit flushes the batch.
+func TestHandleTun_ReportsWriteErrorUnderLoad(t *testing.T) {
+	accepted := testIPv4Pkt(netip.MustParseAddr("10.0.0.2"))
+	dropped := testIPv4Pkt(netip.MustParseAddr("192.168.64.5"))
+	burst := append([][]byte{accepted}, slices.Repeat([][]byte{dropped}, 1000)...)
+	device := &burstTun{bursts: [][][]byte{burst}}
+	errWrite := errors.New("write fail")
+	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
+	allowed := map[netip.Addr]struct{}{netip.MustParseAddr("10.0.0.2"): {}}
+	h := newTunHandler(t.Context(), device, newTestSender(&fakeWriter{err: errWrite}, &tunhandlerTestRakeCrypto{}), newTestRekeyCoordinator(ctrl), allowed, settings.DefaultMTU)
+
+	if err := h.HandleTun(); !errors.Is(err, errWrite) {
+		t.Fatalf("HandleTun() = %v, want the write error", err)
+	}
+	if len(device.pending) == 0 {
+		t.Fatal("the error was reported only after the load stopped")
 	}
 }
 

@@ -224,6 +224,30 @@ func TestSender_WriteErrorLosesOnlyItsBatch(t *testing.T) {
 }
 
 // A packet that failed to encrypt must not corrupt the packets before it.
+// Send must not leave its packet, or packets appended before it, in the batch.
+func TestSender_SendDoesNotWaitForFlush(t *testing.T) {
+	conn := &recordingConn{}
+	sender := NewSender(conn, tagCrypto{}, testMTU)
+	if err := sender.Append(payload(0, 100)); err != nil {
+		t.Fatal(err)
+	}
+	if err := sender.Send(payload(1, 100)); err != nil {
+		t.Fatal(err)
+	}
+	assertPayloads(t, conn.batches, repeat(100, 2))
+}
+
+func TestSender_SendReportsErrors(t *testing.T) {
+	writeErr := errors.New("write failed")
+	sender := NewSender(&recordingConn{err: writeErr}, tagCrypto{}, testMTU)
+	if err := sender.Send(payload(0, 100)); !errors.Is(err, ErrWriteFailed) || !errors.Is(err, writeErr) {
+		t.Fatalf("Send() = %v, want ErrWriteFailed with its cause", err)
+	}
+	if err := sender.Send(make([]byte, FrameBudget(testMTU))); !errors.Is(err, io.ErrShortBuffer) {
+		t.Fatalf("Send() of an oversized packet = %v, want io.ErrShortBuffer", err)
+	}
+}
+
 func TestSender_AppendReportsEncryptionError(t *testing.T) {
 	for _, before := range []int{0, 2} {
 		cause := errors.New("nonce exhausted")
