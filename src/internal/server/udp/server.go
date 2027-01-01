@@ -241,7 +241,7 @@ func (s *Server) runTun() error {
 		var err error
 		switch {
 		case len(pendingPeers) == 0:
-			// no batch being built, can use block read.
+			// No batch is pending, so a blocking read delays nothing.
 			reads = 0
 			n, err = s.tun.Read(buffer)
 			if err != nil {

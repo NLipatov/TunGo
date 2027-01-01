@@ -71,6 +71,7 @@ func (t *tunHandler) HandleTun() error {
 		var err error
 		switch {
 		case !pending:
+			// No batch is pending, so a blocking read delays nothing.
 			reads = 0
 			n, err = t.tun.Read(buffer)
 			if err != nil {
