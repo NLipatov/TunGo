@@ -2,8 +2,11 @@ package udp
 
 import (
 	"bytes"
+	"net"
 	"testing"
 	"time"
+
+	"golang.org/x/net/ipv4"
 )
 
 func TestEnableGRO_JoinsDatagrams(t *testing.T) {
@@ -39,17 +42,24 @@ func TestEnableGRO_JoinsDatagrams(t *testing.T) {
 			if got := SegmentSize(oob[:oobn]); got != tt.wantSize {
 				t.Fatalf("SegmentSize() = %d, want %d", got, tt.wantSize)
 			}
+			// The server also receives an address message, and the kernel does not promise the order.
+			address := (&ipv4.ControlMessage{Src: net.IPv4(127, 0, 0, 1)}).Marshal()
+			if got := SegmentSize(append(address, oob[:oobn]...)); got != tt.wantSize {
+				t.Fatalf("SegmentSize() after an address message = %d, want %d", got, tt.wantSize)
+			}
 		})
 	}
 }
 
-func TestEnableGRO_ClosedSocket(t *testing.T) {
-	_, server := newLoopbackPair(t, time.Second)
-	if err := server.Close(); err != nil {
+func TestEnableGRO_UnusableSocket(t *testing.T) {
+	_, closed := newLoopbackPair(t, time.Second)
+	if err := closed.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if EnableGRO(server) {
-		t.Fatal("GRO is reported as enabled on a closed socket")
+	for name, conn := range map[string]*net.UDPConn{"closed": closed, "uninitialized": {}} {
+		if EnableGRO(conn) {
+			t.Errorf("GRO is reported as enabled on a socket that is %s", name)
+		}
 	}
 }
 
