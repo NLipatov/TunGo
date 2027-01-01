@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"slices"
 
 	"golang.org/x/net/ipv4"
 	"golang.org/x/net/ipv6"
@@ -25,6 +26,8 @@ import (
 
 const (
 	socketBufferSize = 4 * 1024 * 1024 // 4 MiB
+	// maxReadSize fits any read: GRO joins datagrams up to the 16-bit UDP length limit.
+	maxReadSize = 65535
 )
 
 // Server moves packets between a TUN device and UDP client transports.
@@ -36,6 +39,7 @@ type Server struct {
 	registrar       *registrar
 	deriver         keys.DefaultKeyDeriver
 	transportBuffer []byte
+	replyBuffer     []byte
 	responder       responder
 	mtu             int
 }
@@ -56,7 +60,7 @@ func New(
 		return nil, fmt.Errorf("enable UDP destination control messages: %w", err)
 	}
 	setSocketBuffers(conn)
-	return &Server{
+	s := &Server{
 		ctx: ctx, tun: tun, conn: conn,
 		peers: peers,
 		registrar: newRegistrar(
@@ -71,10 +75,16 @@ func New(
 			ipv6Subnet,
 			mtu,
 		),
-		responder:       responder,
-		mtu:             mtu,
-		transportBuffer: make([]byte, udptransport.FrameBudget(mtu)),
-	}, nil
+		responder:   responder,
+		mtu:         mtu,
+		replyBuffer: make([]byte, mtu),
+	}
+	if udptransport.EnableGRO(conn) {
+		s.transportBuffer = make([]byte, maxReadSize)
+	} else {
+		s.transportBuffer = make([]byte, udptransport.DatagramBudget(mtu))
+	}
+	return s, nil
 }
 
 func setControlMessage(conn *net.UDPConn) error {
@@ -119,6 +129,7 @@ func (s *Server) runTransport() error {
 		_ = s.conn.Close()
 	})
 
+	maxDatagramSize := udptransport.DatagramBudget(s.mtu)
 	var oob [1024]byte
 	for {
 		n, oobn, _, addr, err := s.conn.ReadMsgUDPAddrPort(s.transportBuffer[:], oob[:])
@@ -130,8 +141,20 @@ func (s *Server) runTransport() error {
 			slog.Warn("failed to read from UDP", "err", err)
 			continue
 		}
-		if err := s.handleDatagram(addr, s.transportBuffer[:n], oob[:oobn]); err != nil {
-			slog.Warn("failed to handle UDP packet", "err", err)
+		if n == 0 {
+			continue // empty datagram
+		}
+		size := udptransport.SegmentSize(oob[:oobn])
+		if size == 0 {
+			size = n // single datagram
+		}
+		if size > maxDatagramSize {
+			continue // larger than any valid datagram.
+		}
+		for frame := range slices.Chunk(s.transportBuffer[:n], size) {
+			if err := s.handleDatagram(addr, frame, oob[:oobn]); err != nil {
+				slog.Warn("failed to handle UDP packet", "err", err)
+			}
 		}
 	}
 }
@@ -346,24 +369,16 @@ func (s *Server) handleRekey(peer *session.Peer, carrierEpoch uint16, plaintext 
 	if len(response) > s.mtu {
 		return io.ErrShortBuffer
 	}
-	n := copy(s.transportBuffer, response)
-	return s.sendPayload(peer, n)
+	s.peerSend(peer, response)
+	return nil
 }
 
 func (s *Server) sendService(peer *session.Peer, kind servicepacket.HeaderType, body []byte) error {
-	payload := s.transportBuffer[:s.mtu]
-	n, err := servicepacket.Put(payload, kind, body)
+	n, err := servicepacket.Put(s.replyBuffer, kind, body)
 	if err != nil {
 		return err
 	}
-	return s.sendPayload(peer, n)
-}
-
-func (s *Server) sendPayload(peer *session.Peer, n int) error {
-	if n > s.mtu {
-		return io.ErrShortBuffer
-	}
-	s.peerSend(peer, s.transportBuffer[:n])
+	s.peerSend(peer, s.replyBuffer[:n])
 	return nil
 }
 

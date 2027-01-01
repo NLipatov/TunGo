@@ -41,7 +41,7 @@ func NewSender(
 	crypto crypto,
 	mtu int,
 ) *Sender {
-	maxDatagramSize := FrameBudget(mtu)
+	maxDatagramSize := DatagramBudget(mtu)
 	return &Sender{
 		conn:            conn,
 		crypto:          crypto,

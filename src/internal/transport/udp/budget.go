@@ -11,13 +11,18 @@ import (
 // headers. Handshake messages are split to fit it.
 const SafeDatagramSize = settings.MinimumIPv6MTU - 40 - 8 // 1232
 
-func FragmentBudget(mtu int) int {
-	return min(SafeDatagramSize, mtu+chacha20.UDPOverhead)
+// DatagramBudget is the largest encrypted datagram that carries a TUN packet.
+func DatagramBudget(mtu int) int {
+	return mtu + chacha20.UDPOverhead
 }
 
-// largest encrypted data datagram for the MTU
-func FrameBudget(mtu int) int {
-	return mtu + chacha20.UDPOverhead
+// FragmentBudget is the largest datagram that carries:
+//   - a Fragment service packet;
+//   - a fragment of a handshake message.
+//
+// It fits any IPv6 path.
+func FragmentBudget(mtu int) int {
+	return min(SafeDatagramSize, mtu+chacha20.UDPOverhead)
 }
 
 func ServicePacketBudget(mtu int) int {

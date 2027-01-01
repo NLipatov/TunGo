@@ -389,7 +389,7 @@ func TestServer_RunTransportRegistersUnknownPeerAndClosesRegistrationsOnCancel(t
 	server := &Server{
 		ctx: ctx, conn: conn, peers: session.NewRepository(), registrar: r, responder: h,
 		mtu:             settings.DefaultMTU,
-		transportBuffer: make([]byte, transport.FrameBudget(settings.DefaultMTU)),
+		transportBuffer: make([]byte, transport.DatagramBudget(settings.DefaultMTU)),
 	}
 	done := make(chan error, 1)
 	go func() { done <- server.runTransport() }()
@@ -425,6 +425,171 @@ func TestServer_RunTransportRegistersUnknownPeerAndClosesRegistrationsOnCancel(t
 	case <-h.ended:
 	case <-time.After(2 * time.Second):
 		t.Fatal("registration queue was not closed on shutdown")
+	}
+}
+
+const sealedTag = 0xee
+
+// sealedCrypto accepts only whole datagrams, which end with sealedTag.
+type sealedCrypto struct{ passthroughCrypto }
+
+func (*sealedCrypto) Decrypt(datagram []byte) ([]byte, uint16, error) {
+	last := len(datagram) - 1
+	if last < chacha20.UDPRouteIDSize || datagram[last] != sealedTag {
+		return nil, 0, errors.New("not a whole datagram")
+	}
+	// Writing past the end of a datagram must not reach the next one.
+	_ = append(datagram, bytes.Repeat([]byte{0xff}, chacha20.UDPRouteIDSize)...)
+	return datagram[chacha20.UDPRouteIDSize:last], 0, nil
+}
+
+// sealedDatagram returns a datagram of the given size for route ID 0.
+func sealedDatagram(packet []byte, size int) []byte {
+	datagram := make([]byte, size)
+	copy(datagram[chacha20.UDPRouteIDSize:], packet)
+	datagram[size-1] = sealedTag
+	return datagram
+}
+
+// channelTun passes every written packet to packets.
+type channelTun struct {
+	testTun
+	packets chan []byte
+}
+
+func (t *channelTun) Write(packet []byte) (int, error) {
+	t.packets <- bytes.Clone(packet)
+	return len(packet), nil
+}
+
+// rejectingResponder accepts no handshakes, so datagrams of unknown peers are dropped.
+type rejectingResponder struct{ *blockingResponder }
+
+func (rejectingResponder) Accepts([]byte) bool { return false }
+
+// startTransport runs the receive loop of a server with one peer, which newPeer
+// creates for the address of the returned client socket.
+func startTransport(t *testing.T, newPeer func(client netip.AddrPort) *session.Peer) (*Server, *net.UDPConn, *channelTun) {
+	t.Helper()
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	client, err := net.DialUDP("udp4", nil, conn.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	peers := session.NewRepository()
+	activatePeer(t, peers, newPeer(client.LocalAddr().(*net.UDPAddr).AddrPort()))
+	tun := &channelTun{packets: make(chan []byte, 64)}
+	ctx, cancel := context.WithCancel(t.Context())
+	server, err := New(
+		ctx, tun, conn, peers, rejectingResponder{},
+		netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultMTU,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- server.runTransport() }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("runTransport() = %v, want nil on cancellation", err)
+		}
+	})
+	return server, client, tun
+}
+
+// numberedPacket returns a packet from batchPeerA that is identified by id.
+func numberedPacket(id int) []byte {
+	return ipv4Packet(batchPeerA, netip.AddrFrom4([4]byte{1, 1, 1, byte(id)}))
+}
+
+// requireNumberedPackets checks that the TUN gets packets 0, 1, ... count-1.
+func requireNumberedPackets(t *testing.T, tun *channelTun, count int) {
+	t.Helper()
+	for id := range count {
+		select {
+		case got := <-tun.packets:
+			if want := numberedPacket(id); !bytes.Equal(got[:len(want)], want) {
+				t.Fatalf("packet %d: TUN got %v, want %v", id, got[:len(want)], want)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("packet %d did not reach the TUN", id)
+		}
+	}
+}
+
+// The kernel may join datagrams of one client into one read. Each of them must
+// be handled on its own, and invalid ones must not stop the server.
+func TestServer_RunTransportHandlesEveryDatagram(t *testing.T) {
+	server, client, tun := startTransport(t, func(addr netip.AddrPort) *session.Peer {
+		return session.NewPeer(&sealedCrypto{}, nil, batchPeerA, addr, nil)
+	})
+	const size = 1000
+	maxSize := transport.DatagramBudget(settings.DefaultMTU)
+	write := func(datagram []byte) {
+		t.Helper()
+		if _, err := client.Write(datagram); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var batch []byte
+	for id := range 10 {
+		batch = append(batch, sealedDatagram(numberedPacket(id), size)...)
+	}
+	batch = append(batch, sealedDatagram(numberedPacket(10), size/2)...)
+	if err := transport.NewClientConn(client, time.Second, settings.DefaultMTU).WriteBatch(batch, size); err != nil {
+		t.Fatal(err)
+	}
+	write(nil)
+	write(sealedDatagram(numberedPacket(100), maxSize+1))
+	write(sealedDatagram(numberedPacket(11), maxSize))
+
+	requireNumberedPackets(t, tun, 12)
+	server.registrar.mu.Lock()
+	defer server.registrar.mu.Unlock()
+	if got := len(server.registrar.registrations); got != 0 {
+		t.Fatalf("an empty datagram started %d registrations", got)
+	}
+}
+
+// A rekey reply must not overwrite datagrams that came in the same read.
+func TestServer_RunTransportRekeyKeepsFollowingDatagrams(t *testing.T) {
+	for _, tc := range noiseRekeyCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var pattern noise.HandshakePattern
+			responder := rekeyResponder{pattern: &pattern, msg2: bytes.Repeat([]byte{0xab}, 1000)}
+			_, client, tun := startTransport(t, func(addr netip.AddrPort) *session.Peer {
+				fsm := rekey.NewStateMachine(&epochManager{}, bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32))
+				sender := newSender(io.Discard, &passthroughCrypto{}, settings.DefaultMTU)
+				return session.NewPeer(
+					&sealedCrypto{}, tunnelrekey.NewServerRekeyCoordinator(fsm, responder), batchPeerA, addr, sender,
+				)
+			})
+
+			msg1 := []byte("noise-msg1")
+			init := make([]byte, servicepacket.HeaderLen+len(msg1))
+			if _, err := servicepacket.Put(init, tc.init, msg1); err != nil {
+				t.Fatal(err)
+			}
+			const size, packets = 100, 5
+			batch := sealedDatagram(init, size)
+			for id := range packets {
+				batch = append(batch, sealedDatagram(numberedPacket(id), size)...)
+			}
+			if err := transport.NewClientConn(client, time.Second, settings.DefaultMTU).WriteBatch(batch, size); err != nil {
+				t.Fatal(err)
+			}
+			requireNumberedPackets(t, tun, packets)
+			if pattern != tc.pattern {
+				t.Fatalf("rekey used pattern %v, want %v", pattern, tc.pattern)
+			}
+		})
 	}
 }
 
@@ -705,7 +870,7 @@ func TestServer_RunTunContinuesAfterPeerFailure(t *testing.T) {
 }
 
 func newServiceTestServer(mtu int) *Server {
-	return &Server{mtu: mtu, transportBuffer: make([]byte, transport.FrameBudget(mtu))}
+	return &Server{mtu: mtu, replyBuffer: make([]byte, mtu)}
 }
 
 func TestServer_PingDoesNotRequireRekey(t *testing.T) {

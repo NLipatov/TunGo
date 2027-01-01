@@ -99,7 +99,7 @@ func TestReadFastPath(t *testing.T) {
 	defer func() { _ = ad.Close() }()
 	defer func() { _ = srv.Close() }()
 
-	msg := bytes.Repeat([]byte{0xa5}, FrameBudget(settings.MaximumMTU))
+	msg := bytes.Repeat([]byte{0xa5}, DatagramBudget(settings.MaximumMTU))
 	if _, err := srv.WriteToUDP(msg, ad.conn.LocalAddr().(*net.UDPAddr)); err != nil {
 		t.Fatalf("server write: %v", err)
 	}
