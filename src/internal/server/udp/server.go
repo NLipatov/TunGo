@@ -39,6 +39,7 @@ type Server struct {
 	registrar       *registrar
 	deriver         keys.DefaultKeyDeriver
 	transportBuffer []byte
+	replyBuffer     []byte
 	responder       responder
 	mtu             int
 }
@@ -74,8 +75,9 @@ func New(
 			ipv6Subnet,
 			mtu,
 		),
-		responder: responder,
-		mtu:       mtu,
+		responder:   responder,
+		mtu:         mtu,
+		replyBuffer: make([]byte, udptransport.DatagramBudget(mtu)),
 	}
 	if udptransport.EnableGRO(conn) {
 		s.transportBuffer = make([]byte, maxReadSize)
@@ -367,24 +369,16 @@ func (s *Server) handleRekey(peer *session.Peer, carrierEpoch uint16, plaintext 
 	if len(response) > s.mtu {
 		return io.ErrShortBuffer
 	}
-	n := copy(s.transportBuffer, response)
-	return s.sendPayload(peer, n)
+	s.peerSend(peer, response)
+	return nil
 }
 
 func (s *Server) sendService(peer *session.Peer, kind servicepacket.HeaderType, body []byte) error {
-	payload := s.transportBuffer[:s.mtu]
-	n, err := servicepacket.Put(payload, kind, body)
+	n, err := servicepacket.Put(s.replyBuffer, kind, body)
 	if err != nil {
 		return err
 	}
-	return s.sendPayload(peer, n)
-}
-
-func (s *Server) sendPayload(peer *session.Peer, n int) error {
-	if n > s.mtu {
-		return io.ErrShortBuffer
-	}
-	s.peerSend(peer, s.transportBuffer[:n])
+	s.peerSend(peer, s.replyBuffer[:n])
 	return nil
 }
 
