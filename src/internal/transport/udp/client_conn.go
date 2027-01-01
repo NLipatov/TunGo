@@ -24,7 +24,7 @@ func NewClientConn(
 		gsoWriter:     newGSOWriter(conn, nil, netip.AddrPort{}),
 		conn:          conn,
 		writeDeadline: writeDeadline,
-		buffer:        make([]byte, FrameBudget(mtu)),
+		buffer:        make([]byte, DatagramBudget(mtu)),
 	}
 }
 

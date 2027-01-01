@@ -389,7 +389,7 @@ func TestServer_RunTransportRegistersUnknownPeerAndClosesRegistrationsOnCancel(t
 	server := &Server{
 		ctx: ctx, conn: conn, peers: session.NewRepository(), registrar: r, responder: h,
 		mtu:             settings.DefaultMTU,
-		transportBuffer: make([]byte, transport.FrameBudget(settings.DefaultMTU)),
+		transportBuffer: make([]byte, transport.DatagramBudget(settings.DefaultMTU)),
 	}
 	done := make(chan error, 1)
 	go func() { done <- server.runTransport() }()
@@ -425,6 +425,115 @@ func TestServer_RunTransportRegistersUnknownPeerAndClosesRegistrationsOnCancel(t
 	case <-h.ended:
 	case <-time.After(2 * time.Second):
 		t.Fatal("registration queue was not closed on shutdown")
+	}
+}
+
+const sealedTag = 0xee
+
+// sealedCrypto accepts only whole datagrams, which end with sealedTag.
+type sealedCrypto struct{ passthroughCrypto }
+
+func (*sealedCrypto) Decrypt(datagram []byte) ([]byte, uint16, error) {
+	last := len(datagram) - 1
+	if last < chacha20.UDPRouteIDSize || datagram[last] != sealedTag {
+		return nil, 0, errors.New("not a whole datagram")
+	}
+	// Writing past the end of a datagram must not reach the next one.
+	_ = append(datagram, bytes.Repeat([]byte{0xff}, chacha20.UDPRouteIDSize)...)
+	return datagram[chacha20.UDPRouteIDSize:last], 0, nil
+}
+
+// sealedDatagram returns a datagram of the given size for route ID 0.
+func sealedDatagram(packet []byte, size int) []byte {
+	datagram := make([]byte, size)
+	copy(datagram[chacha20.UDPRouteIDSize:], packet)
+	datagram[size-1] = sealedTag
+	return datagram
+}
+
+// channelTun passes every written packet to packets.
+type channelTun struct {
+	testTun
+	packets chan []byte
+}
+
+func (t *channelTun) Write(packet []byte) (int, error) {
+	t.packets <- bytes.Clone(packet)
+	return len(packet), nil
+}
+
+// The kernel may join datagrams of one client into one read. Each of them must
+// be handled on its own, and invalid ones must not stop the server.
+func TestServer_RunTransportHandlesEveryDatagram(t *testing.T) {
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	client, err := net.DialUDP("udp4", nil, conn.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	peers := session.NewRepository()
+	peer := session.NewPeer(&sealedCrypto{}, nil, batchPeerA, client.LocalAddr().(*net.UDPAddr).AddrPort(), nil)
+	activatePeer(t, peers, peer)
+	tun := &channelTun{packets: make(chan []byte, 64)}
+	ctx, cancel := context.WithCancel(t.Context())
+	server, err := New(
+		ctx, tun, conn, peers, &blockingResponder{},
+		netip.MustParsePrefix("10.0.0.0/24"), netip.Prefix{}, settings.DefaultMTU,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- server.runTransport() }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("runTransport() = %v, want nil on cancellation", err)
+		}
+	})
+
+	const size = 1000
+	maxSize := transport.DatagramBudget(settings.DefaultMTU)
+	packet := func(id int) []byte {
+		return ipv4Packet(batchPeerA, netip.AddrFrom4([4]byte{1, 1, 1, byte(id)}))
+	}
+	write := func(datagram []byte) {
+		t.Helper()
+		if _, err := client.Write(datagram); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var batch []byte
+	for id := range 10 {
+		batch = append(batch, sealedDatagram(packet(id), size)...)
+	}
+	batch = append(batch, sealedDatagram(packet(10), size/2)...)
+	if err := transport.NewClientConn(client, time.Second, settings.DefaultMTU).WriteBatch(batch, size); err != nil {
+		t.Fatal(err)
+	}
+	write(nil)
+	write(sealedDatagram(packet(100), maxSize+1))
+	write(sealedDatagram(packet(11), maxSize))
+
+	for id := range 12 {
+		select {
+		case got := <-tun.packets:
+			if want := packet(id); !bytes.Equal(got[:len(want)], want) {
+				t.Fatalf("packet %d: TUN got %v, want %v", id, got[:len(want)], want)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("packet %d did not reach the TUN", id)
+		}
+	}
+	server.registrar.mu.Lock()
+	defer server.registrar.mu.Unlock()
+	if got := len(server.registrar.registrations); got != 0 {
+		t.Fatalf("an empty datagram started %d registrations", got)
 	}
 }
 
@@ -705,7 +814,7 @@ func TestServer_RunTunContinuesAfterPeerFailure(t *testing.T) {
 }
 
 func newServiceTestServer(mtu int) *Server {
-	return &Server{mtu: mtu, transportBuffer: make([]byte, transport.FrameBudget(mtu))}
+	return &Server{mtu: mtu, transportBuffer: make([]byte, transport.DatagramBudget(mtu))}
 }
 
 func TestServer_PingDoesNotRequireRekey(t *testing.T) {

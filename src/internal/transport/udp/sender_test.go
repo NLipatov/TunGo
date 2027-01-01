@@ -243,7 +243,7 @@ func TestSender_SendReportsErrors(t *testing.T) {
 	if err := sender.Send(payload(0, 100)); !errors.Is(err, ErrWriteFailed) || !errors.Is(err, writeErr) {
 		t.Fatalf("Send() = %v, want ErrWriteFailed with its cause", err)
 	}
-	if err := sender.Send(make([]byte, FrameBudget(testMTU))); !errors.Is(err, io.ErrShortBuffer) {
+	if err := sender.Send(make([]byte, DatagramBudget(testMTU))); !errors.Is(err, io.ErrShortBuffer) {
 		t.Fatalf("Send() of an oversized packet = %v, want io.ErrShortBuffer", err)
 	}
 }
@@ -386,7 +386,7 @@ func TestSender_ClientDecryptsBatches(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	buf := make([]byte, FrameBudget(testMTU))
+	buf := make([]byte, DatagramBudget(testMTU))
 	for i, size := range sizes {
 		n, err := client.Read(buf)
 		if err != nil {

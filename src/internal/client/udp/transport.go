@@ -51,7 +51,7 @@ func newTransportHandler(
 }
 
 func (t *transportHandler) HandleTransport() error {
-	buffer := make([]byte, udptransport.FrameBudget(t.mtu))
+	buffer := make([]byte, udptransport.DatagramBudget(t.mtu))
 	for {
 		select {
 		case <-t.ctx.Done():
