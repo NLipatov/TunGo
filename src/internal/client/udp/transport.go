@@ -6,8 +6,11 @@ import (
 	"io"
 
 	"tungo/internal/protocol/chacha20"
-	udptransport "tungo/internal/transport/udp"
 )
+
+type conn interface {
+	Datagrams() ([][]byte, error)
+}
 
 type serviceHandler interface {
 	Handle(carrierEpoch uint16, plaintext []byte) (bool, error)
@@ -15,12 +18,11 @@ type serviceHandler interface {
 
 type transportHandler struct {
 	ctx             context.Context
-	conn            io.Reader
+	conn            conn
 	tun             io.Writer
 	crypto          chacha20.Crypto
 	rekey           rekeySession
 	serviceHandler  serviceHandler
-	mtu             int
 	activityTracker activityTracker
 }
 
@@ -30,12 +32,11 @@ type activityTracker interface {
 
 func newTransportHandler(
 	ctx context.Context,
-	conn io.Reader,
+	conn conn,
 	tun io.Writer,
 	crypto chacha20.Crypto,
 	rekey rekeySession,
 	serviceHandler serviceHandler,
-	mtu int,
 	activityTracker activityTracker,
 ) *transportHandler {
 	return &transportHandler{
@@ -45,39 +46,38 @@ func newTransportHandler(
 		crypto:          crypto,
 		rekey:           rekey,
 		serviceHandler:  serviceHandler,
-		mtu:             mtu,
 		activityTracker: activityTracker,
 	}
 }
 
 func (t *transportHandler) HandleTransport() error {
-	buffer := make([]byte, udptransport.DatagramBudget(t.mtu))
 	for {
 		select {
 		case <-t.ctx.Done():
 			return nil
 		default:
-			n, readErr := t.conn.Read(buffer[:])
-			if readErr != nil {
+			datagrams, err := t.conn.Datagrams()
+			if err != nil {
 				if t.ctx.Err() != nil {
 					return nil
 				}
-				return fmt.Errorf("could not read a packet from adapter: %v", readErr)
-			}
-			_, err := t.handleDatagram(buffer[:n])
-			if err != nil {
 				return err
+			}
+			for _, datagram := range datagrams {
+				if _, err := t.handleDatagram(datagram); err != nil {
+					return err
+				}
 			}
 		}
 	}
 }
 
-func (t *transportHandler) handleDatagram(pkt []byte) (int, error) {
-	if len(pkt) < 2 {
+func (t *transportHandler) handleDatagram(ciphertext []byte) (int, error) {
+	if len(ciphertext) < 2 {
 		return 0, nil
 	}
 
-	plaintext, epoch, decryptionErr := t.crypto.Decrypt(pkt)
+	plaintext, epoch, decryptionErr := t.crypto.Decrypt(ciphertext)
 	if decryptionErr != nil {
 		// Drop undecryptable packets without terminating session.
 		// If session is truly broken, keepalive timeout will detect it.

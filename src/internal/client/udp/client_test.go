@@ -109,7 +109,6 @@ func newBlockingTestClient() (*Client, context.CancelFunc) {
 		&fakeWriter{},
 		&thTestCrypto{},
 		testTransportRekey{},
-		settings.DefaultMTU,
 		ka,
 	)
 	return &Client{ctx: ctx, tun: tun, transport: transport, keepalive: ka}, cancel

@@ -3,6 +3,7 @@ package udp
 import (
 	"bytes"
 	"net"
+	"slices"
 	"testing"
 	"time"
 
@@ -49,6 +50,26 @@ func TestEnableGRO_JoinsDatagrams(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestClientConn_DatagramsSplitsJoinedBatch(t *testing.T) {
+	client, server := newLoopbackPair(t, time.Second)
+	if !EnableGRO(client.conn) {
+		t.Skip("kernel does not support UDP GRO")
+	}
+	address := client.conn.LocalAddr().(*net.UDPAddr).AddrPort()
+	sender := newGSOWriter(server, nil, address)
+	if sender.gsoOOB == nil {
+		t.Skip("kernel does not support UDP GSO")
+	}
+	const size = 1000
+	batch := newTestBatch(size, size*10+300)
+	if err := sender.WriteBatch(batch, size); err != nil {
+		t.Fatal(err)
+	}
+	requireRead(t, client, slices.Collect(slices.Chunk(batch, size))...)
+
+	requireNoReadAllocs(t, client, func() error { return sender.WriteBatch(batch, size) })
 }
 
 func TestEnableGRO_UnusableSocket(t *testing.T) {
