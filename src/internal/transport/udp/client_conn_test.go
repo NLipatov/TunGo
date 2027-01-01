@@ -3,9 +3,9 @@ package udp
 import (
 	"bytes"
 	"errors"
-	"io"
 	"net"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -59,27 +59,7 @@ func TestWriteReadHappy(t *testing.T) {
 		_, _ = srv.WriteToUDP(msg, ad.conn.LocalAddr().(*net.UDPAddr))
 	}()
 
-	readBuf := make([]byte, 10)
-	if n, err := ad.Read(readBuf); err != nil || string(readBuf[:n]) != "hello" {
-		t.Fatalf("Read = (%q,%v)", readBuf[:n], err)
-	}
-}
-
-func TestReadShortBuffer(t *testing.T) {
-	ad, srv := newPair(t)
-	defer func(ad *clientConn) {
-		_ = ad.Close()
-	}(ad)
-	defer func(srv *net.UDPConn) {
-		_ = srv.Close()
-	}(srv)
-
-	_, _ = srv.WriteToUDP([]byte("oversize"), ad.conn.LocalAddr().(*net.UDPAddr))
-
-	tiny := make([]byte, 1)
-	if n, err := ad.Read(tiny); !errors.Is(err, io.ErrShortBuffer) || n != 0 {
-		t.Fatalf("want io.ErrShortBuffer, got (%d,%v)", n, err)
-	}
+	requireRead(t, ad, msg)
 }
 
 func TestWriteAfterClose(t *testing.T) {
@@ -94,19 +74,80 @@ func TestWriteAfterClose(t *testing.T) {
 	}
 }
 
-func TestReadFastPath(t *testing.T) {
-	ad, srv := newPair(t)
-	defer func() { _ = ad.Close() }()
-	defer func() { _ = srv.Close() }()
-
-	msg := bytes.Repeat([]byte{0xa5}, DatagramBudget(settings.MaximumMTU))
-	if _, err := srv.WriteToUDP(msg, ad.conn.LocalAddr().(*net.UDPAddr)); err != nil {
-		t.Fatalf("server write: %v", err)
+// requireRead checks that the next read of c returns exactly the want datagrams.
+func requireRead(t *testing.T, c *clientConn, want ...[]byte) {
+	t.Helper()
+	if err := c.conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
 	}
+	got, err := c.Datagrams()
+	if err != nil {
+		t.Fatalf("Datagrams() error = %v", err)
+	}
+	if !slices.EqualFunc(got, want, bytes.Equal) {
+		t.Fatalf("Datagrams() returned %d datagrams, want %d or content differs", len(got), len(want))
+	}
+}
 
-	buffer := make([]byte, len(msg))
-	if n, err := ad.Read(buffer); err != nil || !bytes.Equal(buffer[:n], msg) {
-		t.Fatalf("Read = (%d bytes, %v), want full %d-byte datagram", n, err, len(msg))
+func TestClientConn_Datagrams(t *testing.T) {
+	largest := bytes.Repeat([]byte{0xa5}, DatagramBudget(testMTU))
+	short := []byte("short")
+	for _, tt := range []struct {
+		name string
+		sent []byte
+		want [][]byte
+	}{
+		{"largest valid", largest, [][]byte{largest}},
+		{"empty", nil, nil},
+		{"larger than valid", append(slices.Clone(largest), 1), nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			client, server := newLoopbackPair(t, time.Second)
+			// With GRO the buffer is larger than a valid datagram; do the same everywhere.
+			client.buffer = make([]byte, maxReadSize)
+			for _, datagram := range [][]byte{tt.sent, short} {
+				if _, err := server.WriteToUDP(datagram, client.conn.LocalAddr().(*net.UDPAddr)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			requireRead(t, client, tt.want...)
+			// The next read works and returns nothing left from the previous one.
+			requireRead(t, client, short)
+		})
+	}
+}
+
+// Datagrams runs for every packet of a session, so it must not allocate.
+func TestClientConn_DatagramsDoesNotAllocate(t *testing.T) {
+	client, server := newLoopbackPair(t, time.Second)
+	address := client.conn.LocalAddr().(*net.UDPAddr).AddrPort()
+	datagram := make([]byte, testMTU)
+	requireNoReadAllocs(t, client, func() error {
+		_, err := server.WriteToUDPAddrPort(datagram, address)
+		return err
+	})
+}
+
+// requireNoReadAllocs checks that send and the read of what it sent do not allocate.
+func requireNoReadAllocs(t *testing.T, c *clientConn, send func() error) {
+	t.Helper()
+	if err := c.conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	allocs := testing.AllocsPerRun(100, func() {
+		if err == nil {
+			err = send()
+		}
+		if err == nil {
+			_, err = c.Datagrams()
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if allocs != 0 {
+		t.Fatalf("a read allocates %v times, want 0", allocs)
 	}
 }
 
@@ -178,8 +219,8 @@ func TestReadAfterClose(t *testing.T) {
 		t.Fatalf("Close() error = %v", err)
 	}
 
-	if _, err := ad.Read(make([]byte, 1)); err == nil {
-		t.Fatal("expected read error after close")
+	if _, err := ad.Datagrams(); !errors.Is(err, ErrReadFailed) || !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("Datagrams() after Close = %v, want ErrReadFailed and net.ErrClosed", err)
 	}
 }
 

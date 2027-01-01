@@ -71,9 +71,8 @@ func newTestTransportHandlerWith(
 	writer io.Writer,
 	crypto chacha20.Crypto,
 	rekey rekeySession,
-	mtu int,
 ) *transportHandler {
-	return newActivityTestTransportHandler(ctx, reader, writer, crypto, rekey, mtu, &activityCounter{})
+	return newActivityTestTransportHandler(ctx, reader, writer, crypto, rekey, &activityCounter{})
 }
 
 func newActivityTestTransportHandler(
@@ -82,10 +81,34 @@ func newActivityTestTransportHandler(
 	writer io.Writer,
 	crypto chacha20.Crypto,
 	rekey rekeySession,
-	mtu int,
 	activity activityTracker,
 ) *transportHandler {
-	return newTransportHandler(ctx, reader, writer, crypto, rekey, control.NewHandler(&fragment.Assembler{}, rekey), mtu, activity)
+	conn := singleDatagramConn{reader}
+	return newTransportHandler(ctx, conn, writer, crypto, rekey, control.NewHandler(&fragment.Assembler{}, rekey), activity)
+}
+
+// singleDatagramConn returns every read of the reader as one datagram.
+type singleDatagramConn struct{ io.Reader }
+
+func (c singleDatagramConn) Datagrams() ([][]byte, error) {
+	buffer := make([]byte, settings.DefaultMTU)
+	n, err := c.Read(buffer)
+	if err != nil {
+		return nil, err
+	}
+	return [][]byte{buffer[:n]}, nil
+}
+
+// batchConn returns one batch of datagrams per call, then io.EOF.
+type batchConn struct{ batches [][][]byte }
+
+func (c *batchConn) Datagrams() ([][]byte, error) {
+	if len(c.batches) == 0 {
+		return nil, io.EOF
+	}
+	batch := c.batches[0]
+	c.batches = c.batches[1:]
+	return batch, nil
 }
 
 // activityCounter counts packets the transport reports as peer activity.
@@ -122,7 +145,7 @@ func newTestTransportHandler(
 	ack testRekeyAckHandler,
 ) *transportHandler {
 	// The rekey session is a required dependency; the fake ignores whatever a test leaves unset.
-	return newTestTransportHandlerWith(ctx, reader, writer, crypto, testTransportRekey{epoch: epoch, ack: ack}, settings.DefaultMTU)
+	return newTestTransportHandlerWith(ctx, reader, writer, crypto, testTransportRekey{epoch: epoch, ack: ack})
 }
 
 // thTestCrypto implements chacha20.Crypto for testing TransportHandler
@@ -243,9 +266,31 @@ func TestHandleTransport_ReadErrorOther(t *testing.T) {
 	w := &thTestWriter{}
 	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
 	h := newTestTransportHandler(context.Background(), r, w, &thTestCrypto{}, ctrl, nil)
-	exp := fmt.Sprintf("could not read a packet from adapter: %v", errRead)
-	if err := h.HandleTransport(); err == nil || err.Error() != exp {
-		t.Errorf("expected %q, got %v", exp, err)
+	if err := h.HandleTransport(); !errors.Is(err, errRead) {
+		t.Errorf("HandleTransport() = %v, want %v", err, errRead)
+	}
+}
+
+// One read may return several datagrams or none. An undecryptable datagram
+// must not drop the rest of its batch.
+func TestHandleTransport_HandlesEveryDatagramOfBatch(t *testing.T) {
+	packet := func(payload string) []byte { return buildTestUDPPacket(0, []byte(payload)) }
+	conn := &batchConn{batches: [][][]byte{
+		{packet("one"), {1, 2, 3}, packet("two")},
+		nil,
+		{packet("three")},
+	}}
+	w := &thTestWriter{}
+	rekey := testTransportRekey{}
+	h := newTransportHandler(
+		t.Context(), conn, w, thAckCrypto{}, rekey,
+		control.NewHandler(&fragment.Assembler{}, rekey), &activityCounter{},
+	)
+	if err := h.HandleTransport(); !errors.Is(err, io.EOF) {
+		t.Fatalf("HandleTransport() = %v, want io.EOF", err)
+	}
+	if got := string(bytes.Join(w.data, []byte(","))); got != "one,two,three" {
+		t.Fatalf("TUN received %q, want %q", got, "one,two,three")
 	}
 }
 
@@ -471,7 +516,7 @@ func TestHandleDatagram_AuthenticatedPacketMarksActivity(t *testing.T) {
 	ctrl := rekey.NewStateMachine(dummyEpochManager{}, []byte("c2s"), []byte("s2c"))
 	activity := &activityCounter{}
 	h := newActivityTestTransportHandler(
-		context.Background(), &thTestReader{}, &thTestWriter{}, &thTestCrypto{output: []byte{100}}, testTransportRekey{epoch: ctrl}, settings.DefaultMTU, activity,
+		context.Background(), &thTestReader{}, &thTestWriter{}, &thTestCrypto{output: []byte{100}}, testTransportRekey{epoch: ctrl}, activity,
 	)
 
 	if _, err := h.handleDatagram([]byte{0, 42}); err != nil {
@@ -487,7 +532,7 @@ func TestHandleDatagram_AuthenticatedPacketMarksActivity(t *testing.T) {
 func TestHandleDatagram_DecryptErrorDoesNotMarkActivity(t *testing.T) {
 	activity := &activityCounter{}
 	h := newActivityTestTransportHandler(
-		context.Background(), nil, nil, &thTestCrypto{err: errors.New("decrypt failed")}, testTransportRekey{}, settings.DefaultMTU, activity,
+		context.Background(), nil, nil, &thTestCrypto{err: errors.New("decrypt failed")}, testTransportRekey{}, activity,
 	)
 
 	if _, err := h.handleDatagram([]byte{0, 42}); err != nil {
