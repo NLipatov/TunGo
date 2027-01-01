@@ -85,6 +85,7 @@ type tunMock struct {
 }
 
 func (*tunMock) Read([]byte) (int, error)    { return 0, nil }
+func (*tunMock) TryRead([]byte) (int, error) { return 0, nil }
 func (*tunMock) Write(p []byte) (int, error) { return len(p), nil }
 func (m *tunMock) Name() string              { return m.name }
 func (m *tunMock) Close() error {

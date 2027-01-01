@@ -19,13 +19,18 @@ import (
 	"tungo/internal/protocol/servicepacket"
 	"tungo/internal/server/session"
 	"tungo/internal/transport/fragment"
-	transport "tungo/internal/transport/udp"
+	udptransport "tungo/internal/transport/udp"
+	"tungo/internal/tun"
+)
+
+const (
+	socketBufferSize = 4 * 1024 * 1024 // 4 MiB
 )
 
 // Server moves packets between a TUN device and UDP client transports.
 type Server struct {
 	ctx             context.Context
-	tun             io.ReadWriter
+	tun             tun.Device
 	conn            *net.UDPConn
 	peers           *session.Repository
 	registrar       *registrar
@@ -39,7 +44,7 @@ type Server struct {
 // retains ownership of conn and must close it.
 func New(
 	ctx context.Context,
-	tun io.ReadWriter,
+	tun tun.Device,
 	conn *net.UDPConn,
 	peers *session.Repository,
 	responder responder,
@@ -50,6 +55,7 @@ func New(
 	if err := setControlMessage(conn); err != nil {
 		return nil, fmt.Errorf("enable UDP destination control messages: %w", err)
 	}
+	setSocketBuffers(conn)
 	return &Server{
 		ctx: ctx, tun: tun, conn: conn,
 		peers: peers,
@@ -63,10 +69,11 @@ func New(
 			},
 			ipv4Subnet,
 			ipv6Subnet,
+			mtu,
 		),
 		responder:       responder,
 		mtu:             mtu,
-		transportBuffer: make([]byte, transport.FrameBudget(mtu)),
+		transportBuffer: make([]byte, udptransport.FrameBudget(mtu)),
 	}, nil
 }
 
@@ -77,6 +84,17 @@ func setControlMessage(conn *net.UDPConn) error {
 		return ipv4.NewPacketConn(conn).SetControlMessage(ipv4.FlagDst, true)
 	}
 	return ipv6.NewPacketConn(conn).SetControlMessage(ipv6.FlagDst, true)
+}
+
+// setSocketBuffers enlarges the buffers, as packets of all clients share them.
+// A failure only costs speed: the system may limit the size.
+func setSocketBuffers(conn *net.UDPConn) {
+	if err := conn.SetReadBuffer(socketBufferSize); err != nil {
+		slog.Debug("failed to set the UDP read buffer", "err", err)
+	}
+	if err := conn.SetWriteBuffer(socketBufferSize); err != nil {
+		slog.Debug("failed to set the UDP write buffer", "err", err)
+	}
 }
 
 // Run moves packets in both directions until the context is cancelled or one
@@ -97,8 +115,6 @@ func (s *Server) Run() error {
 func (s *Server) runTransport() error {
 	defer func() { _ = s.conn.Close() }()
 
-	_ = s.conn.SetReadBuffer(4 * 1024 * 1024)
-	_ = s.conn.SetWriteBuffer(4 * 1024 * 1024)
 	_ = context.AfterFunc(s.ctx, func() {
 		_ = s.conn.Close()
 	})
@@ -211,24 +227,44 @@ func (s *Server) handleDecrypted(
 }
 
 func (s *Server) runTun() error {
-	buffer := make([]byte, transport.FrameBudget(s.mtu))
-	payload := buffer[chacha20.UDPPayloadOffset : chacha20.UDPPayloadOffset+s.mtu]
-
+	buffer := make([]byte, s.mtu)
+	pendingPeers := make(map[*session.Peer]struct{})
+	// maxReads limits how many packets are read before pending batches are flushed,
+	// so under constant load no packet waits indefinitely.
+	const maxReads = 64
+	reads := 0
 	for {
 		if s.ctx.Err() != nil {
 			return nil
 		}
-		n, err := s.tun.Read(payload)
-		if err != nil {
-			if temporary, ok := err.(interface{ Temporary() bool }); ok && temporary.Temporary() {
+		var n int
+		var err error
+		switch {
+		case len(pendingPeers) == 0:
+			// No batch is pending, so a blocking read delays nothing.
+			reads = 0
+			n, err = s.tun.Read(buffer)
+			if err != nil {
+				if temporary, ok := err.(interface{ Temporary() bool }); ok && temporary.Temporary() {
+					continue
+				}
+				return err
+			}
+		case reads >= maxReads:
+			s.flushPeers(pendingPeers)
+			continue
+		default:
+			n, err = s.tun.TryRead(buffer)
+			if err != nil {
+				s.flushPeers(pendingPeers)
 				continue
 			}
-			return err
 		}
+		reads++
 		if n == 0 {
 			continue
 		}
-		destination, ok := ip.ExtractDestIP(payload[:n])
+		destination, ok := ip.ExtractDestIP(buffer[:n])
 		if !ok {
 			continue
 		}
@@ -236,8 +272,24 @@ func (s *Server) runTun() error {
 		if err != nil {
 			continue
 		}
-		s.peerSend(peer, buffer[:chacha20.UDPPayloadOffset+n])
+		if err := peer.Append(buffer[:n]); err != nil {
+			if !errors.Is(err, session.ErrPeerClosed) {
+				slog.Warn("dropping peer after send failure", "peer", peer, "err", err)
+				s.peers.Delete(peer)
+			}
+			continue
+		}
+		pendingPeers[peer] = struct{}{}
 	}
+}
+
+func (s *Server) flushPeers(pendingPeers map[*session.Peer]struct{}) {
+	for peer := range pendingPeers {
+		if err := peer.Flush(); err != nil {
+			slog.Debug("UDP batch flush failed", "err", err, "peer", peer)
+		}
+	}
+	clear(pendingPeers)
 }
 
 func (s *Server) handleService(peer *session.Peer, carrierEpoch uint16, plaintext []byte) (bool, error) {
@@ -276,7 +328,7 @@ func (s *Server) handleRekey(peer *session.Peer, carrierEpoch uint16, plaintext 
 		return nil
 	}
 	if kind, _, ok := servicepacket.Parse(response); ok && kind == servicepacket.RekeyAckV3 {
-		budget := transport.ServicePacketBudget(s.mtu)
+		budget := udptransport.ServicePacketBudget(s.mtu)
 		fragments, err := fragment.Split(
 			response,
 			budget,
@@ -294,12 +346,12 @@ func (s *Server) handleRekey(peer *session.Peer, carrierEpoch uint16, plaintext 
 	if len(response) > s.mtu {
 		return io.ErrShortBuffer
 	}
-	n := copy(s.transportBuffer[chacha20.UDPPayloadOffset:], response)
+	n := copy(s.transportBuffer, response)
 	return s.sendPayload(peer, n)
 }
 
 func (s *Server) sendService(peer *session.Peer, kind servicepacket.HeaderType, body []byte) error {
-	payload := s.transportBuffer[chacha20.UDPPayloadOffset : chacha20.UDPPayloadOffset+s.mtu]
+	payload := s.transportBuffer[:s.mtu]
 	n, err := servicepacket.Put(payload, kind, body)
 	if err != nil {
 		return err
@@ -311,7 +363,7 @@ func (s *Server) sendPayload(peer *session.Peer, n int) error {
 	if n > s.mtu {
 		return io.ErrShortBuffer
 	}
-	s.peerSend(peer, s.transportBuffer[:chacha20.UDPPayloadOffset+n])
+	s.peerSend(peer, s.transportBuffer[:n])
 	return nil
 }
 
@@ -319,8 +371,8 @@ func (s *Server) peerSend(peer *session.Peer, payload []byte) {
 	err := peer.Send(payload)
 	switch {
 	case err == nil:
-	case errors.Is(err, session.ErrPeerClosed):
-	case errors.Is(err, session.ErrTransportWrite):
+	case errors.Is(err, session.ErrPeerClosed),
+		errors.Is(err, udptransport.ErrWriteFailed):
 		slog.Debug("failed to send packet to peer", "peer", peer, "err", err)
 	default:
 		slog.Warn("dropping peer after send failure", "peer", peer, "err", err)

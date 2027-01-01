@@ -22,6 +22,7 @@ type windowsTunMock struct {
 }
 
 func (*windowsTunMock) Read([]byte) (int, error)    { return 0, nil }
+func (*windowsTunMock) TryRead([]byte) (int, error) { return 0, nil }
 func (*windowsTunMock) Write(p []byte) (int, error) { return len(p), nil }
 func (m *windowsTunMock) Close() error {
 	m.closeCalls++

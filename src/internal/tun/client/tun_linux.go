@@ -12,6 +12,7 @@ import (
 	"tungo/internal/config/client"
 	"tungo/internal/config/settings"
 	"tungo/internal/platform/command"
+	"tungo/internal/tun"
 	"tungo/internal/tun/internal/linux/defaultroute"
 	"tungo/internal/tun/internal/linux/dns"
 	"tungo/internal/tun/internal/linux/epoll"
@@ -33,7 +34,7 @@ type TUN struct {
 	ioctl                     ioctl.Contract
 	mss                       mssclamp.Contract
 	pinnedServerAddr          netip.Addr
-	tun                       io.ReadWriteCloser
+	tun                       tun.Device
 	defaultRouteWatcherCancel context.CancelFunc
 	splitsv4                  []string
 	splitsv6                  []string
@@ -58,7 +59,7 @@ func New(conf *client.Configuration) (*TUN, error) {
 	}, nil
 }
 
-func (t *TUN) Open(serverAddr netip.Addr) (io.ReadWriter, error) {
+func (t *TUN) Open(serverAddr netip.Addr) (tun.Device, error) {
 	if !serverAddr.IsValid() {
 		return nil, fmt.Errorf("invalid server address %q", serverAddr)
 	}

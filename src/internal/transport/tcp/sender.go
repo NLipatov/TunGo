@@ -90,6 +90,12 @@ func (s *Sender) Close() error {
 	return err
 }
 
+// Append queues the packet; Run batches queued packets by itself.
+func (s *Sender) Append(plaintext []byte) error { return s.Send(plaintext) }
+
+// Flush does nothing: Run sends queued packets by itself.
+func (s *Sender) Flush() error { return nil }
+
 // Send queues a packet without blocking; it drops the packet and returns
 // ErrSendQueueFull when the queue is full.
 func (s *Sender) Send(plaintext []byte) error {

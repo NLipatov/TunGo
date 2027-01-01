@@ -12,8 +12,10 @@ const (
 	// UDPRouteIDSize is a number of bytes storing of RouteID used in UDP connections.
 	UDPRouteIDSize = 8
 
+	// AEAD tag (16 bytes)
+	UDPAEADTag = chacha20poly1305.Overhead
 	// UDPOverhead includes route-id (8 bytes), nonce (12 bytes), and AEAD tag (16 bytes).
-	UDPOverhead      = UDPRouteIDSize + chacha20poly1305.NonceSize + chacha20poly1305.Overhead
+	UDPOverhead      = UDPRouteIDSize + chacha20poly1305.NonceSize + UDPAEADTag
 	UDPPayloadOffset = UDPRouteIDSize + chacha20poly1305.NonceSize
 
 	// TCP wire:

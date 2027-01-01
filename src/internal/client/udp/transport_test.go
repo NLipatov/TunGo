@@ -358,7 +358,7 @@ func TestHandleTransport_RekeyAckAfterDoubleInit_CompletesOriginalHandshake(t *t
 	crypto := &tunhandlerTestRakeCrypto{} // passthrough
 	initiator := &fakeRekeyInitiator{}
 	coordinator := tunnelrekey.NewClientRekeyCoordinator(ctrl, 5*time.Millisecond, time.Now(), initiator)
-	tunHandler := newTunHandler(ctx, reader, newSender(writer, crypto), coordinator, nil, settings.DefaultMTU)
+	tunHandler := newTunHandler(ctx, newTestTun(reader.readFunc), newTestSender(writer, crypto), coordinator, nil, settings.DefaultMTU)
 
 	doneTun := make(chan struct{})
 	go func() {

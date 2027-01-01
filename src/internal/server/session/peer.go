@@ -17,7 +17,9 @@ import (
 // Close must not return while any encryption started outside Send is still
 // in flight: Repository zeroes key material right after Close.
 type PeerSender interface {
-	Send([]byte) error
+	Send(plaintext []byte) error
+	Append(plaintext []byte) error
+	Flush() error
 	Close() error
 }
 
@@ -195,14 +197,31 @@ func (p *Peer) Decrypt(data []byte) ([]byte, uint16, error) {
 
 // Send passes data to the egress sender while protecting session crypto from
 // concurrent lifecycle teardown and zeroization.
-func (p *Peer) Send(data []byte) error {
+func (p *Peer) Send(plaintext []byte) error {
 	p.cryptoMu.RLock()
 	defer p.cryptoMu.RUnlock()
-
 	if p.closed.Load() {
 		return ErrPeerClosed
 	}
-	return p.sender.Send(data)
+	return p.sender.Send(plaintext)
+}
+
+func (p *Peer) Append(plaintext []byte) error {
+	p.cryptoMu.RLock()
+	defer p.cryptoMu.RUnlock()
+	if p.closed.Load() {
+		return ErrPeerClosed
+	}
+	return p.sender.Append(plaintext)
+}
+
+func (p *Peer) Flush() error {
+	p.cryptoMu.RLock()
+	defer p.cryptoMu.RUnlock()
+	if p.closed.Load() {
+		return ErrPeerClosed
+	}
+	return p.sender.Flush()
 }
 
 // updateEgressAddr updates the egress writer's destination address after NAT roaming.

@@ -5,10 +5,10 @@ package wtun
 import (
 	"errors"
 	"fmt"
-	"io"
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"tungo/internal/tun"
 
 	"golang.org/x/sys/windows"
 	"golang.zx2c4.com/wintun"
@@ -21,9 +21,6 @@ import (
 // ========================================================================================
 
 const ringSize = 8 << 20 // 8 MiB (within wintun's RingCapacityMin..Max)
-
-// Ensure interface conformance at compile time.
-var _ io.ReadWriteCloser = (*TUN)(nil)
 
 // sessionRef pairs a Wintun session with an in-flight counter and an OS event
 // that is signaled when inflight becomes zero while draining is requested.
@@ -48,7 +45,7 @@ type TUN struct {
 }
 
 // NewTUN creates the device and starts an initial Wintun session.
-func NewTUN(adapter *wintun.Adapter) (io.ReadWriteCloser, error) {
+func NewTUN(adapter *wintun.Adapter) (tun.Device, error) {
 	// Manual-reset event to wake ALL potential waiters on Close().
 	ev, err := windows.CreateEvent(nil, 1, 0, nil)
 	if err != nil {
@@ -167,29 +164,10 @@ func (t *TUN) reopenSession() error {
 // small, returns EMSGSIZE and drops the packet.
 func (t *TUN) Read(dst []byte) (int, error) {
 	for {
-		if t.closed.Load() {
-			return 0, windows.ERROR_OPERATION_ABORTED
-		}
-		ref, s, err := t.beginOp()
-		if err != nil {
-			return 0, err
-		}
-
-		packet, rerr := s.ReceivePacket()
+		n, rerr := t.read(dst)
 		if rerr == nil {
-			if len(packet) > len(dst) {
-				// Do not silently truncate payload; drop packet and signal EMSGSIZE.
-				s.ReleaseReceivePacket(packet)
-				t.endOp(ref)
-				return 0, syscall.EMSGSIZE
-			}
-			n := copy(dst, packet)
-			s.ReleaseReceivePacket(packet)
-			t.endOp(ref)
 			return n, nil
 		}
-		t.endOp(ref)
-
 		switch {
 		case errors.Is(rerr, windows.ERROR_NO_MORE_ITEMS):
 			// RX ring empty: wait on the *current* session (not on old ref),
@@ -206,6 +184,45 @@ func (t *TUN) Read(dst []byte) (int, error) {
 				return 0, windows.ERROR_OPERATION_ABORTED
 			}
 			continue
+		default:
+			return 0, rerr
+		}
+	}
+}
+
+// TryRead reads a single packet into dst without waiting for one.
+// It returns windows.ERROR_NO_MORE_ITEMS if no packet is available.
+//
+// It is NOT safe to call concurrently with another Read or TryRead on the same instance.
+func (t *TUN) TryRead(dst []byte) (int, error) {
+	return t.read(dst)
+}
+
+// read reads a single packet without waiting, reopening the session if it ended.
+func (t *TUN) read(dst []byte) (int, error) {
+	for {
+		if t.closed.Load() {
+			return 0, windows.ERROR_OPERATION_ABORTED
+		}
+		ref, s, err := t.beginOp()
+		if err != nil {
+			return 0, err
+		}
+		packet, rerr := s.ReceivePacket()
+		if rerr == nil {
+			if len(packet) > len(dst) {
+				// Do not silently truncate payload; drop packet and signal EMSGSIZE.
+				s.ReleaseReceivePacket(packet)
+				t.endOp(ref)
+				return 0, syscall.EMSGSIZE
+			}
+			n := copy(dst, packet)
+			s.ReleaseReceivePacket(packet)
+			t.endOp(ref)
+			return n, nil
+		}
+		t.endOp(ref)
+		switch {
 		case errors.Is(rerr, windows.ERROR_HANDLE_EOF), errors.Is(rerr, windows.ERROR_INVALID_DATA):
 			// Session ended or ring corrupt: reopen and retry.
 			if err := t.reopenSession(); err != nil {

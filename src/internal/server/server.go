@@ -22,6 +22,7 @@ import (
 	tcptransport "tungo/internal/transport/tcp"
 	udptransport "tungo/internal/transport/udp"
 	"tungo/internal/transport/ws"
+	"tungo/internal/tun"
 	servertun "tungo/internal/tun/server"
 
 	"golang.org/x/sync/errgroup"
@@ -151,10 +152,10 @@ func (s *Server) createTunnel(
 
 func (s *Server) newTunnel(
 	ctx context.Context,
-	tun io.ReadWriter,
+	tun tun.Device,
 	workerSettings settings.Settings,
 ) (protocolTunnel, error) {
-	tun = trafficstats.WrapTun(tun)
+	tun = trafficstats.NewMeteredTUN(tun)
 	switch workerSettings.Protocol {
 	case settings.TCP:
 		return s.newTCPTunnel(ctx, tun, workerSettings)
@@ -255,7 +256,7 @@ func (s *Server) newWSTunnel(
 
 func (s *Server) newUDPTunnel(
 	ctx context.Context,
-	tun io.ReadWriter,
+	tun tun.Device,
 	workerSettings settings.Settings,
 ) (protocolTunnel, error) {
 	repo := session.NewRepository()

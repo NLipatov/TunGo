@@ -28,7 +28,7 @@ func newPair(tb testing.TB) (*clientConn, *net.UDPConn) {
 
 	// Keep writes bounded; reads are interrupted by closing the connection.
 	ad := NewClientConn(client, time.Second, settings.MaximumMTU)
-	return ad.(*clientConn), server
+	return ad, server
 }
 
 func TestWriteReadHappy(t *testing.T) {
@@ -89,6 +89,9 @@ func TestWriteAfterClose(t *testing.T) {
 	if _, err := ad.Write([]byte("x")); err == nil {
 		t.Fatalf("expected error after Close")
 	}
+	if err := ad.WriteBatch([]byte("xy"), 1); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("WriteBatch after Close = %v, want net.ErrClosed", err)
+	}
 }
 
 func TestReadFastPath(t *testing.T) {
@@ -105,6 +108,67 @@ func TestReadFastPath(t *testing.T) {
 	if n, err := ad.Read(buffer); err != nil || !bytes.Equal(buffer[:n], msg) {
 		t.Fatalf("Read = (%d bytes, %v), want full %d-byte datagram", n, err, len(msg))
 	}
+}
+
+func TestClientConn_WriteBatch(t *testing.T) {
+	for _, gso := range []bool{true, false} {
+		name := "default"
+		if !gso {
+			name = "without GSO"
+		}
+		t.Run(name, func(t *testing.T) {
+			ad, server := newLoopbackPair(t, time.Second)
+			if !gso {
+				ad.gsoOOB = nil
+			}
+			enabled := ad.gsoOOB != nil
+			source := ad.conn.LocalAddr().(*net.UDPAddr).AddrPort().Addr()
+			for _, total := range []int{300, 1400, 1400*9 + 1} {
+				batch := newTestBatch(1400, total)
+				if err := ad.WriteBatch(batch, 1400); err != nil {
+					t.Fatal(err)
+				}
+				requireDatagrams(t, server, batch, 1400, source)
+			}
+			if enabled && ad.gsoOOB == nil {
+				t.Fatal("kernel rejected the GSO batch")
+			}
+		})
+	}
+}
+
+// Every write must get its own deadline: an old one must not fail it.
+func TestClientConn_WritesExtendDeadline(t *testing.T) {
+	batch := newTestBatch(100, 300)
+	for _, tt := range []struct {
+		name  string
+		write func(*clientConn) error
+	}{
+		{"Write", func(c *clientConn) error { _, err := c.Write(batch[:100]); return err }},
+		{"WriteBatch", func(c *clientConn) error { return c.WriteBatch(batch, 100) }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ad, _ := newLoopbackPair(t, time.Minute)
+			if err := ad.conn.SetWriteDeadline(time.Now().Add(-time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if err := tt.write(ad); err != nil {
+				t.Fatalf("the previous deadline was not extended: %v", err)
+			}
+		})
+	}
+}
+
+// newLoopbackPair returns a client connected to a loopback server socket.
+func newLoopbackPair(t *testing.T, writeDeadline time.Duration) (*clientConn, *net.UDPConn) {
+	t.Helper()
+	server := listenRegistrationUDP(t)
+	conn, err := net.DialUDP("udp4", nil, server.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return NewClientConn(conn, writeDeadline, testMTU), server
 }
 
 func TestReadAfterClose(t *testing.T) {

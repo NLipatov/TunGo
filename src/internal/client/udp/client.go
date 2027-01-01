@@ -2,7 +2,7 @@ package udp
 
 import (
 	"context"
-	"io"
+	"log/slog"
 	"net"
 	"net/netip"
 	"time"
@@ -13,15 +13,14 @@ import (
 	"tungo/internal/protocol/servicepacket"
 	"tungo/internal/transport/fragment"
 	udptransport "tungo/internal/transport/udp"
-
-	"golang.org/x/crypto/chacha20poly1305"
+	"tungo/internal/tun"
 )
 
 type rekeySession interface {
 	rekeyInitiator
 	ObservePeerEpoch(epoch uint16)
 	ActivateSendEpoch(epoch uint16)
-	HandleRekeyAck(epoch uint16, plaindata []byte) (ok bool, err error)
+	HandleRekeyAck(epoch uint16, plaintext []byte) (ok bool, err error)
 }
 
 // Client moves packets between a TUN device and a UDP transport.
@@ -33,27 +32,33 @@ type Client struct {
 }
 
 const (
-	writeDeadline = time.Second
+	writeDeadline  = time.Second
+	readBufferSize = 4 * 1024 * 1024 // 4 MiB
 )
 
 // New builds the complete client UDP packet loop.
 func New(
 	ctx context.Context,
 	conn *net.UDPConn,
-	tun io.ReadWriter,
+	tun tun.Device,
 	crypto chacha20.Crypto,
 	rekey rekeySession,
 	allowedSources map[netip.Addr]struct{},
 	mtu int,
 	probes <-chan struct{},
 ) *Client {
+	// The default buffer overflows when packets arrive in bursts.
+	// A failure only costs speed: the system may limit the size.
+	if err := conn.SetReadBuffer(readBufferSize); err != nil {
+		slog.Debug("failed to set the UDP read buffer", "err", err)
+	}
 	udpTransport := udptransport.NewClientConn(conn, writeDeadline, mtu)
-	sender := newSender(udpTransport, crypto)
+	sender := udptransport.NewSender(udpTransport, crypto, mtu)
 	ka := keepalive.New(
 		ctx,
 		sender,
-		make([]byte, chacha20.UDPPayloadOffset+servicepacket.HeaderLen, chacha20.UDPPayloadOffset+servicepacket.HeaderLen+chacha20poly1305.Overhead),
-		chacha20.UDPPayloadOffset,
+		make([]byte, servicepacket.HeaderLen),
+		0,
 		probes,
 	)
 	tunHandler := newTunHandler(ctx, tun, sender, rekey, allowedSources, mtu)

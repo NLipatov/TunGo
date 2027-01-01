@@ -2,8 +2,8 @@ package server
 
 import (
 	"errors"
-	"io"
 	"tungo/internal/config/settings"
+	"tungo/internal/tun"
 )
 
 var errServerNotSupported = errors.New("server mode is not supported on this platform")
@@ -15,7 +15,7 @@ func NewManager() *Manager {
 	return &Manager{}
 }
 
-func (s Manager) Create(_ settings.Settings) (io.ReadWriteCloser, error) {
+func (s Manager) Create(_ settings.Settings) (tun.Device, error) {
 	return nil, errServerNotSupported
 }
 

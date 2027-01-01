@@ -167,6 +167,21 @@ func TestSender_SendReservesEpochPrefixAndKeepsOrder(t *testing.T) {
 	}
 }
 
+// Callers that batch use Append and Flush; over TCP a packet must not depend on Flush.
+func TestSender_AppendSendsWithoutFlush(t *testing.T) {
+	writer := newRecordingFrameWriter()
+	sender := startSender(t, writer, &plaintextCrypto{})
+	if err := sender.Append([]byte("packet")); err != nil {
+		t.Fatal(err)
+	}
+	if got := waitPacket(t, writer.packets)[chacha20.TCPEpochPrefixSize:]; string(got) != "packet" {
+		t.Fatalf("sent %q, want %q", got, "packet")
+	}
+	if err := sender.Flush(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSender_SendCopiesPayload(t *testing.T) {
 	writer := newRecordingFrameWriter()
 	sender := NewSender(writer, &plaintextCrypto{}, settings.DefaultEthernetMTU)

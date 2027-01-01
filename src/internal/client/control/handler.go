@@ -11,7 +11,7 @@ type assembler interface {
 }
 
 type rekey interface {
-	HandleRekeyAck(epoch uint16, plaindata []byte) (ok bool, err error)
+	HandleRekeyAck(epoch uint16, plaintext []byte) (ok bool, err error)
 }
 
 type Handler struct {

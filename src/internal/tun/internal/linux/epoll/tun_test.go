@@ -55,17 +55,17 @@ func reuseDescriptor(t *testing.T, fd int) int {
 	return peer
 }
 
-func newTestTun(t *testing.T) *tun {
+func newTestTun(t *testing.T) *TUN {
 	t.Helper()
 	left, rightFD := makeSocketpair(t)
 	t.Cleanup(func() { _ = unix.Close(rightFD) })
 
-	dev, err := New(left)
+	w, err := New(left)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	t.Cleanup(func() { _ = dev.Close() })
-	return dev.(*tun)
+	t.Cleanup(func() { _ = w.Close() })
+	return w
 }
 
 func TestCloseMakesFutureOpsFail(t *testing.T) {
@@ -74,11 +74,10 @@ func TestCloseMakesFutureOpsFail(t *testing.T) {
 		_ = unix.Close(fd)
 	}(rightFD)
 
-	dev, err := New(left)
+	w, err := New(left)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	w := dev.(*tun)
 	fd := w.fd
 
 	if err := w.Close(); err != nil {
@@ -92,6 +91,9 @@ func TestCloseMakesFutureOpsFail(t *testing.T) {
 	buf := make([]byte, 1)
 	if _, err := w.Read(buf); !errors.Is(err, io.ErrClosedPipe) {
 		t.Fatalf("Read after Close: got %v, want io.ErrClosedPipe", err)
+	}
+	if _, err := w.TryRead(buf); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("TryRead after Close: got %v, want io.ErrClosedPipe", err)
 	}
 	n, _, err := unix.Recvfrom(fd, buf, unix.MSG_DONTWAIT)
 	if err != nil {
@@ -112,11 +114,10 @@ func TestCloseDrainsActiveIOBeforeClosingDescriptors(t *testing.T) {
 	left, rightFD := makeSocketpair(t)
 	defer func() { _ = unix.Close(rightFD) }()
 
-	dev, err := New(left)
+	w, err := New(left)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	w := dev.(*tun)
 
 	if !w.io.TryAcquire() {
 		t.Fatal("failed to acquire I/O on an open tunnel")
@@ -167,11 +168,11 @@ func TestCloseDrainsActiveIOBeforeClosingDescriptors(t *testing.T) {
 func TestCloseCachesDescriptorErrors(t *testing.T) {
 	tests := []struct {
 		name string
-		fd   func(*tun) int
+		fd   func(*TUN) int
 	}{
-		{name: "read epoll", fd: func(w *tun) int { return w.epIn }},
-		{name: "write epoll", fd: func(w *tun) int { return w.epOut }},
-		{name: "TUN", fd: func(w *tun) int { return w.fd }},
+		{name: "read epoll", fd: func(w *TUN) int { return w.epIn }},
+		{name: "write epoll", fd: func(w *TUN) int { return w.epOut }},
+		{name: "TUN", fd: func(w *TUN) int { return w.fd }},
 	}
 
 	for _, tt := range tests {
@@ -240,19 +241,19 @@ func TestCloseUnblocksRead(t *testing.T) {
 		_ = unix.Close(fd)
 	}(rightFD)
 
-	dev, err := New(left)
+	w, err := New(left)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 
 	readDone := make(chan error, 1)
 	go func() {
-		_, err := dev.Read(make([]byte, 1))
+		_, err := w.Read(make([]byte, 1))
 		readDone <- err
 	}()
 
 	time.Sleep(50 * time.Millisecond)
-	if err := dev.Close(); err != nil {
+	if err := w.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 
@@ -276,19 +277,19 @@ func TestCloseUnblocksWrite(t *testing.T) {
 		t.Fatalf("set send buffer size: %v", err)
 	}
 
-	dev, err := New(left)
+	w, err := New(left)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 
 	writeDone := make(chan error, 1)
 	go func() {
-		_, err := dev.Write(make([]byte, 1<<20))
+		_, err := w.Write(make([]byte, 1<<20))
 		writeDone <- err
 	}()
 
 	time.Sleep(50 * time.Millisecond)
-	if err := dev.Close(); err != nil {
+	if err := w.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 
@@ -302,19 +303,75 @@ func TestCloseUnblocksWrite(t *testing.T) {
 	}
 }
 
+func TestTryReadDoesNotWait(t *testing.T) {
+	left, rightFD := makeSocketpair(t)
+	t.Cleanup(func() { _ = unix.Close(rightFD) })
+	w, err := New(left)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+
+	buf := make([]byte, 16)
+	type result struct {
+		n   int
+		err error
+	}
+	tryRead := func() result {
+		t.Helper()
+		done := make(chan result, 1)
+		go func() {
+			n, err := w.TryRead(buf)
+			done <- result{n, err}
+		}()
+		select {
+		case r := <-done:
+			return r
+		case <-time.After(time.Second):
+			t.Fatal("TryRead waited for data")
+			return result{}
+		}
+	}
+
+	if r := tryRead(); r.n != 0 || !errors.Is(r.err, unix.EAGAIN) {
+		t.Fatalf("TryRead on empty TUN = (%d, %v), want (0, EAGAIN)", r.n, r.err)
+	}
+	if _, err := unix.Write(rightFD, []byte("packet")); err != nil {
+		t.Fatalf("peer write: %v", err)
+	}
+	if r := tryRead(); r.err != nil || string(buf[:r.n]) != "packet" {
+		t.Fatalf("TryRead = (%q, %v), want (packet, nil)", buf[:r.n], r.err)
+	}
+	if r := tryRead(); r.n != 0 || !errors.Is(r.err, unix.EAGAIN) {
+		t.Fatalf("TryRead after draining TUN = (%d, %v), want (0, EAGAIN)", r.n, r.err)
+	}
+}
+
+func TestTryReadReturnsEOFOnPeerClose(t *testing.T) {
+	left, rightFD := makeSocketpair(t)
+	w, err := New(left)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+	_ = unix.Close(rightFD)
+
+	if n, err := w.TryRead(make([]byte, 16)); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("TryRead after peer close = (%d, %v), want (0, io.EOF)", n, err)
+	}
+}
+
 func TestReadBlocksUntilDataThenReturns(t *testing.T) {
 	left, rightFD := makeSocketpair(t)
 	defer func(fd int) {
 		_ = unix.Close(fd)
 	}(rightFD)
 
-	dev, err := New(left) // New takes ownership and closes 'left'
+	w, err := New(left) // New takes ownership and closes 'left'
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	t.Cleanup(func() { _ = dev.Close() })
-
-	w := dev.(*tun)
+	t.Cleanup(func() { _ = w.Close() })
 
 	// Start a blocking read
 	readDone := make(chan struct{})
@@ -365,13 +422,11 @@ func TestWriteBackpressureWaitsAndCompletes(t *testing.T) {
 
 	_ = unix.SetsockoptInt(rightFD, unix.SOL_SOCKET, unix.SO_RCVBUF, 4096)
 
-	dev, err := New(left)
+	w, err := New(left)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	t.Cleanup(func() { _ = dev.Close() })
-
-	w := dev.(*tun)
+	t.Cleanup(func() { _ = w.Close() })
 
 	payload := make([]byte, 1<<20) // 1 MiB
 	for i := range payload {
@@ -417,13 +472,11 @@ func TestZeroLengthWrite(t *testing.T) {
 		_ = unix.Close(fd)
 	}(rightFD)
 
-	dev, err := New(left)
+	w, err := New(left)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	t.Cleanup(func() { _ = dev.Close() })
-
-	w := dev.(*tun)
+	t.Cleanup(func() { _ = w.Close() })
 
 	n, err := w.Write(nil)
 	if err != nil || n != 0 {
@@ -434,13 +487,11 @@ func TestZeroLengthWrite(t *testing.T) {
 func TestEOFOnPeerClose(t *testing.T) {
 	left, rightFD := makeSocketpair(t)
 
-	dev, err := New(left)
+	w, err := New(left)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	t.Cleanup(func() { _ = dev.Close() })
-
-	w := dev.(*tun)
+	t.Cleanup(func() { _ = w.Close() })
 
 	// Close peer completely -> our next Read should return EOF
 	_ = unix.Close(rightFD)
@@ -455,12 +506,11 @@ func TestEOFOnPeerClose(t *testing.T) {
 func TestReadUnblocksOnPeerCloseWithEOF(t *testing.T) {
 	left, rightFD := makeSocketpair(t)
 
-	dev, err := New(left)
+	w, err := New(left)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	t.Cleanup(func() { _ = dev.Close() })
-	w := dev.(*tun)
+	t.Cleanup(func() { _ = w.Close() })
 
 	done := make(chan error, 1)
 	go func() {

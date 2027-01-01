@@ -1327,7 +1327,7 @@ func TestHandshake_CookieBoundToTransportAddress(t *testing.T) {
 		defer func() { _ = client.Close() }()
 		peer := client.LocalAddr().(*net.UDPAddr).AddrPort()
 		local := server.LocalAddr().(*net.UDPAddr).AddrPort().Addr()
-		adapter := udptransport.NewRegistrationConn(server, peer, local, nil)
+		adapter := udptransport.NewServerConn(server, peer, local, nil)
 		checkTransportCookie(t, adapter, peer.Addr().Unmap(), func() []byte {
 			if err := client.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
 				t.Fatal(err)

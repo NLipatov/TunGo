@@ -3,11 +3,13 @@ package udp
 import (
 	"io"
 	"net"
+	"net/netip"
 	"time"
 )
 
-// clientConn - single goroutine only client UDP adapter
+// clientConn is the client side of a connection with the server.
 type clientConn struct {
+	*gsoWriter
 	conn          *net.UDPConn
 	buffer        []byte
 	writeDeadline time.Duration
@@ -17,8 +19,9 @@ func NewClientConn(
 	conn *net.UDPConn,
 	writeDeadline time.Duration,
 	mtu int,
-) io.ReadWriteCloser {
+) *clientConn {
 	return &clientConn{
+		gsoWriter:     newGSOWriter(conn, nil, netip.AddrPort{}),
 		conn:          conn,
 		writeDeadline: writeDeadline,
 		buffer:        make([]byte, FrameBudget(mtu)),
@@ -26,15 +29,25 @@ func NewClientConn(
 }
 
 func (c *clientConn) Write(buffer []byte) (int, error) {
+	if err := c.extendWriteDeadline(); err != nil {
+		return 0, err
+	}
+	return c.gsoWriter.Write(buffer)
+}
+
+func (c *clientConn) WriteBatch(batch []byte, segmentSize int) error {
+	if err := c.extendWriteDeadline(); err != nil {
+		return err
+	}
+	return c.gsoWriter.WriteBatch(batch, segmentSize)
+}
+
+func (c *clientConn) extendWriteDeadline() error {
 	deadline := time.Time{}
 	if c.writeDeadline > 0 {
 		deadline = time.Now().Add(c.writeDeadline)
 	}
-	if err := c.conn.SetWriteDeadline(deadline); err != nil {
-		return 0, err
-	}
-
-	return c.conn.Write(buffer)
+	return c.conn.SetWriteDeadline(deadline)
 }
 
 func (c *clientConn) Read(buffer []byte) (int, error) {
